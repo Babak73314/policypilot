@@ -1,0 +1,94 @@
+# The agent factory's own checks. No job here uses a secret or calls a model.
+#
+#   factory-tests   lint, types and unit tests of the gates, the hooks and the record tool
+#   factory-gates   the three deterministic gates on a pull request's merge commit:
+#                   scope, risk and price difference
+#
+# A `pull_request` workflow runs from the pull request's own copy of this file, so a pull
+# request could edit it. Two things limit what that buys: the gate code and the policy
+# are taken from the base branch, and factory-anchor.yml repeats the scope and risk
+# gates from the base branch's copy of everything, where a pull request cannot reach.
+# The price gate has to run the pull request's code, which is why it lives here.
+name: Factory gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: factory-gates-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.9"
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  factory-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.3  # no moving major tag is published
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+      - name: Install
+        working-directory: apps/api
+        run: uv sync --frozen
+      - name: Lint, format and types
+        working-directory: apps/api
+        run: |
+          uv run ruff check ../../factory
+          uv run ruff format --check ../../factory
+          uv run mypy --config-file pyproject.toml --exclude 'factory/tests/' ../../factory
+      - name: Tests
+        working-directory: apps/api
+        run: uv run pytest ../../factory/tests -q
+
+  factory-gates:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the merge commit
+        uses: actions/checkout@v7
+        with:
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Add the base commit as a second tree
+        run: git -C head worktree add --detach ../base 'HEAD^1'
+      - uses: astral-sh/setup-uv@v10.3.3  # no moving major tag is published
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: head/apps/api/uv.lock
+      - name: Install each side's own locked dependencies
+        run: |
+          (cd base/apps/api && uv sync --frozen)
+          (cd head/apps/api && uv sync --frozen)
+      - name: Scope, risk and price-difference gates
+        run: |
+          # The gate code and the fixed price inputs come from the base branch. Only a pull
+          # request that introduces the factory is judged by its own copy.
+          gates=base
+          if [ ! -f base/factory/gates/run.py ]; then
+            gates=head
+            echo "Bootstrap: the base branch has no gate code yet; using the pull request's copy."
+          fi
+          cd "${gates}"
+          python3 -m factory.gates ci \
+            --base-root "${GITHUB_WORKSPACE}/base" \
+            --head-root "${GITHUB_WORKSPACE}/head" \
+            --base-python "${GITHUB_WORKSPACE}/base/apps/api/.venv/bin/python" \
+            --head-python "${GITHUB_WORKSPACE}/head/apps/api/.venv/bin/python"
