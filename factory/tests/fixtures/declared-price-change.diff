@@ -1,0 +1,66 @@
+diff --git a/apps/api/tests/unit/rating/golden.yaml b/apps/api/tests/unit/rating/golden.yaml
+index e92e880..114dc53 100644
+--- a/apps/api/tests/unit/rating/golden.yaml
++++ b/apps/api/tests/unit/rating/golden.yaml
+@@ -9,8 +9,8 @@ cases:
+   - id: kestrel-t20-40-500k
+     product: KESTREL-TERM-20
+     inputs: {line: life, age: 40, coverage_minor: 50000000}
+-    premium_minor: 7500          # 50,000 x 0.140 = 7,000 + 500
+-    variants: {non_smoker: 7500, smoker: 17300}   # 50,000 x 0.336 = 16,800 + 500
++    premium_minor: 8000          # 50,000 x 0.150 = 7,500 + 500
++    variants: {non_smoker: 8000, smoker: 17300}   # 50,000 x 0.336 = 16,800 + 500
+   - id: evergreen-t20-40-500k
+     product: EVERGREEN-TERM-20
+     inputs: {line: life, age: 40, coverage_minor: 50000000}
+diff --git a/data/seed/products.yaml b/data/seed/products.yaml
+index b4922c6..5782109 100644
+--- a/data/seed/products.yaml
++++ b/data/seed/products.yaml
+@@ -58,7 +58,7 @@ products:
+         rate_per_1000:
+           "18-29": {non_smoker: "0.055", smoker: "0.132"}
+           "30-39": {non_smoker: "0.070", smoker: "0.168"}
+-          "40-49": {non_smoker: "0.140", smoker: "0.336"}
++          "40-49": {non_smoker: "0.150", smoker: "0.336"}
+           "50-59": {non_smoker: "0.360", smoker: "0.864"}
+           "60-65": {non_smoker: "0.900", smoker: "2.160"}
+ 
+diff --git a/factory/runs/20261201-0930-raise-kestrel-rate/intent.md b/factory/runs/20261201-0930-raise-kestrel-rate/intent.md
+new file mode 100644
+index 0000000..b1bfedc
+--- /dev/null
++++ b/factory/runs/20261201-0930-raise-kestrel-rate/intent.md
+@@ -0,0 +1,7 @@
++# Intent of run 20261201-0930-raise-kestrel-rate
++
++A fixture for the gate tests, not a real request.
++
++---
++
++Raise the non-smoker rate of Kestrel Term Life 20 for ages 40 to 49 from 0.140 to 0.150.
+diff --git a/factory/runs/20261201-0930-raise-kestrel-rate/spec.md b/factory/runs/20261201-0930-raise-kestrel-rate/spec.md
+new file mode 100644
+index 0000000..4b5edcd
+--- /dev/null
++++ b/factory/runs/20261201-0930-raise-kestrel-rate/spec.md
+@@ -0,0 +1,19 @@
++---
++run: "20261201-0930-raise-kestrel-rate"
++title: "Raise one Kestrel Term Life 20 rate"
++price_change: true
++allowed_paths:
++  - data/seed/products.yaml
++  - apps/api/tests/unit/rating/golden.yaml
++---
++
++# Spec: Raise one Kestrel Term Life 20 rate
++
++## Behaviour
++
++The non-smoker rate for the 40-49 band becomes 0.150. Premiums in that band rise.
++
++## Acceptance checks
++
++- The golden case for age 40 and 500,000 of cover reads 8,000.
++

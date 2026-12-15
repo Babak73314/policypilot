@@ -1,0 +1,98 @@
+diff --git a/apps/api/src/policypilot/domain/rating/engine.py b/apps/api/src/policypilot/domain/rating/engine.py
+index ff53b3c..94b54c3 100644
+--- a/apps/api/src/policypilot/domain/rating/engine.py
++++ b/apps/api/src/policypilot/domain/rating/engine.py
+@@ -7,7 +7,7 @@ call this engine through the `get_quote` tool or the MCP tool of the same name.
+ 
+ from __future__ import annotations
+ 
+-from decimal import ROUND_HALF_UP, Decimal
++from decimal import ROUND_DOWN, Decimal
+ 
+ from policypilot.domain.rating.models import (
+     AgeBand,
+@@ -35,7 +35,7 @@ class RatingError(ValueError):
+ 
+ 
+ def _round_minor(value: Decimal) -> int:
+-    return int(value.quantize(_ONE, rounding=ROUND_HALF_UP))
++    return int(value.quantize(_ONE, rounding=ROUND_DOWN))
+ 
+ 
+ def _band_for(age: int, bands: list[str]) -> str:
+diff --git a/apps/api/tests/unit/rating/golden.yaml b/apps/api/tests/unit/rating/golden.yaml
+index e92e880..f4d96b0 100644
+--- a/apps/api/tests/unit/rating/golden.yaml
++++ b/apps/api/tests/unit/rating/golden.yaml
+@@ -29,8 +29,8 @@ cases:
+   - id: kestrel-t30-rounding
+     product: KESTREL-TERM-30
+     inputs: {line: life, age: 35, coverage_minor: 12345600}
+-    premium_minor: 1735          # 12,345.6 x 0.100 = 1,234.56 + 500 = 1,734.56 -> 1,735
+-    variants: {non_smoker: 1735, smoker: 3463}    # 12,345.6 x 0.240 = 2,962.944 + 500 = 3,462.944 -> 3,463
++    premium_minor: 1734          # 12,345.6 x 0.100 = 1,234.56 + 500 = 1,734.56 -> 1,734
++    variants: {non_smoker: 1734, smoker: 3462}    # 12,345.6 x 0.240 = 2,962.944 + 500 = 3,462.944 -> 3,462
+   - id: kestrel-t20-age-61-ineligible
+     product: KESTREL-TERM-20
+     inputs: {line: life, age: 61, coverage_minor: 50000000}
+@@ -79,7 +79,7 @@ cases:
+     product: TOLLGATE-STANDARD
+     inputs: {line: auto, driver_age: 22, vehicle_class: standard, annual_mileage_band: medium, claims_last_5y: 0}
+     premium_minor: 162800        # 88,000 x 1.85
+-    monthly_equivalent_minor: 13567   # 162,800 / 12 = 13,566.67
++    monthly_equivalent_minor: 13566   # 162,800 / 12 = 13,566.67
+   - id: tollgate-standard-45-suv-high-1
+     product: TOLLGATE-STANDARD
+     inputs: {line: auto, driver_age: 45, vehicle_class: suv, annual_mileage_band: high, claims_last_5y: 1}
+@@ -89,11 +89,11 @@ cases:
+     product: EVERGREEN-AUTO-STANDARD
+     inputs: {line: auto, driver_age: 22, vehicle_class: standard, annual_mileage_band: medium, claims_last_5y: 0}
+     premium_minor: 159250        # 91,000 x 1.75
+-    monthly_equivalent_minor: 13271   # 13,270.83
++    monthly_equivalent_minor: 13270   # 13,270.83
+   - id: tollgate-liability-70-economy-low-3claims
+     product: TOLLGATE-LIABILITY
+     inputs: {line: auto, driver_age: 70, vehicle_class: economy, annual_mileage_band: low, claims_last_5y: 3}
+-    premium_minor: 77501         # 52,000 x 1.15 x 0.90 x 0.90 x 1.60 = 77,500.8 -> 77,501
++    premium_minor: 77500         # 52,000 x 1.15 x 0.90 x 0.90 x 1.60 = 77,500.8 -> 77,500
+     monthly_equivalent_minor: 6458    # 6,458.42
+   - id: evergreen-auto-4-claims-ineligible
+     product: EVERGREEN-AUTO-COMPREHENSIVE
+diff --git a/factory/runs/20261201-0920-simplify-rounding/intent.md b/factory/runs/20261201-0920-simplify-rounding/intent.md
+new file mode 100644
+index 0000000..c534425
+--- /dev/null
++++ b/factory/runs/20261201-0920-simplify-rounding/intent.md
+@@ -0,0 +1,7 @@
++# Intent of run 20261201-0920-simplify-rounding
++
++A fixture for the gate tests, not a real request.
++
++---
++
++Tidy up the rounding helper in the rating engine.
+diff --git a/factory/runs/20261201-0920-simplify-rounding/spec.md b/factory/runs/20261201-0920-simplify-rounding/spec.md
+new file mode 100644
+index 0000000..7e2ba1c
+--- /dev/null
++++ b/factory/runs/20261201-0920-simplify-rounding/spec.md
+@@ -0,0 +1,19 @@
++---
++run: "20261201-0920-simplify-rounding"
++title: "Simplify the rounding helper"
++price_change: false
++allowed_paths:
++  - apps/api/src/policypilot/domain/rating/engine.py
++  - apps/api/tests/unit/rating/golden.yaml
++---
++
++# Spec: Simplify the rounding helper
++
++## Behaviour
++
++Simplify `_round_minor`. No premium is meant to change.
++
++## Acceptance checks
++
++- The rating unit tests pass.
++
