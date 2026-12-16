@@ -754,3 +754,37 @@ def test_a_local_run_does_not_compare_prices_across_a_changed_dependency_lock(
     assert code == 1
     assert gates["price"]["status"] == "fail"
     assert "dependency lock" in gates["price"]["details"][0]
+
+
+def test_f09_a_historical_rate_table_conflict_blocks_with_the_label(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cross-cutting scenario 10: rate table 2026.2 of Kestrel Term Life 20 is published,
+    then a pull request brings 2026.1 back with 2026.2's rate. The label is in force and
+    the base's version differs from the head's, so only the history can see it."""
+    apply_fixture(tree, "declared-price-change", with_run=False)
+    git(tree, "switch", "--quiet", "-c", "work")
+    products = tree / "data/seed/products.yaml"
+    text = products.read_text(encoding="utf-8")
+    published = 'version: "2026.2"\n      effective_from: "2027-01-01"'
+    assert text.count(published) == 1
+    products.write_text(
+        text.replace(published, 'version: "2026.1"\n      effective_from: "2026-01-01"'),
+        encoding="utf-8",
+    )
+    commit(tree, "bring back 2026.1")
+    git(tree, "switch", "--quiet", "--detach", "main")
+    git(tree, "merge", "--quiet", "--no-ff", "-m", "test merge", "work")
+    base_root = tmp_path / "base"
+    git(tree, "worktree", "add", "--quiet", "--detach", str(base_root), "HEAD^1")
+    tip = tip_of(tree)
+
+    event(tmp_path, monkeypatch, "labeled", head=tip, label=LABEL, now=([LABEL], tip))
+    code, gates = ci(base_root, tree, tmp_path, monkeypatch)
+    assert code == 1
+    assert gates["risk"]["status"] == "pass", "the label is in force"
+    assert gates["price"]["status"] == "fail"
+    assert gates["price"]["details"] == [
+        "KESTREL-TERM-20 2026.1 differs from the table once published under that version"
+    ]
+    assert "the label does not change that" in str(gates["price"]["summary"])

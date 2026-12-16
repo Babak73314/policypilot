@@ -38,7 +38,7 @@ from pathlib import Path
 from factory.gates import approval, report
 from factory.gates.model import GateResult
 from factory.gates.policy import POLICY_PATH, Policy, combine, load_policy, parse_policy
-from factory.gates.price import SnapshotError, price_gate, take_snapshot
+from factory.gates.price import HISTORY_FILE, SnapshotError, price_gate, take_snapshot
 from factory.gates.risk import risk_gate
 from factory.gates.scope import scope_gate
 from factory.gates.sources import (
@@ -111,8 +111,11 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def export_tree(repo: Path, commit: str, target: Path) -> None:
-    """Write the files a pricing run needs, as they are at `commit`, into `target`."""
+    """Write the files a pricing run needs, as they are at `commit`, into `target`: the
+    engine and the seed, and the history of published rate tables when it has one."""
     present = [path for path in PRICED_PATHS if _git(repo, "ls-tree", "-d", commit, path)]
+    if _git(repo, "ls-tree", commit, "--", HISTORY_FILE):
+        present.append(HISTORY_FILE)
     if not present:
         return
     try:

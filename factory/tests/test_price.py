@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -48,6 +49,28 @@ def key(product: str, age: int) -> str:
     return f'{product} {{"age":{age}}}'
 
 
+def digest_of(contents: str) -> str:
+    """The digest a made-up rate table with these contents has."""
+    return hashlib.sha256(contents.encode()).hexdigest()
+
+
+OWN = "the tables of this snapshot"
+
+
+def history_of(*tables: tuple[str, str, str], about: str = "") -> dict[str, object]:
+    """A history of published rate tables: (product, version, contents) in order."""
+    history: dict[str, object] = {
+        "schema": 1,
+        "tables": [
+            {"product": code, "version": version, "sha256": digest_of(contents)}
+            for code, version, contents in tables
+        ],
+    }
+    if about:
+        history["about"] = about
+    return history
+
+
 def snapshot(
     outcomes: dict[str, object],
     *,
@@ -56,34 +79,58 @@ def snapshot(
     table: str = "2026.1",
     digest: str | None = None,
     loaded: object = (ENGINE,),
+    currency: str = "USD",
+    history: object = OWN,
 ) -> dict[str, object]:
     """A snapshot of the shape `price_snapshot.py` writes: every product of `outcomes`
-    priced at every age of the grid with its outcome, except where `at` says otherwise."""
+    priced at every age of the grid with its outcome, except where `at` says otherwise.
+
+    Its history records its own tables unless one is given; `gate()` puts the base's
+    history in front of such a history, as a change that publishes a table would."""
+    contents = digest or f"contents of {table}"
     products = {
         code: {
             "line": "life",
-            "currency": "USD",
+            "currency": currency,
             "rate_table_version": table,
-            "rate_table_sha256": digest or f"contents of {table}",
+            "rate_table_sha256": digest_of(contents),
         }
         for code in outcomes
     }
     cases = {key(code, age): outcome for code, outcome in outcomes.items() for age in AGES}
     for (code, age), outcome in (at or {}).items():
         cases[key(code, age)] = outcome
+    if history == OWN:
+        history = history_of(*((code, table, contents) for code in outcomes), about=OWN)
     return {
         "schema": 3,
         "engine_version": engine,
         "products": products,
         "cases": cases,
         "loaded": list(loaded),  # type: ignore[call-overload]
+        "history": history,
     }
+
+
+def grown(base: object, head: object) -> object:
+    """The head as a change leaves it that adds its new tables to the base's history and
+    leaves the recorded ones alone."""
+    if not isinstance(head, dict) or not isinstance(base, dict):
+        return head
+    own = head.get("history")
+    if not isinstance(own, dict) or own.get("about") != OWN:
+        return head
+    recorded = base.get("history")
+    tables = list(recorded["tables"]) if isinstance(recorded, dict) else []  # type: ignore[call-overload]
+    known = {(entry["product"], entry["version"]) for entry in tables}
+    tables += [e for e in own["tables"] if (e["product"], e["version"]) not in known]  # type: ignore[union-attr]
+    return {**head, "history": {"schema": 1, "tables": tables}}
 
 
 def gate(base: object, head: object, *, declared: bool = False, approved: bool = False):
     return price_gate(
         base,  # type: ignore[arg-type]
-        head,  # type: ignore[arg-type]
+        grown(base, head),  # type: ignore[arg-type]
         declared=declared,
         approved=approved,
         label=LABEL,
@@ -106,7 +153,6 @@ def test_equal_snapshots_pass() -> None:
         {**QUOTE, "variants": {"non_smoker": 7500, "smoker": 17301}},
         {**QUOTE, "breakdown": [[7001, "0.14"], [499, None]]},
         {**QUOTE, "billing_period": "annual"},
-        {**QUOTE, "currency": "EUR"},
         {"eligible": False, "reasons": ["age_out_of_range"]},
     ],
 )
@@ -151,8 +197,15 @@ def test_a_published_rate_table_never_changes_under_its_version() -> None:
     for head in (rate, date_only):
         result = gate(base, head, declared=True, approved=True)
         assert result.status == "fail"
-        assert result.data["republished"] == ["P", "Q"]
+        assert result.details == (
+            "P 2026.1 differs from the table once published under that version",
+            "Q 2026.1 differs from the table once published under that version",
+        )
         assert "never changed" in result.summary
+        # Before the history existed, the comparison of the two sides found it too.
+        bootstrap = gate({**base, "history": None}, head, declared=True, approved=True)
+        assert bootstrap.status == "fail"
+        assert bootstrap.data["republished"] == ["P", "Q"]
     renamed = snapshot({"P": QUOTE, "Q": QUOTE}, table="2026.2", digest="contents of 2026.2")
     assert gate(base, renamed).status == "pass", "a new version with the same prices"
 
@@ -163,6 +216,9 @@ def test_a_product_added_or_removed_is_a_difference() -> None:
     assert len(compare(two, one)) == 30
     assert gate(one, two).status == "fail"
     assert gate(one, two, declared=True, approved=True).status == "pass"
+
+
+CONFLICT = "{} differs from the table once published under that version"
 
 
 def without(taken: dict[str, object], case: str) -> dict[str, object]:
@@ -423,12 +479,12 @@ def test_a_rate_changed_under_the_published_version_is_refused(tree: Path) -> No
     edit(tree, "data/seed/products.yaml", 'non_smoker: "0.140"', 'non_smoker: "0.150"')
     result = gate(before, take_snapshot(tree, sys.executable), declared=True, approved=True)
     assert result.status == "fail"
-    assert result.data["republished"] == ["KESTREL-TERM-20"]
+    assert result.details == (CONFLICT.format("KESTREL-TERM-20 2026.1"),)
     # The review's case: a new engine version beside it does not make it acceptable.
     edit(tree, ENGINE, 'ENGINE_VERSION = "', 'ENGINE_VERSION = "9.')
     result = gate(before, take_snapshot(tree, sys.executable), declared=True, approved=True)
     assert result.status == "fail"
-    assert result.data["republished"] == ["KESTREL-TERM-20"]
+    assert result.details == (CONFLICT.format("KESTREL-TERM-20 2026.1"),)
 
 
 def test_an_effective_date_changed_under_the_published_version_is_refused(tree: Path) -> None:
@@ -442,7 +498,8 @@ def test_an_effective_date_changed_under_the_published_version_is_refused(tree: 
     assert compare(before, after) == []
     result = gate(before, after)
     assert result.status == "fail"
-    assert len(result.data["republished"]) == 1
+    assert len(result.data["history"]) == 1
+    assert "differs from the table once published" in result.data["history"][0]
 
 
 def test_a_file_the_engine_runs_without_importing_it_is_listed(tree: Path) -> None:
@@ -462,3 +519,204 @@ def test_a_file_the_engine_runs_without_importing_it_is_listed(tree: Path) -> No
     result = gate(after, after)
     assert result.status == "fail"
     assert result.details == (helper,)
+
+
+# --------------------------------------------------------------------------- the fourth review: F09
+
+
+A = ("P", "2026.1", "contents of 2026.1")
+B = ("P", "2026.2", "contents of 2026.2")
+CHANGED = {**QUOTE, "premium_minor": 7600}
+
+
+def test_f09_a_published_version_restored_with_other_contents_is_refused() -> None:
+    """The review's case: A, then B, then A again with other contents. The two sides
+    of the change publish different versions, so only the history can see it."""
+    base = snapshot({"P": QUOTE}, table="2026.2", history=history_of(A, B))
+    head = snapshot(
+        {"P": CHANGED}, table="2026.1", digest="contents of 2026.1, changed", engine="2"
+    )
+    for declared, approved in ((False, False), (True, True)):
+        result = gate(base, head, declared=declared, approved=approved)
+        assert result.status == "fail"
+        assert result.details == (CONFLICT.format("P 2026.1"),)
+        assert "label does not change that" in result.summary
+
+
+def test_f09_a_published_version_restored_unchanged_is_an_ordinary_difference() -> None:
+    base = snapshot({"P": QUOTE}, table="2026.2", history=history_of(A, B))
+    head = snapshot({"P": CHANGED}, table="2026.1")
+    assert gate(base, head).status == "fail"
+    result = gate(base, head, declared=True, approved=True)
+    assert result.status == "pass"
+    assert result.data["history"] == []
+
+
+def test_f09_a_product_removed_and_restored_keeps_its_history() -> None:
+    history = history_of(A, ("Q", "2026.1", "contents of 2026.1"))
+    base = snapshot({"Q": QUOTE}, history=history)  # P was removed earlier
+    changed = snapshot({"P": QUOTE, "Q": QUOTE}, digest="contents of 2026.1")
+    changed["products"]["P"]["rate_table_sha256"] = digest_of("P's table, other contents")  # type: ignore[index]
+    result = gate(base, changed, declared=True, approved=True)
+    assert result.status == "fail"
+    assert result.details == (CONFLICT.format("P 2026.1"),)
+    same = snapshot({"P": QUOTE, "Q": QUOTE})
+    assert gate(base, same).status == "fail", "the restored product is a difference"
+    assert gate(base, same, declared=True, approved=True).status == "pass"
+
+
+@pytest.mark.parametrize(
+    ("history", "problem"),
+    [
+        pytest.param(history_of(B), "was removed, reordered or rewritten", id="an entry removed"),
+        pytest.param(history_of(B, A), "was removed, reordered or rewritten", id="reordered"),
+        pytest.param(
+            history_of(("P", "2026.1", "rewritten"), B),
+            "was removed, reordered or rewritten",
+            id="an entry rewritten",
+        ),
+        pytest.param(history_of(A, B, A), "records P 2026.1 twice", id="an entry twice"),
+        pytest.param(history_of(A), "P 2026.2 is not recorded", id="the new table unrecorded"),
+        pytest.param(None, "the head has no", id="no history"),
+        pytest.param({"unreadable": "x"}, "is not a history", id="unreadable"),
+        pytest.param({**history_of(A, B), "schema": 2}, "is not a history", id="another schema"),
+        pytest.param({**history_of(A, B), "extra": 1}, "is not a history", id="an unknown key"),
+        pytest.param(
+            {"schema": 1, "tables": [{"product": "P", "version": "2026.1", "sha256": "x"}]},
+            "is malformed",
+            id="a digest that is not one",
+        ),
+        pytest.param(
+            {"schema": 1, "tables": [{"product": "P Q", "version": "2026.1", "sha256": "0" * 64}]},
+            "is malformed",
+            id="a product code with a space",
+        ),
+    ],
+)
+def test_f09_the_history_only_grows_and_holds_every_priced_table(
+    history: object, problem: str
+) -> None:
+    base = snapshot({"P": QUOTE}, history=history_of(A))
+    head = snapshot({"P": CHANGED}, table="2026.2", history=history)
+    result = gate(base, head, declared=True, approved=True)
+    assert result.status == "fail"
+    assert any(problem in line for line in result.details), result.details
+
+
+def test_f09_a_history_rewritten_to_match_a_changed_table_does_not_hide_it() -> None:
+    """The head rewrites the recorded digest of 2026.1 to the contents it now prices
+    under that version: the base's record stands, and both are reported."""
+    base = snapshot({"P": QUOTE}, history=history_of(A))
+    rewritten = ("P", "2026.1", "contents of 2026.1, changed")
+    head = snapshot(
+        {"P": CHANGED}, digest="contents of 2026.1, changed", history=history_of(rewritten)
+    )
+    result = gate(base, head, declared=True, approved=True)
+    assert result.status == "fail"
+    assert result.details == (
+        f"an entry of the base's {price.HISTORY_FILE} was removed, reordered or rewritten; "
+        "the history only grows at its end",
+        CONFLICT.format("P 2026.1"),
+    )
+
+
+def test_f09_a_new_version_recorded_at_the_end_is_accepted() -> None:
+    base = snapshot({"P": QUOTE}, history=history_of(A))
+    head = snapshot({"P": CHANGED}, table="2026.2", history=history_of(A, B))
+    assert gate(base, head).status == "fail"
+    result = gate(base, head, declared=True, approved=True)
+    assert result.status == "pass"
+    assert result.data["history"] == []
+    # The same version again, with the same prices and contents: nothing to approve.
+    assert gate(base, snapshot({"P": QUOTE}, history=history_of(A, B))).status == "pass"
+
+
+def test_f09_the_committed_history_holds_every_table_of_the_real_catalog(tree: Path) -> None:
+    taken = take_snapshot(tree, sys.executable)
+    assert price.history_problems(taken, taken) == []
+    recorded = {
+        (code, version): digest
+        for code, version, digest in price.history_entries(taken["history"], "head")
+    }
+    products = taken["products"]
+    assert isinstance(products, dict)
+    assert recorded == {
+        (code, item["rate_table_version"]): item["rate_table_sha256"]
+        for code, item in products.items()
+    }
+
+
+def test_f09_on_the_real_catalog_a_version_cannot_come_back_with_other_contents(
+    tree: Path,
+) -> None:
+    """Version 2026.1 of Kestrel Term Life 20, then 2026.2 (the declared fixture), then
+    2026.1 again with 2026.2's rate: the history refuses it, with the label."""
+    first = take_snapshot(tree, sys.executable)
+    git(tree, "apply", "--exclude=factory/runs/*", str(FIXTURES / "declared-price-change.diff"))
+    second = take_snapshot(tree, sys.executable)
+    assert gate(first, second, declared=True, approved=True).status == "pass"
+    products = "data/seed/products.yaml"
+    edit(
+        tree,
+        products,
+        'version: "2026.2"\n      effective_from: "2027-01-01"',
+        'version: "2026.1"\n      effective_from: "2026-01-01"',
+    )
+    again = take_snapshot(tree, sys.executable)
+    result = gate(second, again, declared=True, approved=True)
+    assert result.status == "fail"
+    assert result.details == (CONFLICT.format("KESTREL-TERM-20 2026.1"),)
+    # 2026.1 as it was published is not a conflict: an ordinary, approvable difference.
+    edit(tree, products, '"40-49": {non_smoker: "0.150"', '"40-49": {non_smoker: "0.140"')
+    restored = take_snapshot(tree, sys.executable)
+    result = gate(second, restored, declared=True, approved=True)
+    assert result.status == "pass"
+    assert result.data["history"] == []
+
+
+# --------------------------------------------------------------------------- the fourth review: F11
+
+
+@pytest.mark.parametrize("currency", ["U1D", "U$D", "usd", "Usd", "US", "USDT", " US", ""])
+def test_f11_a_currency_is_three_capital_letters(currency: str) -> None:
+    outcome = {**QUOTE, "currency": currency}
+    assert price.outcome_problem(outcome) is not None
+    with pytest.raises(SnapshotError, match="not usable"):
+        checked(snapshot({"P": QUOTE}, at={("P", 4): outcome}))
+    with pytest.raises(SnapshotError, match="three-letter currency"):
+        checked(snapshot({"P": outcome}, currency=currency))
+    result = gate(
+        GOOD, snapshot({"P": QUOTE}, at={("P", 4): outcome}), declared=True, approved=True
+    )
+    assert result.status == "fail"
+    assert "does not pass on an error" in result.summary
+
+
+def test_f11_a_case_is_priced_in_its_products_currency() -> None:
+    mixed = snapshot({"P": QUOTE}, at={("P", 4): {**QUOTE, "currency": "EUR"}})
+    with pytest.raises(SnapshotError, match="priced in EUR, its product in USD"):
+        checked(mixed)
+    assert gate(GOOD, mixed, declared=True, approved=True).status == "fail"
+    # A product that moves to another currency as a whole, under a new table, is an
+    # ordinary difference.
+    euro = snapshot({"P": {**QUOTE, "currency": "EUR"}}, currency="EUR", table="2026.2")
+    assert gate(GOOD, euro).status == "fail"
+    assert gate(GOOD, euro, declared=True, approved=True).status == "pass"
+
+
+def test_f11_a_product_code_is_one_word() -> None:
+    with pytest.raises(SnapshotError, match="one-word code"):
+        checked(snapshot({"KESTREL TERM": QUOTE}))
+    result = gate(GOOD, snapshot({"KESTREL TERM": QUOTE}), declared=True, approved=True)
+    assert result.status == "fail"
+
+
+@pytest.mark.parametrize("changed", ["P-1", "P-10"])
+def test_f11_codes_that_share_a_prefix_are_told_apart(changed: str) -> None:
+    base = snapshot({"P-1": QUOTE, "P-10": QUOTE})
+    head = snapshot({"P-1": QUOTE, "P-10": QUOTE}, at={(changed, 3): CHANGED})
+    differences = compare(base, head)
+    assert [item.product for item in differences] == [changed]
+    result = gate(base, head, declared=True, approved=True)
+    assert result.status == "fail"
+    assert result.data["unversioned"] == [changed]

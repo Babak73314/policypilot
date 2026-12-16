@@ -37,6 +37,22 @@ index b4922c6..783759d 100644
            "50-59": {non_smoker: "0.360", smoker: "0.864"}
            "60-65": {non_smoker: "0.900", smoker: "2.160"}
  
+diff --git a/factory/gates/published_rate_tables.json b/factory/gates/published_rate_tables.json
+index 5a67780..47ee234 100644
+--- a/factory/gates/published_rate_tables.json
++++ b/factory/gates/published_rate_tables.json
+@@ -66,6 +66,11 @@
+       "product": "TOLLGATE-STANDARD",
+       "version": "2026.1",
+       "sha256": "c1d2edd5a24928af75db06b451d13e079c1b74c3c449523af23741444d046827"
++    },
++    {
++      "product": "KESTREL-TERM-20",
++      "version": "2026.2",
++      "sha256": "06dc4508a0dd9754761046b15acca9a19a8e7c74bbe33a64493295ea87b19588"
+     }
+   ]
+ }
 diff --git a/factory/runs/20261201-0930-raise-kestrel-rate/intent.md b/factory/runs/20261201-0930-raise-kestrel-rate/intent.md
 new file mode 100644
 index 0000000..897f50a
@@ -52,10 +68,10 @@ index 0000000..897f50a
 +Raise the non-smoker rate of Kestrel Term Life 20 for ages 40 to 49 from 0.140 to 0.150, as rate table 2026.2.
 diff --git a/factory/runs/20261201-0930-raise-kestrel-rate/spec.md b/factory/runs/20261201-0930-raise-kestrel-rate/spec.md
 new file mode 100644
-index 0000000..9a79475
+index 0000000..bbfcf12
 --- /dev/null
 +++ b/factory/runs/20261201-0930-raise-kestrel-rate/spec.md
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,20 @@
 +---
 +run: "20261201-0930-raise-kestrel-rate"
 +title: "Raise one Kestrel Term Life 20 rate"
@@ -63,6 +79,7 @@ index 0000000..9a79475
 +allowed_paths:
 +  - data/seed/products.yaml
 +  - apps/api/tests/unit/rating/golden.yaml
++  - factory/gates/published_rate_tables.json
 +---
 +
 +# Spec: Raise one Kestrel Term Life 20 rate

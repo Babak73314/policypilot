@@ -11,6 +11,11 @@ The gate fails, whatever the label says, when
   the grid for every product, each with a well-formed outcome;
 - the head opened or imported a file of the tree that the risk policy does not protect,
   because then the result would rest on code nobody had to review;
+- the head's history of published rate tables (`published_rate_tables.json`) is not
+  the base's history with entries added at its end, or a table the head prices is not
+  recorded there with exactly its contents: a version once published is never changed,
+  removed from the history or published again with other contents, even after the
+  product was removed and restored or the version was replaced in between;
 - a rate table changed under a version that both sides publish (the repository's rule
   is that a published rate table is immutable: a change comes as a new version);
 - a product prices differently although neither its rate-table version nor the engine
@@ -32,6 +37,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -44,6 +50,16 @@ INPUTS = Path(__file__).with_name("price_inputs.json")
 SNAPSHOT_SCRIPT = Path(__file__).with_name("price_snapshot.py")
 SHOWN = 20
 _TIMEOUT_SECONDS = 300
+# The history of published rate tables, kept in each tree beside the gate. It only grows:
+# one entry (product code, rate-table version, digest of the table) per table published.
+HISTORY_FILE = "factory/gates/published_rate_tables.json"
+# A product code is one word: a case key is "<code> <inputs>", so a code with a space in
+# it would make the product of a case ambiguous. A rate-table version follows the same
+# grammar; a currency is three capital letters.
+PRODUCT_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+TABLE_VERSION = PRODUCT_CODE
+CURRENCY = re.compile(r"[A-Z]{3}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 class SnapshotError(RuntimeError):
@@ -105,8 +121,7 @@ def outcome_problem(outcome: object) -> str | None:
         and _whole(outcome["monthly_equivalent_minor"])
         and outcome["billing_period"] in ("monthly", "annual")
         and isinstance(outcome["currency"], str)
-        and len(outcome["currency"]) == 3
-        and outcome["currency"].isupper()
+        and CURRENCY.fullmatch(outcome["currency"]) is not None
         and isinstance(variants, dict)
         and all(isinstance(key, str) and _whole(value) for key, value in variants.items())
         and isinstance(breakdown, list)
@@ -127,13 +142,13 @@ def outcome_problem(outcome: object) -> str | None:
 
 @dataclass(frozen=True)
 class Difference:
+    """One case whose outcome differs, with the product it belongs to (as the snapshot
+    that holds the case lists it, not as parsed from the case's text)."""
+
+    product: str
     case: str
     base: object
     head: object
-
-    @property
-    def product(self) -> str:
-        return self.case.split(" ", 1)[0]
 
 
 def take_snapshot(root: Path, python: str) -> dict[str, object]:
@@ -159,7 +174,95 @@ def take_snapshot(root: Path, python: str) -> dict[str, object]:
         result = json.loads(done.stdout)
     except ValueError as error:
         raise SnapshotError("the output was not JSON") from error
-    return checked(result)
+    taken = checked(result)
+    # Read by the gate, not by the code under test: the history of the tree as committed.
+    taken["history"] = read_history(root)
+    return taken
+
+
+def read_history(root: Path) -> object:
+    """The history of published rate tables a tree holds, parsed; None when the tree has
+    none (a base from before the history existed)."""
+    path = root / HISTORY_FILE
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {"unreadable": HISTORY_FILE}
+
+
+def history_entries(raw: object, side: str) -> list[tuple[str, str, str]]:
+    """The entries of a history, in order: (product code, rate-table version, digest).
+    Raises SnapshotError when it is malformed or records one table twice."""
+    if (
+        not isinstance(raw, dict)
+        or raw.get("schema") != 1
+        or not set(raw) <= {"schema", "about", "tables"}
+        or not isinstance(raw.get("tables"), list)
+    ):
+        raise SnapshotError(f"the {side}'s {HISTORY_FILE} is not a history of rate tables")
+    entries: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for index, item in enumerate(raw["tables"]):
+        if not (
+            isinstance(item, dict)
+            and set(item) == {"product", "version", "sha256"}
+            and all(isinstance(value, str) for value in item.values())
+            and PRODUCT_CODE.fullmatch(item["product"])
+            and TABLE_VERSION.fullmatch(item["version"])
+            and _HEX64.fullmatch(item["sha256"])
+        ):
+            raise SnapshotError(f"entry {index} of the {side}'s {HISTORY_FILE} is malformed")
+        identity = (item["product"], item["version"])
+        if identity in seen:
+            raise SnapshotError(
+                f"the {side}'s {HISTORY_FILE} records {identity[0]} {identity[1]} twice"
+            )
+        seen.add(identity)
+        entries.append((item["product"], item["version"], item["sha256"]))
+    return entries
+
+
+def history_problems(base: dict[str, object], head: dict[str, object]) -> list[str]:
+    """Why the head's rate tables break the history of published tables.
+
+    The base's history is the record of what was published; the head's must be the same
+    entries followed by new ones, and every table the head prices must be recorded there
+    with exactly its contents. A base without a history (before it existed) starts it."""
+    try:
+        before = [] if base.get("history") is None else history_entries(base["history"], "base")
+        if head.get("history") is None:
+            return [f"the head has no {HISTORY_FILE}"]
+        after = history_entries(head["history"], "head")
+    except SnapshotError as error:
+        return [str(error)]
+    problems: list[str] = []
+    if after[: len(before)] != before:
+        problems.append(
+            f"an entry of the base's {HISTORY_FILE} was removed, reordered or rewritten; "
+            "the history only grows at its end"
+        )
+    published = {(code, version): digest for code, version, digest in after}
+    # What the base recorded stands, whatever the head's copy says.
+    published.update({(code, version): digest for code, version, digest in before})
+    products = head["products"]
+    assert isinstance(products, dict)
+    for code, product in sorted(products.items()):
+        version = product["rate_table_version"]
+        digest = published.get((code, version))
+        if digest is None:
+            problems.append(
+                f"{code} {version} is not recorded in {HISTORY_FILE}; a rate table is "
+                "published by adding its entry there"
+            )
+        elif digest != product["rate_table_sha256"]:
+            problems.append(
+                f"{code} {version} differs from the table once published under that version"
+            )
+    return problems
 
 
 def checked(result: object) -> dict[str, object]:
@@ -175,19 +278,27 @@ def checked(result: object) -> dict[str, object]:
         raise SnapshotError("the snapshot does not say which project files it loaded")
     if not isinstance(result.get("engine_version"), str) or not result["engine_version"]:
         raise SnapshotError("the snapshot has no engine version")
-    expected: set[str] = set()
+    expected: dict[str, str] = {}
     for code, product in products.items():
         if not (
             isinstance(code, str)
+            and PRODUCT_CODE.fullmatch(code)
             and isinstance(product, dict)
             and isinstance(product.get("line"), str)
+            and isinstance(product.get("currency"), str)
+            and CURRENCY.fullmatch(product["currency"])
             and isinstance(product.get("rate_table_version"), str)
+            and TABLE_VERSION.fullmatch(product["rate_table_version"])
             and isinstance(product.get("rate_table_sha256"), str)
+            and _HEX64.fullmatch(product["rate_table_sha256"])
         ):
-            raise SnapshotError(f"the product {str(code)[:60]} is not described completely")
-        expected.update(f"{code} {case}" for case in expected_cases(product["line"]))
-    if set(cases) != expected:
-        missing, extra = len(expected - set(cases)), len(set(cases) - expected)
+            raise SnapshotError(
+                f"the product {str(code)[:60]!r} is not described completely (a one-word "
+                "code, a line, a three-letter currency, a rate-table version and its digest)"
+            )
+        expected.update({f"{code} {case}": code for case in expected_cases(product["line"])})
+    if set(cases) != set(expected):
+        missing, extra = len(set(expected) - set(cases)), len(set(cases) - set(expected))
         raise SnapshotError(
             f"the snapshot does not hold exactly the grid's cases for its products "
             f"({missing} missing, {extra} not asked for)"
@@ -195,7 +306,26 @@ def checked(result: object) -> dict[str, object]:
     for case, outcome in cases.items():
         if (problem := outcome_problem(outcome)) is not None:
             raise SnapshotError(f"the case {case[:120]} {problem}")
+        currency = products[expected[case]]["currency"]
+        if (
+            isinstance(outcome, dict)
+            and outcome.get("eligible")
+            and outcome["currency"] != currency
+        ):
+            raise SnapshotError(
+                f"the case {case[:120]} is priced in {outcome['currency']}, its product in "
+                f"{currency}"
+            )
     return result
+
+
+def product_of(snapshot: dict[str, object], case: str) -> str | None:
+    """The product a case of a snapshot belongs to: the listed product whose code, and a
+    space, the case begins with. Product codes are one word, so there is at most one."""
+    products = snapshot["products"]
+    assert isinstance(products, dict)
+    owners = [code for code in products if case.startswith(f"{code} ")]
+    return owners[0] if len(owners) == 1 else None
 
 
 def compare(base: dict[str, object], head: dict[str, object]) -> list[Difference]:
@@ -204,11 +334,17 @@ def compare(base: dict[str, object], head: dict[str, object]) -> list[Difference
     assert isinstance(before, dict)
     assert isinstance(after, dict)
     missing = "(no such product or case)"
-    return [
-        Difference(case, before.get(case, missing), after.get(case, missing))
-        for case in sorted(set(before) | set(after))
-        if before.get(case, missing) != after.get(case, missing)
-    ]
+    differences: list[Difference] = []
+    for case in sorted(set(before) | set(after)):
+        if before.get(case, missing) == after.get(case, missing):
+            continue
+        owner = product_of(head, case) if case in after else product_of(base, case)
+        if owner is None:
+            raise SnapshotError(f"the case {case[:120]} belongs to no single product")
+        differences.append(
+            Difference(owner, case, before.get(case, missing), after.get(case, missing))
+        )
+    return differences
 
 
 def republished(base: dict[str, object], head: dict[str, object]) -> list[str]:
@@ -287,6 +423,16 @@ def price_gate(
             "its result rests on code nobody has to review. Add them to factory/policy.yaml."
         )
         return GateResult(GATE, "fail", summary, tuple(unprotected), data)
+
+    history = history_problems(before, after)
+    data["history"] = history
+    if history:
+        summary = (
+            "The history of published rate tables does not allow this change. A published "
+            "rate table is never changed, removed from the history or published again with "
+            "other contents, and the label does not change that."
+        )
+        return GateResult(GATE, "fail", summary, tuple(history[:SHOWN]), data)
 
     changed_tables = republished(before, after)
     data["republished"] = changed_tables

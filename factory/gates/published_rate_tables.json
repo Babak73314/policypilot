@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "about": "Every rate table ever published, one entry per product code and rate-table version, with the digest of the table (its version, effective date and factors, as the price snapshot computes it). Entries are only ever added at the end: the price gate fails, whatever the label says, when an entry is removed, reordered or rewritten, or when a table is priced under a recorded version with other contents. The first 13 entries were taken on 16 December 2026 from data/seed/products.yaml as committed in a456c65, its only revision in this repository's history.",
+  "tables": [
+    {
+      "product": "EVERGREEN-AUTO-COMPREHENSIVE",
+      "version": "2026.1",
+      "sha256": "17b4f7570ee490ed7ffaeab9dac213dfd7a4fd891194bbbe76cc9f6213a22310"
+    },
+    {
+      "product": "EVERGREEN-AUTO-STANDARD",
+      "version": "2026.1",
+      "sha256": "acd1c57d797de11fa04b5373ed37cc767c079a340246641126c65797a267e59d"
+    },
+    {
+      "product": "EVERGREEN-SILVER-FAMILY",
+      "version": "2026.1",
+      "sha256": "9857973df5c799cac91b57f09c9dfc1f6603e576d9378c04eaced76865d27740"
+    },
+    {
+      "product": "EVERGREEN-TERM-20",
+      "version": "2026.1",
+      "sha256": "036071246f9b5869c2155133ddfca8dc638bd5cfd1c7edc82e91e0e918971224"
+    },
+    {
+      "product": "KESTREL-TERM-10",
+      "version": "2026.1",
+      "sha256": "80712fdb2584413fdee3619e7aeaa9558b00e7d254039a9229f333e50514241d"
+    },
+    {
+      "product": "KESTREL-TERM-20",
+      "version": "2026.1",
+      "sha256": "57e56ec8d43bdc6a1852a1586c6c2e2140f6fe1a62b2cafd407c891a48b9f873"
+    },
+    {
+      "product": "KESTREL-TERM-30",
+      "version": "2026.1",
+      "sha256": "4fa0dd99a43fd904e96819f1a0970fd00ef79036bbf63175dd3e2f1e552cfc70"
+    },
+    {
+      "product": "SOLACE-BRONZE",
+      "version": "2026.1",
+      "sha256": "adbc1fd6670447ccb512efc7283af6a8f9ca35145bdbad154193c7a53d3238de"
+    },
+    {
+      "product": "SOLACE-GOLD",
+      "version": "2026.1",
+      "sha256": "4476ba5185e57dc3303a659e8ada8342ca853d4c891df3cdfab754c505acbbad"
+    },
+    {
+      "product": "SOLACE-SILVER",
+      "version": "2026.1",
+      "sha256": "4f2c7de7dc00428355d819d0a5cef1611fc4bad90f338432cd602da4128eaf2a"
+    },
+    {
+      "product": "TOLLGATE-COMPREHENSIVE",
+      "version": "2026.1",
+      "sha256": "c383537657126c1911cb6549240d9adfbc7de704e33be83646de2afe7b51f54f"
+    },
+    {
+      "product": "TOLLGATE-LIABILITY",
+      "version": "2026.1",
+      "sha256": "89effc438156c6b03d5eb3131a03b9bb545b4dd39f22dc5da1da212fe7b6b445"
+    },
+    {
+      "product": "TOLLGATE-STANDARD",
+      "version": "2026.1",
+      "sha256": "c1d2edd5a24928af75db06b451d13e079c1b74c3c449523af23741444d046827"
+    }
+  ]
+}
