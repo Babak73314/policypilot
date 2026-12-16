@@ -60,7 +60,7 @@ def green(names: tuple[str, ...] = ("lint",), **changed: object) -> list[dict[st
     ]
 
 
-def actions(jobs: dict[str, str | None] | None = None) -> dict[str, object]:
+def actions(jobs: dict[str, str | None] | None = None, number: int = 7) -> dict[str, object]:
     """The Actions API's answers for the required checks: for each `<workflow>/<job>`,
     the latest run of that workflow for the head and its job, ended with the given
     conclusion (None: not finished; a check left out: no run at all). The anchor's
@@ -89,8 +89,9 @@ def actions(jobs: dict[str, str | None] | None = None) -> dict[str, object]:
             "id": run_id,
             "path": f".github/workflows/{workflow}",
             "head_sha": "b" * 40 if target else "@HEAD",
-            "display_title": "factory-anchor @HEAD" if target else "a commit",
+            "display_title": f"factory-anchor {number} @HEAD" if target else "a commit",
             "event": "pull_request_target" if target else "pull_request",
+            "pull_requests": [] if target else [{"number": number}],
             "run_number": 1,
             "run_attempt": 1,
         }
@@ -271,6 +272,7 @@ class Factory:
         *,
         checks: list[dict[str, object]] | None = None,
         jobs: dict[str, str | None] | None = None,
+        runs_for: int = 7,
         **pull: object,
     ) -> None:
         branch = f"factory/{self.run}"
@@ -298,7 +300,7 @@ class Factory:
                         "total_count": 0,
                         "statuses": [],
                     },
-                    **actions(jobs),
+                    **actions(jobs, runs_for),
                 }
             )
         )
@@ -1261,7 +1263,7 @@ def test_publishing_refuses_a_remote_that_pushes_elsewhere(factory: Factory) -> 
     other = factory.tmp / "elsewhere.git"
     subprocess.run(["git", "init", "--quiet", "--bare", str(other)], check=True)
     git(factory.tree, "config", "remote.origin.pushurl", str(other))
-    assert "pushes to another place" in factory.tool("publish", expect=1)
+    assert "one and the same place" in factory.tool("publish", expect=1)
     assert git(other, "branch", "--list") == ""
 
 
@@ -1340,3 +1342,67 @@ def test_a_return_interrupted_before_the_marker_moved_is_finished_by_the_next_co
     data = json.loads(marker.read_text())
     marker.write_text(json.dumps({**data, "round": 1}))
     assert "round 2" in factory.tool("begin", "build")
+
+
+# --------------------------------------------------------------------------- the third pass
+
+
+def test_a_poll_that_cannot_finish_leaves_a_failure_not_the_earlier_green(
+    factory: Factory,
+) -> None:
+    """The review's case: a green poll, then GitHub fails during the next one, and the
+    earlier green carried the decision."""
+    factory.up_to_the_decision()
+    assert factory.record()["checks"][-1]["passed"] is True  # type: ignore[index]
+    store = json.loads(factory.store.read_text())
+    del store["GET repos/owner/name/commits/@HEAD/check-runs?per_page=100&page=1"]
+    factory.store.write_text(json.dumps(store))
+    factory.tool("checks", "--wait", "0", expect=1)
+    assert factory.record()["checks"][-1]["error"] == "being read"  # type: ignore[index]
+    assert "escalate (proposed: merge)" in factory.decide()
+
+
+def test_a_run_for_another_pull_request_with_the_same_commit_is_not_this_ones(
+    factory: Factory,
+) -> None:
+    """The review's case: a green anchor (and green jobs) of pull request 8, at the
+    same commit, taken for pull request 7."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.github(runs_for=8)
+    factory.tool("publish")
+    out = factory.tool("checks", "--wait", "0")
+    assert "missing: " + ", ".join(REQUIRED) in out
+
+
+def test_publishing_refuses_a_remote_with_two_push_urls(factory: Factory) -> None:
+    """The review's case: git pushes to every push URL of a remote."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.github()
+    other = factory.tmp / "second.git"
+    subprocess.run(["git", "init", "--quiet", "--bare", str(other)], check=True)
+    git(factory.tree, "config", "--add", "remote.origin.pushurl", GITHUB_URL)
+    git(factory.tree, "config", "--add", "remote.origin.pushurl", str(other))
+    assert "one and the same place" in factory.tool("publish", expect=1)
+    assert git(other, "branch", "--list") == ""
+
+
+def test_nothing_is_published_that_the_verifier_did_not_read(factory: Factory) -> None:
+    """The review's case: a commit after the verdict was pushed before anything
+    noticed it."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.github()
+    factory.work("docs/late.md", "Written after the verifier read the diff.\n")
+    assert "changed after the verifier read it" in factory.tool("publish", expect=1)
+    assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""

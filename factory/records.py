@@ -424,8 +424,12 @@ def repository_slug() -> str:
     found = _REMOTE.fullmatch(git("config", "--get", "remote.origin.url"))
     if found is None:
         fail("the 'origin' remote is not a GitHub repository")
-    if git("remote", "get-url", "origin") != git("remote", "get-url", "--push", "origin"):
-        fail("'origin' pushes to another place than it fetches from")
+    # A remote can list several URLs, and git pushes to every push URL: there must be
+    # exactly one of each, and they must be the same place.
+    fetch = git("remote", "get-url", "--all", "origin").splitlines()
+    push = git("remote", "get-url", "--all", "--push", "origin").splitlines()
+    if len(fetch) != 1 or push != fetch:
+        fail("'origin' must fetch from and push to one and the same place")
     return found.group("slug")
 
 
@@ -853,6 +857,15 @@ def cmd_publish(args: argparse.Namespace) -> None:
     branch, slug = str(data["branch"]), repository_slug()
     if git("rev-parse", "--abbrev-ref", "HEAD") != branch:
         fail(f"the current branch is not {branch}")
+    verify = latest(data, "verify", round_number)
+    if git("status", "--porcelain", "--", ".", f":(exclude){rules.records}{run}"):
+        fail("the working tree holds uncommitted work; nothing is published")
+    if field(verify, "impl") != implementation(rules, run):
+        # Nothing leaves the machine that the gates and the verifier did not see.
+        fail(
+            "the work or its spec changed after the verifier read it, so it is not "
+            "published; record 'escalate stage-failed' or run the round again"
+        )
     # Whatever the checks said before, they were about another publication.
     entries(data, "checks").append(
         {"round": round_number, "at": state.now(), "passed": False, "error": "published again"}
@@ -935,18 +948,27 @@ def _number(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
-def find_job(slug: str, check: str, head: str) -> dict[str, object] | None:
+def find_job(slug: str, check: str, head: str, number: int) -> dict[str, object] | None:
     """The job a required check names (`<workflow file>/<job>`), in the latest run of
-    that workflow for the commit `head`, or None when there is none yet.
+    that workflow for pull request `number` at the commit `head`, or None when there is
+    none yet.
 
-    A `pull_request` workflow runs for the pull request's head. A `pull_request_target`
-    workflow runs for the base branch's commit; it names the head it judged at the end
-    of its run name, so that is how its runs are found.
+    A `pull_request` workflow runs for the pull request's head and lists the pull
+    request it ran for. A `pull_request_target` workflow runs for the base branch's
+    commit; its run name ends with the number of the pull request and the head it
+    judged, so that is how its runs are found. A run for another pull request with the
+    same commit is not this one's.
     """
     workflow, job = check.split("/", 1)
     path = f".github/workflows/{workflow}"
     listed = gh_api(f"repos/{slug}/actions/workflows/{workflow}/runs?head_sha={head}&per_page=100")
-    runs = [item for item in dicts(listed, "workflow_runs") if item.get("head_sha") == head]
+    runs = [
+        item
+        for item in dicts(listed, "workflow_runs")
+        if item.get("head_sha") == head
+        and item.get("event") == "pull_request"
+        and number in [field(pull, "number") for pull in dicts(item, "pull_requests")]
+    ]
     if not runs:
         listed = gh_api(
             f"repos/{slug}/actions/workflows/{workflow}/runs?event=pull_request_target&per_page=100"
@@ -954,7 +976,8 @@ def find_job(slug: str, check: str, head: str) -> dict[str, object] | None:
         runs = [
             item
             for item in dicts(listed, "workflow_runs")
-            if str(item.get("display_title") or "").split()[-1:] == [head]
+            if item.get("event") == "pull_request_target"
+            and str(item.get("display_title") or "").split()[-2:] == [str(number), head]
         ]
     runs = [item for item in runs if str(item.get("path") or "").split("@")[0] == path]
     if not runs:
@@ -986,7 +1009,7 @@ def cmd_checks(args: argparse.Namespace) -> None:
     active, rules, run, round_number, data = opened()
     between_stages(active)
     number = field(data.get("pull_request"), "number")
-    if number is None:
+    if isinstance(number, bool) or not isinstance(number, int):
         fail("the run has no pull request yet; run 'publish' first")
     if git("status", "--porcelain", "--", ".", f":(exclude){rules.records}{run}"):
         fail("the working tree holds uncommitted work; the checks judge commits")
@@ -1000,6 +1023,13 @@ def cmd_checks(args: argparse.Namespace) -> None:
         save(rules, run, data)
         fail(reason)
 
+    # Until this poll is recorded in full, the latest entry of the round says that the
+    # checks are being read: if GitHub cannot be asked, or the tool stops, an earlier
+    # green poll does not stand in for this one.
+    entries(data, "checks").append(
+        {"round": round_number, "at": state.now(), "passed": False, "error": "being read"}
+    )
+    save(rules, run, data)
     deadline = time.monotonic() + max(args.wait, 0) * 60
     while True:
         problem = pull_request_problem(
@@ -1009,7 +1039,7 @@ def cmd_checks(args: argparse.Namespace) -> None:
         if problem is not None:
             refuse(f"the pull request is not at the local commit ({problem}); run 'publish' again")
         runs, complete = check_runs(slug, head)
-        jobs = {check: find_job(slug, check, head) for check in rules.required_checks}
+        jobs = {check: find_job(slug, check, head, number) for check in rules.required_checks}
         statuses = gh_api(f"repos/{slug}/commits/{head}/status?per_page=100")
         judged = judge_checks(rules.required_checks, jobs, runs, statuses, complete=complete)
         if judged["finished"] or time.monotonic() >= deadline:

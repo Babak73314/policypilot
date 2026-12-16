@@ -439,6 +439,22 @@ def test_of_two_runs_with_one_name_the_later_one_counts_and_a_queued_one_is_late
     assert "lint" in judged(runs=[late, queued])["pending"]  # type: ignore[operator]
 
 
+def test_a_failed_check_is_not_hidden_by_another_check_of_the_same_name() -> None:
+    """The review's case: two checks named alike in different suites, the older one
+    failed and the newer one passed."""
+    failed = check(
+        "lint", "failure", id=1, started_at="2026-12-01T09:00:00Z", check_suite={"id": 10}
+    )
+    other = check(
+        "lint", "success", id=2, started_at="2026-12-01T09:05:00Z", check_suite={"id": 20}
+    )
+    assert "lint" in judged(runs=[failed, other])["failed"]  # type: ignore[operator]
+    retried = check(
+        "lint", "success", id=3, started_at="2026-12-01T09:06:00Z", check_suite={"id": 10}
+    )
+    assert judged(runs=[failed, other, retried])["passed"] is True
+
+
 def test_names_from_the_api_are_recorded_without_what_must_not_be_public() -> None:
     """The review's case: a check whose name held an e-mail address made the record
     impossible to commit."""

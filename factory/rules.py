@@ -304,12 +304,16 @@ def judge_checks(
             pending.append(name)
         elif result != "success":
             failed.append(name)
-    newest: dict[str, dict[str, object]] = {}
+    # Runs of one name in one check suite are attempts at one check: the newest counts.
+    # Runs of one name in different suites (another workflow, another app) are
+    # different checks, and each counts.
+    newest: dict[tuple[str, str], dict[str, object]] = {}
     for item in runs:
-        held = newest.get(str(item.get("name")))
+        key = (str(item.get("name")), str(field(item.get("check_suite"), "id")))
+        held = newest.get(key)
         if held is None or _newest(item) >= _newest(held):
-            newest[str(item.get("name"))] = item
-    for raw, item in sorted(newest.items()):
+            newest[key] = item
+    for (raw, _), item in sorted(newest.items()):
         name = public.redact(raw)
         finished = item.get("status") == "completed"
         result = str(item.get("conclusion") if finished else item.get("status"))
