@@ -199,6 +199,9 @@ class Factory:
 
     def __init__(self, tree: Path, tmp_path: Path, *, full_grid: bool = False) -> None:
         self.tree, self.tmp, self.run, self.agents = tree, tmp_path, "", 0
+        # The model each agent's transcript names, and the usage of its first request.
+        self.models: dict[str, str] = {}
+        self.usage: object = "complete"
         self.target: Path | None = None
         if not full_grid:
             # These tests are about the record tool. The price gate still runs in each
@@ -272,7 +275,11 @@ class Factory:
             agent_id,
             last_assistant_message=message,
             agent_transcript_path=str(
-                transcript(self.tmp / f"{agent_id}.jsonl", model=f"model-of-{agent}")
+                transcript(
+                    self.tmp / f"{agent_id}.jsonl",
+                    model=self.models.get(agent, f"model-of-{agent}"),
+                    usage=self.usage,
+                )
             ),
         )
 
@@ -497,13 +504,15 @@ def test_a_run_in_the_skills_own_order_ends_accepted(tree: Path, tmp_path: Path)
 
 
 def test_evidence_taken_before_a_change_does_not_carry_a_merge(factory: Factory) -> None:
+    """Since the fourth review (F12) the approver is not even started on such evidence:
+    the round is escalated by the record tool instead."""
     factory.up_to_the_decision()
     factory.work("docs/later.md", "Added after the gates, the verdict and the checks.\n")
-    out = factory.decide()
-    assert "decision recorded: escalate (proposed: merge)" in out
-    text = (factory.folder / "decision.md").read_text()
-    for what in ("gate results", "verdict", "checks"):
-        assert f"The {what} of this round were taken for another state of the work." in text
+    out = factory.tool("begin", "approve", expect=1)
+    assert "the checks were read for another state of the work" in out
+    factory.tool("record-decision", stdin=MERGE, expect=1)
+    assert factory.record()["decisions"] == []
+    factory.tool("escalate", "evidence-incomplete")
     assert "closed: escalated" in factory.tool("finish")
 
 
@@ -667,8 +676,12 @@ def test_publishing_again_makes_the_earlier_checks_count_for_nothing(factory: Fa
     factory.up_to_the_decision()
     factory.tool("publish")
     assert factory.record()["checks"][-1]["error"] == "published again"  # type: ignore[index]
-    out = factory.decide()
-    assert "decision recorded: escalate (proposed: merge)" in out
+    assert "read the checks of the pull request first ('checks')" in factory.tool(
+        "begin", "approve", expect=1
+    )
+    # Read again for what is published now, the approver decides on that.
+    factory.tool("checks", "--wait", "0")
+    assert "decision recorded: merge" in factory.decide()
 
 
 def test_a_recorded_summary_flag_does_not_make_the_checks_green(factory: Factory) -> None:
@@ -1414,7 +1427,11 @@ def test_a_poll_that_cannot_finish_leaves_a_failure_not_the_earlier_green(
     factory.store.write_text(json.dumps(store))
     factory.tool("checks", "--wait", "0", expect=1)
     assert factory.record()["checks"][-1]["error"] == "being read"  # type: ignore[index]
-    assert "escalate (proposed: merge)" in factory.decide()
+    assert "read the checks of the pull request first ('checks')" in factory.tool(
+        "begin", "approve", expect=1
+    )
+    factory.tool("escalate", "evidence-incomplete")
+    assert "closed: escalated" in factory.tool("finish")
 
 
 @pytest.mark.parametrize("cause", ["a second push URL", "uncommitted work"])
@@ -1435,7 +1452,11 @@ def test_any_refusal_of_a_later_poll_leaves_a_failure(factory: Factory, cause: s
     )
     if cause == "uncommitted work":
         (factory.tree / "docs/not-committed.md").unlink()
-    assert "escalate (proposed: merge)" in factory.decide()
+    else:
+        git(factory.tree, "config", "--unset-all", "remote.origin.pushurl")
+    assert "read the checks of the pull request first ('checks')" in factory.tool(
+        "begin", "approve", expect=1
+    )
 
 
 def test_a_run_for_another_pull_request_with_the_same_commit_is_not_this_ones(
@@ -1719,7 +1740,11 @@ def test_f04_a_green_poll_then_a_failed_read_carries_no_merge(factory: Factory) 
     factory.store.write_text(json.dumps(store))
     factory.tool("checks", "--wait", "0", expect=1)
     assert factory.record()["checks"][-1]["passed"] is False  # type: ignore[index]
-    assert "escalate (proposed: merge)" in factory.decide()
+    assert "read the checks of the pull request first ('checks')" in factory.tool(
+        "begin", "approve", expect=1
+    )
+    factory.tool("escalate", "evidence-incomplete")
+    assert "closed: escalated" in factory.tool("finish")
 
 
 def test_f04_a_poll_refused_during_the_approval_still_ends_the_earlier_green(
@@ -1737,8 +1762,12 @@ def test_f04_a_poll_refused_during_the_approval_still_ends_the_earlier_green(
     agent = factory.agent_starts("approver")
     factory.agent_stops("approver", agent, MERGE)
     factory.tool("end", "approve")
-    out = factory.tool("record-decision")
-    assert "decision recorded: merge" not in out
+    out = factory.tool("record-decision", expect=1)
+    assert "the evidence changed after the approver was given it" in out
+    assert factory.record()["decisions"] == []
+    # A completed poll again, then a fresh approval for it: that one counts.
+    factory.tool("checks", "--wait", "0")
+    assert "decision recorded: merge" in factory.decide()
 
 
 def test_f04_an_interrupted_poll_is_recovered_by_the_next_one(factory: Factory) -> None:
@@ -1948,3 +1977,239 @@ def test_f05_the_record_names_the_run_attempt_and_job_of_each_required_check(
         )
         assert isinstance(item["job"], int)
     assert "decision recorded: merge" in factory.decide()
+
+
+# --- the fourth review: F07 and F12 ----------------------------------------------------
+
+
+def test_f07_one_model_on_both_sides_blocks_even_when_its_usage_is_incomplete(
+    factory: Factory,
+) -> None:
+    """The review's case: incomplete counters dropped the model, and with it the conflict."""
+    factory.models = {"builder": "model-x", "verifier": "model-x"}
+    factory.usage = {"input_tokens": 3}
+    factory.up_to_the_decision()
+    assert "decision recorded: escalate (proposed: merge)" in factory.decide()
+    data = factory.record()
+    built, checked = (
+        next(s for s in data["stages"] if s["stage"] == name)  # type: ignore[union-attr,index]
+        for name in ("build", "verify")
+    )
+    for entry in (built, checked):
+        assert entry["tokens"] is None
+        assert entry["models_reported"] == ["model-x"]
+    assert data["decisions"][-1]["model_independence"] == "conflict"  # type: ignore[index]
+    assert (
+        "a builder of this run also used (model-x)" in (factory.folder / "decision.md").read_text()
+    )
+    assert "closed: escalated" in factory.tool("finish")
+
+
+def second_round(factory: Factory, verifier_model: str) -> str:
+    """Round 1 on one builder model, failed and returned; round 2 on another builder
+    model, judged by a verifier on `verifier_model`. Returns what was decided."""
+    factory.models = {"builder": "model-x", "verifier": "model-v", "approver": "model-z"}
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify("VERDICT: fail\n\nThe note is missing a title.")
+    factory.publish()
+    assert "decision recorded: return" in factory.decide("DECISION: return\n\nFix the title.")
+    factory.tool("commit", "decision")
+    factory.models["builder"] = "model-y"
+    factory.build("docs/note.md", "# A note\n\nWith a title.\n")
+    factory.tool("gates")
+    factory.models["verifier"] = verifier_model
+    factory.verify()
+    factory.publish()
+    return factory.decide()
+
+
+def test_f07_round_ones_builder_model_cannot_judge_round_two(factory: Factory) -> None:
+    out = second_round(factory, "model-x")
+    assert "decision recorded: escalate (proposed: merge)" in out
+    assert (
+        "a builder of this run also used (model-x)" in (factory.folder / "decision.md").read_text()
+    )
+
+
+def test_f07_a_returned_run_is_accepted_after_an_independent_second_round(
+    factory: Factory,
+) -> None:
+    """Cross-cutting scenario 2."""
+    assert "decision recorded: merge" in second_round(factory, "model-v")
+    assert "closed: accepted" in factory.tool("finish")
+    data = factory.record()
+    assert data["decisions"][-1]["model_independence"] == "different"  # type: ignore[index]
+    assert [s["models_reported"] for s in data["stages"] if s["stage"] == "build"] == [  # type: ignore[union-attr,index]
+        ["model-x"],
+        ["model-y"],
+    ]
+    assert validate_run(data) == []
+    assert "well-formed" in factory.tool("validate")
+
+
+@pytest.mark.parametrize(
+    ("layout", "models"),
+    [
+        pytest.param({"usage": {"input_tokens": 3}}, ["model-a"], id="incomplete counters"),
+        pytest.param({"extra": "not json\n"}, ["model-a"], id="an unreadable line"),
+        pytest.param(
+            {"extra": '{"type": "assistant", "message": null}\n'}, ["model-a"], id="no message"
+        ),
+        pytest.param({"model": ""}, [], id="no model named"),
+    ],
+)
+def test_f07_the_models_are_kept_whether_or_not_the_counts_are_complete(
+    factory: Factory, tmp_path: Path, layout: dict[str, object], models: list[str]
+) -> None:
+    usage = usage_of(factory, tmp_path, **layout)
+    assert usage["models"] == models
+    if layout.get("model") != "":
+        assert usage["tokens"] is None
+        assert "could not be read completely" in str(usage["note"])
+
+
+def test_f07_a_missing_transcript_names_no_model(factory: Factory, tmp_path: Path) -> None:
+    sys.path.insert(0, str(factory.tree))
+    from factory.hooks import stage as stage_hook
+
+    usage = stage_hook.read_usage(tmp_path / "no-such-transcript.jsonl")
+    assert (usage["tokens"], usage.get("models")) == (None, None)
+    assert usage["note"] == "The subagent transcript was not found."
+
+
+def test_f07_a_verifier_without_a_readable_transcript_leaves_independence_unestablished(
+    factory: Factory,
+) -> None:
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.tool("begin", "verify")
+    agent = factory.agent_starts("verifier")
+    factory.hook(
+        "SubagentStop",
+        "verifier",
+        agent,
+        last_assistant_message=PASS,
+        agent_transcript_path=str(factory.tmp / "no-such-transcript.jsonl"),
+    )
+    factory.tool("end", "verify")
+    factory.tool("record-verify")
+    factory.tool("commit", "gates and verification")
+    factory.publish()
+    assert "decision recorded: merge" in factory.decide()
+    data = factory.record()
+    checked = next(s for s in data["stages"] if s["stage"] == "verify")  # type: ignore[union-attr,index]
+    assert checked["models_reported"] == []
+    assert "No agent of this stage reported a model" in checked["models_note"]
+    assert data["decisions"][-1]["model_independence"] == "not established"  # type: ignore[index]
+    assert "not established" in (factory.folder / "decision.md").read_text()
+
+
+def test_f12_the_approver_starts_only_on_published_work_with_completed_checks(
+    factory: Factory,
+) -> None:
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    assert "record the verifier's verdict first" in factory.tool("begin", "approve", expect=1)
+    factory.verify()
+    assert "publish the round first" in factory.tool("begin", "approve", expect=1)
+    factory.github()
+    factory.tool("publish")
+    assert "read the checks of the pull request first" in factory.tool("begin", "approve", expect=1)
+    factory.tool("checks", "--wait", "0")
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+
+
+def approver_proposes_merge(factory: Factory) -> None:
+    factory.tool("begin", "approve")
+    agent = factory.agent_starts("approver")
+    factory.agent_stops("approver", agent, MERGE)
+    factory.tool("end", "approve")
+
+
+@pytest.mark.parametrize(
+    "later", ["a new green poll", "a failed poll", "republication", "a new commit"]
+)
+def test_f12_a_proposal_does_not_outlive_the_evidence_it_was_given(
+    factory: Factory, later: str
+) -> None:
+    """Cross-cutting scenario 8: a stale approval proposal carries no decision."""
+    factory.up_to_the_decision()
+    approver_proposes_merge(factory)
+    if later == "a new green poll":
+        factory.tool("checks", "--wait", "0")
+    elif later == "a failed poll":
+        factory.github(jobs={**dict.fromkeys(REQUIRED, "success"), REQUIRED[0]: "failure"})
+        factory.tool("checks", "--wait", "0")
+    elif later == "republication":
+        factory.tool("publish")
+    else:
+        factory.work("docs/later.md", "Added after the approver was started.\n")
+    out = factory.tool("record-decision", expect=1)
+    assert "the evidence changed after the approver was given it" in out
+    assert factory.record()["decisions"] == []
+    assert "Decide factory run" not in out
+
+    if later == "a new commit":
+        assert "another state of the work" in factory.tool("begin", "approve", expect=1)
+        factory.tool("escalate", "evidence-incomplete")
+        assert "closed: escalated" in factory.tool("finish")
+        return
+    if later == "republication":
+        factory.tool("checks", "--wait", "0")
+    # The approver is asked again, on the evidence as it now stands.
+    approver_proposes_merge(factory)
+    out = factory.tool("record-decision")
+    if later == "a failed poll":
+        assert "decision recorded: merge" not in out
+        assert factory.record()["outcome"] != "accepted"
+    else:
+        assert "decision recorded: merge" in out
+        assert "closed: accepted" in factory.tool("finish")
+        assert validate_run(factory.record()) == []
+
+
+def test_f12_the_same_evidence_is_not_put_to_the_approver_twice(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    approver_proposes_merge(factory)
+    assert "already had its approve stage" in factory.tool("begin", "approve", expect=1)
+    out = factory.tool("record-decision")
+    assert "decision recorded: merge" in out
+    entry = factory.record()["decisions"][-1]  # type: ignore[index]
+    stage = [s for s in factory.record()["stages"] if s["stage"] == "approve"][-1]  # type: ignore[union-attr,index]
+    assert entry["evidence_sha256"] == stage["evidence_sha256"]
+
+
+def test_f08_validate_reads_the_history_an_accepted_record_names(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    assert "well-formed" in factory.tool("validate")
+    record = factory.folder / "run.json"
+    good = record.read_text()
+    base = git(factory.tree, "rev-parse", "main")
+
+    # Another commit of the repository, named consistently everywhere the decision is:
+    # the record alone looks right; its history does not.
+    data = json.loads(good)
+    data["reviewed"]["commit"] = base
+    data["decisions"][-1]["head_commit"] = base
+    record.write_text(json.dumps(data))
+    out = factory.tool("validate", expect=1)
+    assert "does not come before" in out
+    assert "the reviewed commit does not hold the implementation the record names" in out
+
+    data = json.loads(good)
+    data["reviewed"]["commit"] = data["decisions"][-1]["head_commit"] = "d" * 40
+    record.write_text(json.dumps(data))
+    out = factory.tool("validate", expect=1)
+    assert f"the commit the decision was recorded for ({'d' * 40}) is not in this" in out
+    record.write_text(good)
+    assert "well-formed" in factory.tool("validate")

@@ -83,7 +83,13 @@ exactly the prompt the tool prints, and report truthfully.
 7. **Decide.** Run `... begin approve`, start the `approver` agent with the printed
    prompt, then run `... end approve` and `... record-decision` (standard input as in
    step 5). The tool holds the approver's proposal to fixed rules and prints what it
-   recorded.
+   recorded. `begin approve` needs the published work and a completed poll of its
+   checks (failed checks are complete; a poll that could not finish is not), and the
+   proposal counts only for the evidence the approver was given: if `publish`,
+   `checks` or a commit changed it before `record-decision`, nothing is recorded; run
+   `... checks` if it is not current, then `... begin approve` again. If the checks
+   cannot be read, or the work changed after its evidence was taken, run
+   `... escalate evidence-incomplete` and `... finish`.
    - `return`: run `... commit "decision"` and go back to step 3 for the next round.
      The next build prompt points the builder at the approver's reasons and at the
      checks that failed.

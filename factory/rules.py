@@ -20,6 +20,8 @@ The checks GitHub runs, and the person who merges, do not depend on them.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Sequence
 
@@ -44,6 +46,9 @@ TOKEN_KEYS = (
 FETCHED = "fetched"
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 _SHA = re.compile(r"[0-9a-f]{40}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+# What `end` writes into a verify or approve stage whose result the hook captured.
+CAPTURED = "captured by the SubagentStop hook"
 
 
 def keyword(message: str, name: str, allowed: Sequence[str]) -> str | None:
@@ -76,6 +81,22 @@ def latest(data: object, key: str, round_number: object) -> dict[str, object] | 
     return matching[-1] if matching else None
 
 
+def evidence_digest(data: object, round_number: object, impl: object) -> str:
+    """A digest of what the approver of a round decides on: the implementation, the
+    round's gate results, verdict and checks, and the pull request. A proposal counts
+    only for the evidence it was given; any change to these makes it stale."""
+    number = field(field(data, "pull_request"), "number")
+    payload = {
+        "impl": impl,
+        "gates": latest(data, "gates", round_number),
+        "verify": latest(data, "verify", round_number),
+        "checks": latest(data, "checks", round_number),
+        "pull_request": number,
+    }
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
 def _gate_blockers(results: dict[str, object], *, for_return: bool) -> list[str]:
     blockers: list[str] = []
     tail = "; a person decides, not another round." if for_return else "."
@@ -97,11 +118,32 @@ def checks_blockers(checks: object, required: Sequence[str]) -> list[str]:
     if not isinstance(checks, dict):
         return ["No checks of the pull request were recorded for this round."]
     problems: list[str] = []
-    results = {
-        str(item.get("name")): item.get("result")
-        for item in dicts(checks, "results")
-        if item.get("required") is True
-    }
+    results: dict[str, object] = {}
+    runs: dict[str, set[tuple[object, object]]] = {}
+    for item in dicts(checks, "results"):
+        name = str(item.get("name"))
+        if item.get("required") is not True:
+            # Every other check and status counts from its own result, whatever the
+            # summary lists say.
+            result = item.get("result")
+            if name.startswith("status: "):
+                if result != "success":
+                    problems.append(f"The commit status {name[8:]} is {result}.")
+            elif result not in NOT_BLOCKING:
+                problems.append(f"The check {name} did not succeed ({result}).")
+            continue
+        if name in results:
+            problems.append(f"The required check {name} was recorded more than once.")
+        results[name] = item.get("result")
+        workflow = name.split("/", 1)[0]
+        if item.get("workflow") != workflow or not all(
+            _whole(item.get(key)) for key in ("run", "attempt", "job")
+        ):
+            problems.append(f"The required check {name} is not tied to one run, attempt and job.")
+        runs.setdefault(workflow, set()).add((item.get("run"), item.get("attempt")))
+    for workflow, seen in sorted(runs.items()):
+        if len(seen) > 1:
+            problems.append(f"The required jobs of {workflow} come from more than one run.")
     if field(checks, "required") != list(required):
         problems.append("The checks were read against another list of required checks.")
     for name in required:
@@ -115,17 +157,50 @@ def checks_blockers(checks: object, required: Sequence[str]) -> list[str]:
     return problems
 
 
-def _models(data: object, stage: str, round_number: object) -> set[str]:
+def _models(data: object, stage: str, rounds: set[object]) -> tuple[set[str], bool]:
+    """The models the stages `stage` of these rounds reported, and whether every such
+    stage reported at least one (otherwise what was used is not fully known)."""
     found: set[str] = set()
-    for entry in dicts(data, "stages"):
+    known = True
+    matching = [
+        entry
+        for entry in dicts(data, "stages")
+        if entry.get("stage") == stage and entry.get("round") in rounds
+    ]
+    for entry in matching:
         reported = entry.get("models_reported")
-        if (
-            entry.get("stage") == stage
-            and entry.get("round") == round_number
-            and isinstance(reported, list)
-        ):
-            found.update(model for model in reported if isinstance(model, str))
-    return found
+        names = (
+            [m for m in reported if isinstance(m, str) and m] if isinstance(reported, list) else []
+        )
+        found.update(names)
+        known = known and bool(names)
+    return found, known and bool(matching)
+
+
+def model_independence(data: object, round_number: object) -> tuple[str, list[str]]:
+    """Whether the verifier of a round ran on a model that no builder of the run used, up
+    to and including that round: every build so far went into the implementation it
+    judged.
+
+    `conflict` when a model is on both sides; `different` when both sides reported
+    their models and none is shared; `not established` when a side reported none.
+    Missing evidence is never taken for independence.
+    """
+    rounds = {
+        entry.get("round")
+        for entry in dicts(data, "stages")
+        if entry.get("stage") == "build"
+        and isinstance(entry.get("round"), int)
+        and isinstance(round_number, int)
+        and int(entry["round"]) <= round_number  # type: ignore[call-overload]
+    }
+    built, built_known = _models(data, "build", rounds)
+    checked, checked_known = _models(data, "verify", {round_number})
+    if shared := sorted(built & checked):
+        return "conflict", shared
+    if built_known and checked_known:
+        return "different", []
+    return "not established", []
 
 
 def merge_blockers(
@@ -165,12 +240,21 @@ def merge_blockers(
         blockers.append(
             "The verifier's verdict was not captured by the stage hook, so it does not count."
         )
-    shared = _models(data, "verify", round_number) & _models(data, "build", round_number)
-    if shared:
+    independence, shared = model_independence(data, round_number)
+    if independence == "conflict":
         blockers.append(
-            f"The verifier ran on a model the builder also used ({', '.join(sorted(shared))})."
+            f"The verifier ran on a model a builder of this run also used ({', '.join(shared)})."
         )
     blockers += checks_blockers(checks, required)
+    number = field(field(data, "pull_request"), "number")
+    if checks is not None and (not _whole(number) or checks.get("pull_request") != number):
+        blockers.append("The checks were read for another pull request than the run's.")
+    published = field(data, "published")
+    head = field(checks, "head_commit")
+    if checks is not None and (
+        not isinstance(head, str) or not _SHA.fullmatch(head) or field(published, "head") != head
+    ):
+        blockers.append("The checks were read for another commit than the one published.")
     if not isinstance(impl, str) or not impl:
         blockers.append("The implementation under decision could not be identified.")
     for what, entry in (("gate results", gates), ("verdict", verify), ("checks", checks)):
@@ -389,6 +473,24 @@ def _stage_problems(stages: list[object]) -> list[str]:
         if stage.get("stage_id") in seen:
             problems.append(f"{where}: its stage id is used twice")
         seen.add(stage.get("stage_id"))
+        started, ended = stage.get("started_at"), stage.get("ended_at")
+        if isinstance(started, str) and isinstance(ended, str) and ended < started:
+            problems.append(f"{where}: it ended before it started")
+        if not _whole(stage.get("round")):
+            problems.append(f"{where}: 'round' is not a round number")
+        captured = stage.get("agents_captured")
+        if captured is not None and not (
+            isinstance(captured, int) and not isinstance(captured, bool) and captured >= 0
+        ):
+            problems.append(f"{where}: 'agents_captured' is not a count")
+        if stage.get("stage") in ("verify", "approve"):
+            digest = stage.get("result_sha256")
+            if (stage.get("result") == CAPTURED) != (
+                isinstance(digest, str) and _HEX64.fullmatch(digest) is not None
+            ):
+                problems.append(f"{where}: its result and its result digest do not agree")
+            if stage.get("result") == CAPTURED and captured != 1:
+                problems.append(f"{where}: a captured result comes from exactly one agent")
         if stage.get("cost_usd") is not None:
             problems.append(f"{where}: 'cost_usd' must stay empty; no tool reports it")
         tokens = stage.get("tokens")
@@ -409,7 +511,10 @@ def _captured(data: dict[str, object], entry: dict[str, object], stage: str) -> 
         item.get("stage") == stage
         and item.get("stage_id") == entry.get("stage_id")
         and item.get("round") == entry.get("round")
+        and item.get("result") == CAPTURED
+        and item.get("agents_captured") == 1
         and isinstance(item.get("result_sha256"), str)
+        and _HEX64.fullmatch(str(item.get("result_sha256"))) is not None
         and item.get("result_sha256") == entry.get("result_sha256")
         for item in dicts(data, "stages")
     )
@@ -460,9 +565,31 @@ def validate_run(data: object, required: Sequence[str] | None = None) -> list[st
     if problems:
         return problems
 
+    if not _HEX64.fullmatch(str(data.get("intent_sha256"))):
+        problems.append("'intent_sha256' is not a digest")
+    spec = data.get("spec")
+    if spec is not None and not (
+        isinstance(spec, dict) and _HEX64.fullmatch(str(spec.get("sha256"))) is not None
+    ):
+        problems.append("'spec' does not hold the digest of a checked spec")
     built = sum(1 for stage in dicts(data, "stages") if stage.get("stage") == "build")
     if data["rounds"] != built:
         problems.append("'rounds' is not the number of build stages")
+    if any(stage.get("stage") == "build" for stage in dicts(data, "stages")) and spec is None:
+        problems.append("a build began without a checked spec")
+    order = {"spec": 0, "build": 1, "verify": 2, "approve": 3}
+    previous = (0, -1)
+    for stage in dicts(data, "stages"):
+        number = stage["round"]
+        here = (number if isinstance(number, int) else 0, order[str(stage["stage"])])
+        if here < previous:
+            problems.append(f"the {stage['stage']} stage of round {stage['round']} is out of order")
+        previous = max(previous, here)
+        if stage["stage"] in ("verify", "approve") and not any(
+            other.get("stage") == "build" and other.get("round") == stage["round"]
+            for other in dicts(data, "stages")
+        ):
+            problems.append(f"round {stage['round']} has a {stage['stage']} stage but no build")
     decisions = dicts(data, "decisions")
     if data["returns"] != sum(1 for entry in decisions if entry.get("recorded") == "return"):
         problems.append("'returns' is not the number of recorded returns")
@@ -480,6 +607,24 @@ def validate_run(data: object, required: Sequence[str] | None = None) -> list[st
                 f"the {entry.get('recorded')} of round {entry.get('round')} does not rest on "
                 "a proposal the stage hook captured"
             )
+        if entry.get("recorded") in ("merge", "return"):
+            approve = [
+                stage
+                for stage in dicts(data, "stages")
+                if stage.get("stage_id") == entry.get("stage_id")
+            ]
+            digest = entry.get("evidence_sha256")
+            if (
+                not isinstance(digest, str)
+                or not _HEX64.fullmatch(digest)
+                or [stage.get("evidence_sha256") for stage in approve] != [digest]
+            ):
+                problems.append(
+                    f"the {entry.get('recorded')} of round {entry.get('round')} is not bound "
+                    "to the evidence its approver was given"
+                )
+        if not _SHA.fullmatch(str(entry.get("head_commit"))):
+            problems.append(f"a decision of round {entry.get('round')} names no commit")
     for entry in dicts(data, "verify"):
         if entry.get("eligible") is True and not _captured(data, entry, "verify"):
             problems.append(
@@ -512,11 +657,23 @@ def validate_run(data: object, required: Sequence[str] | None = None) -> list[st
                 )
             ]
             reviewed = data.get("reviewed")
-            if field(reviewed, "impl") != last.get("impl") or not (
-                isinstance(field(reviewed, "commit"), str)
-                and _SHA.fullmatch(str(field(reviewed, "commit")))
+            if (
+                field(reviewed, "impl") != last.get("impl")
+                or field(reviewed, "commit") != last.get("head_commit")
+                or not _SHA.fullmatch(str(field(reviewed, "commit")))
             ):
-                problems.append("an accepted run names the commit and implementation it reviewed")
+                problems.append(
+                    "an accepted run names the commit and implementation its decision was "
+                    "recorded for"
+                )
+            if last.get("evidence_sha256") != evidence_digest(
+                data, last.get("round"), last.get("impl")
+            ):
+                problems.append(
+                    "the evidence the record holds is not the evidence the merge was decided on"
+                )
+            if last.get("model_independence") not in ("different", "not established"):
+                problems.append("an accepted run records how its models were checked")
         staged = {stage.get("stage") for stage in dicts(data, "stages")}
         if missing := sorted(set(AGENT_OF) - staged):
             problems.append(

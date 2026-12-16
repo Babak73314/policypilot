@@ -16,8 +16,10 @@ from factory.rules import (
 
 IMPL = "i" * 64
 REQUIRED = ("ci.yml/api", "factory-gates.yml/factory-gates")
-VERDICT_SHA = "v" * 64
-PROPOSAL_SHA = "p" * 64
+VERDICT_SHA = "e" * 64
+PROPOSAL_SHA = "f" * 64
+PUBLISHED = "c" * 40
+REVIEWED = "a" * 40
 
 
 def green_checks(impl: str = IMPL, **changed: object) -> dict[str, object]:
@@ -31,10 +33,30 @@ def green_checks(impl: str = IMPL, **changed: object) -> dict[str, object]:
         "missing": [],
         "pending": [],
         "failed": [],
-        "results": [{"name": name, "result": "success", "required": True} for name in REQUIRED],
+        "pull_request": 7,
+        "head_commit": PUBLISHED,
+        "results": [required_result(name) for name in REQUIRED],
     }
     entry.update(changed)
     return entry
+
+
+def required_result(name: str, result: str = "success", **changed: object) -> dict[str, object]:
+    """A required check's result as the record tool writes it: one job of one attempt of
+    one run of its workflow."""
+    workflow = name.split("/", 1)[0]
+    run = 100 + REQUIRED.index(name) if name in REQUIRED else 99
+    return {
+        "name": name,
+        "result": result,
+        "required": True,
+        "workflow": workflow,
+        "run": run,
+        "attempt": 1,
+        "event": "pull_request",
+        "job": run * 100 + 1,
+        **changed,
+    }
 
 
 def gate_results(
@@ -66,6 +88,8 @@ def evidence(
     data: dict[str, object] = {
         "returns": returns,
         "base_source": "fetched",
+        "pull_request": {"number": 7, "url": None},
+        "published": {"branch": "factory/20261201-0900-add-note", "head": PUBLISHED},
         "gates": [],
         "verify": [],
         "checks": [],
@@ -244,7 +268,7 @@ def test_the_verdict_is_the_first_line_or_nothing(message: str, expected: str | 
                     {"stage": "verify", "round": 1, "models_reported": ["model-a"]},
                 ]
             },
-            "a model the builder also used",
+            "a model a builder of this run also used",
         ),
     ],
 )
@@ -578,7 +602,9 @@ def stage(name: str, round_number: int = 1) -> dict[str, object]:
         "cost_usd": None,
         "cost_note": "none",
     }
+    entry["agents_captured"] = 1
     if name in ("verify", "approve"):
+        entry["result"] = rules.CAPTURED
         entry["result_sha256"] = VERDICT_SHA if name == "verify" else PROPOSAL_SHA
     return entry
 
@@ -590,6 +616,8 @@ MERGE = {
     "proposal_eligible": True,
     "stage_id": "approve-1-0000",
     "result_sha256": PROPOSAL_SHA,
+    "head_commit": REVIEWED,
+    "model_independence": "not established",
     "impl": IMPL,
 }
 
@@ -606,16 +634,28 @@ def accepted() -> dict[str, object]:
             "base_commit": "b" * 40,
             "branch": "factory/20261201-0900-add-note",
             "intent_sha256": "0" * 64,
-            "pull_request": {"number": 7, "url": None},
+            "spec": {"sha256": "5" * 64},
             "risk": "low",
             "rounds": 1,
             "stages": [stage(name) for name in ("spec", "build", "verify", "approve")],
             "decisions": [dict(MERGE)],
-            "reviewed": {"commit": "a" * 40, "impl": IMPL},
+            "reviewed": {"commit": REVIEWED, "impl": IMPL},
             "outcome": "accepted",
         }
     )
+    bind_evidence(data)
     return data
+
+
+def bind_evidence(data: dict[str, object]) -> None:
+    """What `begin approve` and `record-decision` write: the digest of the evidence."""
+    digest = rules.evidence_digest(data, 1, IMPL)
+    for entry in rules.dicts(data, "stages"):
+        if entry.get("stage") == "approve":
+            entry["evidence_sha256"] = digest
+    for entry in rules.dicts(data, "decisions"):
+        if entry.get("recorded") in ("merge", "return"):
+            entry.setdefault("evidence_sha256", digest)
 
 
 def test_a_record_of_an_accepted_run_is_well_formed() -> None:
@@ -688,14 +728,14 @@ def with_checks(**changed: object) -> dict[str, object]:
         ({"decisions": [{**MERGE, "withdrawn_at": "2026-12-01T09:31:00Z"}]}, "ends with a 'merge'"),
         ({"decisions": [{**MERGE, "result_sha256": "x" * 64}]}, "does not rest on a proposal"),
         ({"decisions": [{"round": 1, "recorded": "escalate"}]}, "ends with a 'merge'"),
-        ({"reviewed": None}, "names the commit and implementation it reviewed"),
+        ({"reviewed": None}, "names the commit and implementation its decision was recorded for"),
         (
             {"reviewed": {"commit": "x", "impl": IMPL}},
-            "names the commit and implementation it reviewed",
+            "names the commit and implementation its decision was recorded for",
         ),
         (
             {"reviewed": {"commit": "a" * 40, "impl": "other"}},
-            "names the commit and implementation it reviewed",
+            "names the commit and implementation its decision was recorded for",
         ),
         ({"pull_request": None}, "has a pull request"),
         (
@@ -742,7 +782,7 @@ def test_a_final_decision_is_the_last_one() -> None:
     escalated = accepted()
     escalated.update({"outcome": "escalated", "reviewed": None})
     assert "an escalated run ends with a recorded 'escalate'" in validate_run(escalated)
-    escalated["decisions"] = [{"round": 1, "recorded": "escalate"}]
+    escalated["decisions"] = [{"round": 1, "recorded": "escalate", "head_commit": REVIEWED}]
     assert validate_run(escalated) == []
 
     unfinished = accepted()
@@ -757,7 +797,7 @@ def test_a_stopped_run_withdraws_a_merge_it_had_recorded() -> None:
     stopped = accepted()
     stopped.update({"outcome": "stopped", "reviewed": None})
     assert "a stopped run withdraws the merge it had recorded" in validate_run(stopped)
-    stopped["decisions"] = [{**MERGE, "withdrawn_at": "2026-12-01T09:31:00Z"}]
+    stopped["decisions"] = [{**stopped["decisions"][0], "withdrawn_at": "2026-12-01T09:31:00Z"}]  # type: ignore[index]
     assert validate_run(stopped) == []
 
 
@@ -786,3 +826,290 @@ def test_merge_blockers_reads_the_last_entry_of_the_round() -> None:
         merge_blockers(evidence(), 2, IMPL, REQUIRED)[0]
         == "There are no gate results for this round."
     )
+
+
+# --- the fourth review: F07, F08, F12 ------------------------------------------------
+
+
+def with_models(data: dict[str, object], models: dict[tuple[str, int], object]) -> None:
+    """Give the stages of the record the models their hooks reported."""
+    for entry in rules.dicts(data, "stages"):
+        key = (str(entry.get("stage")), entry.get("round"))
+        if key in models:
+            entry["models_reported"] = models[key]  # type: ignore[index]
+
+
+def two_rounds() -> dict[str, object]:
+    """An accepted record whose first round was returned: two builds, two verdicts."""
+    data = accepted()
+    stages = [stage(name) for name in ("spec", "build", "verify", "approve")]
+    stages += [stage(name, 2) for name in ("build", "verify", "approve")]
+    data.update({"stages": stages, "rounds": 2, "returns": 1})
+    for key in ("gates", "verify", "checks"):
+        first = rules.dicts(data, key)[0]
+        second = {**first, "round": 2}
+        if key == "verify":
+            second["stage_id"] = "verify-2-0000"
+        data[key] = [first, second]
+    returned = {**MERGE, "recorded": "return", "proposed": "return", "stage_id": "approve-1-0000"}
+    merge = {**MERGE, "round": 2, "stage_id": "approve-2-0000"}
+    data["decisions"] = [returned, merge]
+    digest = rules.evidence_digest(data, 1, IMPL)
+    later = rules.evidence_digest(data, 2, IMPL)
+    for entry in rules.dicts(data, "stages"):
+        if entry.get("stage") == "approve":
+            entry["evidence_sha256"] = digest if entry.get("round") == 1 else later
+    returned["evidence_sha256"], merge["evidence_sha256"] = digest, later
+    return data
+
+
+@pytest.mark.parametrize(
+    ("models", "expected"),
+    [
+        pytest.param(
+            {("build", 2): ["model-a"], ("verify", 2): ["model-a"]},
+            ("conflict", ["model-a"]),
+            id="same model in one round",
+        ),
+        pytest.param(
+            {("build", 1): ["model-a"], ("build", 2): ["model-b"], ("verify", 2): ["model-a"]},
+            ("conflict", ["model-a"]),
+            id="round one's builder model is round two's verifier",
+        ),
+        pytest.param(
+            {
+                ("build", 1): ["model-a", "model-c"],
+                ("build", 2): ["model-b"],
+                ("verify", 2): ["model-c"],
+            },
+            ("conflict", ["model-c"]),
+            id="one of several builder models",
+        ),
+        pytest.param(
+            {("build", 1): ["model-a"], ("build", 2): ["model-b"], ("verify", 2): ["model-c"]},
+            ("different", []),
+            id="every side reported, none shared",
+        ),
+        pytest.param(
+            {("build", 1): ["model-a"], ("verify", 2): ["model-c"]},
+            ("not established", []),
+            id="a build reported no model",
+        ),
+        pytest.param(
+            {("build", 1): ["model-a"], ("build", 2): ["model-b"], ("verify", 2): [7, ""]},
+            ("not established", []),
+            id="malformed model names count as none",
+        ),
+        pytest.param(
+            {("build", 1): "model-a", ("build", 2): ["model-b"], ("verify", 2): ["model-c"]},
+            ("not established", []),
+            id="a model list that is not a list",
+        ),
+    ],
+)
+def test_f07_the_verifier_is_compared_with_every_builder_of_the_run(
+    models: dict[tuple[str, int], object], expected: tuple[str, list[str]]
+) -> None:
+    data = two_rounds()
+    with_models(data, models)
+    assert rules.model_independence(data, 2) == expected
+    blockers = merge_blockers(data, 2, IMPL, REQUIRED)
+    conflict = [b for b in blockers if "a builder of this run also used" in b]
+    assert bool(conflict) == (expected[0] == "conflict")
+
+
+def test_f07_a_known_model_blocks_even_when_its_usage_was_incomplete() -> None:
+    """The review's case: incomplete counters used to drop the model with them."""
+    data = accepted()
+    with_models(data, {("build", 1): ["model-a"], ("verify", 1): ["model-a"]})
+    for entry in rules.dicts(data, "stages"):
+        entry["tokens"] = None
+        entry["tokens_note"] = "The transcript held an incomplete usage entry; no total is given."
+    assert rules.model_independence(data, 1) == ("conflict", ["model-a"])
+    assert any("a builder of this run also used (model-a)" in p for p in validate_run(data))
+
+
+def test_f07_missing_evidence_is_never_recorded_as_independence() -> None:
+    data = accepted()
+    assert rules.model_independence(data, 1) == ("not established", [])
+    data["decisions"][0]["model_independence"] = "conflict"  # type: ignore[index]
+    assert "an accepted run records how its models were checked" in validate_run(data)
+    with_models(data, {("build", 1): ["model-a"], ("verify", 1): ["model-b"]})
+    data["decisions"][0]["model_independence"] = "different"  # type: ignore[index]
+    assert validate_run(data) == []
+
+
+def test_f07_an_accepted_second_round_rests_on_both_builders() -> None:
+    data = two_rounds()
+    with_models(
+        data,
+        {
+            ("build", 1): ["model-a"],
+            ("build", 2): ["model-b"],
+            ("verify", 1): ["model-c"],
+            ("verify", 2): ["model-c"],
+        },
+    )
+    assert validate_run(data) == []
+    with_models(data, {("verify", 2): ["model-a"]})
+    assert any("a builder of this run also used (model-a)" in p for p in validate_run(data))
+
+
+def corrupt(data: dict[str, object], change: str) -> str:
+    """Introduce one contradiction into a valid accepted record; return the explanation
+    the validator must give for it."""
+    checks = rules.dicts(data, "checks")[-1]
+    results = checks["results"]
+    assert isinstance(results, list)
+    stages = data["stages"]
+    assert isinstance(stages, list)
+    if change == "another pull request":
+        checks["pull_request"] = 8
+        return "The checks were read for another pull request than the run's."
+    if change == "an unrelated checked commit":
+        checks["head_commit"] = "d" * 40
+        return "The checks were read for another commit than the one published."
+    if change == "an unrelated reviewed commit":
+        data["reviewed"] = {"commit": "d" * 40, "impl": IMPL}
+        return "names the commit and implementation its decision was recorded for"
+    if change == "a failed check under a green summary":
+        results.append({"name": "ci.yml/lint", "result": "failure", "required": False})
+        return "The check ci.yml/lint did not succeed (failure)."
+    if change == "a failed status under a green summary":
+        results.append({"name": "status: deploy", "result": "failure", "required": False})
+        return "The commit status deploy is failure."
+    if change == "a missing required result":
+        del results[0]
+        return f"The required check {REQUIRED[0]} did not succeed (None)."
+    if change == "duplicate contradictory results":
+        results.append(required_result(REQUIRED[0], "failure"))
+        return f"The required check {REQUIRED[0]} was recorded more than once."
+    if change == "required jobs of two runs":
+        results[1] = required_result(REQUIRED[1], run=555)
+        results.append(required_result("factory-gates.yml/other", run=556))
+        checks["required"] = [*REQUIRED, "factory-gates.yml/other"]
+        return "The required jobs of factory-gates.yml come from more than one run."
+    if change == "a required result tied to no run":
+        results[0] = required_result(REQUIRED[0], run=None)
+        return f"The required check {REQUIRED[0]} is not tied to one run, attempt and job."
+    if change == "no agent captured for an eligible verdict":
+        stages[2]["agents_captured"] = 0
+        return "stages[2]: a captured result comes from exactly one agent"
+    if change == "a capture status that contradicts the verdict":
+        stages[2]["result"] = "read from standard input"
+        return "stages[2]: its result and its result digest do not agree"
+    if change == "an eligible verdict no stage holds":
+        rules.dicts(data, "verify")[-1]["result_sha256"] = "9" * 64
+        return "the verdict of round 1 is marked as captured, but no verify stage holds it"
+    if change == "an invalid spec digest":
+        data["spec"] = {"sha256": "not a digest"}
+        return "'spec' does not hold the digest of a checked spec"
+    if change == "an invalid intent digest":
+        data["intent_sha256"] = "0" * 63
+        return "'intent_sha256' is not a digest"
+    if change == "a stage that ended before it started":
+        stages[1]["ended_at"] = "2026-12-01T08:00:00Z"
+        return "stages[1]: it ended before it started"
+    if change == "stages out of order":
+        stages[1], stages[2] = stages[2], stages[1]
+        return "the build stage of round 1 is out of order"
+    if change == "a verdict without a build":
+        data["stages"] = [s for s in stages if s.get("stage") != "build"]
+        data["rounds"] = 1
+        return "round 1 has a verify stage but no build"
+    if change == "a stage id used twice":
+        stages[3]["stage_id"] = stages[2]["stage_id"]
+        return "stages[3]: its stage id is used twice"
+    raise AssertionError(change)
+
+
+F08_CHANGES = [
+    "another pull request",
+    "an unrelated checked commit",
+    "an unrelated reviewed commit",
+    "a failed check under a green summary",
+    "a failed status under a green summary",
+    "a missing required result",
+    "duplicate contradictory results",
+    "required jobs of two runs",
+    "a required result tied to no run",
+    "no agent captured for an eligible verdict",
+    "a capture status that contradicts the verdict",
+    "an eligible verdict no stage holds",
+    "an invalid spec digest",
+    "an invalid intent digest",
+    "a stage that ended before it started",
+    "stages out of order",
+    "a verdict without a build",
+    "a stage id used twice",
+]
+
+
+@pytest.mark.parametrize("change", F08_CHANGES)
+def test_f08_a_contradiction_in_an_accepted_record_is_named(change: str) -> None:
+    data = accepted()
+    assert validate_run(data) == []
+    explanation = corrupt(data, change)
+    problems = validate_run(data)
+    assert problems, change
+    assert any(explanation in problem for problem in problems), problems
+
+
+def test_f08_a_green_summary_over_a_failed_result_is_not_believed() -> None:
+    data = accepted()
+    checks = rules.dicts(data, "checks")[-1]
+    results = checks["results"]
+    assert isinstance(results, list)
+    results[0] = required_result(REQUIRED[0], "failure")
+    assert checks["passed"] is True
+    assert checks["failed"] == []
+    assert any(
+        f"The required check {REQUIRED[0]} did not succeed (failure)." in p
+        for p in validate_run(data)
+    )
+
+
+def test_f12_a_decision_counts_only_for_the_evidence_its_approver_was_given() -> None:
+    data = accepted()
+    for entry in rules.dicts(data, "stages"):
+        if entry.get("stage") == "approve":
+            entry["evidence_sha256"] = "7" * 64
+    assert (
+        "the merge of round 1 is not bound to the evidence its approver was given"
+        in validate_run(data)
+    )
+
+
+@pytest.mark.parametrize(
+    "later",
+    ["a newer successful poll", "a newer failed poll", "republication", "another verdict"],
+)
+def test_f12_evidence_added_after_the_decision_makes_the_merge_stale(later: str) -> None:
+    data = accepted()
+    if later == "a newer successful poll":
+        data["checks"].append({**rules.dicts(data, "checks")[-1], "poll": "later"})  # type: ignore[union-attr]
+    elif later == "a newer failed poll":
+        data["checks"].append(  # type: ignore[union-attr]
+            {**rules.dicts(data, "checks")[-1], "passed": False, "failed": ["ci.yml/api"]}
+        )
+    elif later == "republication":
+        data["pull_request"] = {"number": 9, "url": None}
+    else:
+        data["verify"].append({**rules.dicts(data, "verify")[-1], "notes": "again"})  # type: ignore[union-attr]
+    assert "the evidence the record holds is not the evidence the merge was decided on" in (
+        validate_run(data)
+    )
+
+
+def test_f12_the_evidence_digest_covers_each_input() -> None:
+    data = evidence()
+    base = rules.evidence_digest(data, 1, IMPL)
+    assert rules.evidence_digest(data, 1, IMPL) == base
+    assert rules.evidence_digest(data, 1, "j" * 64) != base
+    for key in ("gates", "verify", "checks"):
+        changed = evidence()
+        rules.dicts(changed, key)[-1]["extra"] = 1
+        assert rules.evidence_digest(changed, 1, IMPL) != base, key
+    changed = evidence()
+    changed["pull_request"] = {"number": 8, "url": None}
+    assert rules.evidence_digest(changed, 1, IMPL) != base

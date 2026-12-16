@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import re
 import secrets
@@ -59,11 +60,13 @@ from factory.rules import (
     VERDICTS,
     decide,
     dicts,
+    evidence_digest,
     field,
     judge_checks,
     keyword,
     latest,
     merge_blockers,
+    model_independence,
     pull_request_problem,
     return_blockers,
     validate_run,
@@ -113,6 +116,11 @@ ESCALATIONS = {
         "would have needed."
     ),
     "stage-failed": "A stage ended without a usable result.",
+    "evidence-incomplete": (
+        "The approver could not be given complete evidence of this round: the checks of "
+        "the pull request could not be read, or the work changed after its gates, verdict "
+        "or checks were taken. A person looks at it."
+    ),
 }
 # Recorded by the tool itself when `finish` finds an acceptance that no longer holds.
 EVIDENCE_CHANGED = (
@@ -275,10 +283,11 @@ def implementation(rules: Policy, run: str, commit: str = "HEAD") -> str:
     return hashlib.sha256(b"\0".join(kept)).hexdigest()
 
 
-def touched_since(rules: Policy, run: str, commit: str) -> list[str]:
-    """Paths that any commit after `commit` changed, other than the tool's own files."""
+def touched_since(rules: Policy, run: str, commit: str, end: str = "HEAD") -> list[str]:
+    """Paths that any commit after `commit` (up to `end`) changed, other than the tool's
+    own files."""
     own = {f"{rules.records}{run}/{name}" for name in MUTABLE}
-    listed = git("log", "--format=", "--name-only", "--no-renames", f"{commit}..HEAD")
+    listed = git("log", "--format=", "--name-only", "--no-renames", f"{commit}..{end}")
     return sorted({path for path in listed.splitlines() if path and path not in own})
 
 
@@ -705,13 +714,51 @@ def cmd_new(args: argparse.Namespace) -> None:
     print(run)
 
 
+def approval_evidence(rules: Policy, run: str, round_number: int, data: dict[str, object]) -> str:
+    """The digest of what the approver of this round decides on, once there is all of it:
+    a verdict, the published work, and a completed poll of its checks for that work."""
+    if latest(data, "verify", round_number) is None:
+        fail("record the verifier's verdict first ('record-verify')")
+    number = field(data.get("pull_request"), "number")
+    published = data.get("published")
+    if isinstance(number, bool) or not isinstance(number, int) or not isinstance(published, dict):
+        fail("publish the round first ('publish'), then read its checks ('checks')")
+    checks = latest(data, "checks", round_number)
+    impl = implementation(rules, run)
+    if checks is None or "results" not in checks or checks.get("error"):
+        fail(
+            "read the checks of the pull request first ('checks'); the approver decides "
+            "on a completed poll"
+        )
+    if (
+        checks.get("impl") != impl
+        or checks.get("pull_request") != number
+        or checks.get("head_commit") != published.get("head")
+    ):
+        fail(
+            "the checks were read for another state of the work or another pull request; "
+            "run 'publish' and 'checks' again"
+        )
+    return evidence_digest(data, round_number, impl)
+
+
 def cmd_begin(args: argparse.Namespace) -> None:
     active, rules, run, round_number, data = opened()
     between_stages(active)
     stage, done = str(args.stage), stages_in(data, round_number)
     earlier = [entry.get("stage") for entry in dicts(data, "stages")]
+    evidence: str | None = None
+    if stage == "approve":
+        evidence = approval_evidence(rules, run, round_number, data)
     if stage in done and stage != "spec":
-        fail(f"round {round_number} already had its {stage} stage")
+        given = [
+            entry.get("evidence_sha256")
+            for entry in dicts(data, "stages")
+            if entry.get("stage") == "approve" and entry.get("round") == round_number
+        ]
+        if stage != "approve" or (given and given[-1] == evidence):
+            fail(f"round {round_number} already had its {stage} stage")
+        # The evidence changed since the approver last saw it: it decides again.
     if stage == "spec":
         if "build" in earlier:
             fail("the spec is settled once a build has begun")
@@ -731,8 +778,6 @@ def cmd_begin(args: argparse.Namespace) -> None:
             fail("run 'gates' first; the verifier reads the diff they write")
         if gates.get("impl") != implementation(rules, run):
             fail("the work changed after the gates ran; run 'gates' again")
-    elif stage == "approve" and latest(data, "verify", round_number) is None:
-        fail("record the verifier's verdict first ('record-verify')")
     prompt = state.prompt(stage, run, round_number, rules.records, again="spec" in earlier)
     active.update(
         {
@@ -741,6 +786,8 @@ def cmd_begin(args: argparse.Namespace) -> None:
             "stage_started_at": state.now(),
             # The guard lets this stage's agent start with this text and no other.
             "prompt": prompt,
+            # What the approver decides on; a decision counts only for exactly this.
+            "evidence": evidence,
         }
     )
     state.write_active(active)
@@ -791,8 +838,16 @@ def cmd_end(args: argparse.Namespace) -> None:
                 for key in TOKEN_KEYS:
                     totals[key] += int(count.get(key, 0))
             stage["tokens"] = totals
-            models = {model for usage in usages for model in field(usage, "models") or []}  # type: ignore[attr-defined]
-            stage["models_reported"] = sorted(models)
+        # The models are kept whether or not the counts are complete.
+        models = {
+            model
+            for usage in usages
+            for model in (field(usage, "models") or [])  # type: ignore[attr-defined]
+            if isinstance(model, str) and model
+        }
+        stage["models_reported"] = sorted(models)
+        if not models:
+            stage["models_note"] = "No agent of this stage reported a model in its transcript."
         notes = {str(field(usage, "note")) for usage in usages if field(usage, "note")}
         if len(finished) != len(involved):
             notes.add(
@@ -807,6 +862,9 @@ def cmd_end(args: argparse.Namespace) -> None:
             "No SubagentStart and SubagentStop record was found for this stage, so no token "
             "count is available."
         )
+        stage["models_note"] = "No hook record was found, so no model is known."
+    if args.stage == "approve":
+        stage["evidence_sha256"] = active.get("evidence")
     if args.stage in ("verify", "approve"):
         message = finished[0].get("last_message") if len(finished) == 1 else None
         if len(involved) == 1 and isinstance(message, str) and message.strip():
@@ -824,7 +882,7 @@ def cmd_end(args: argparse.Namespace) -> None:
             stage["result"] = "no hook record of this stage"
     entries(data, "stages").append(stage)
     save(rules, run, data)
-    for key in ("stage", "stage_id", "stage_started_at", "prompt"):
+    for key in ("stage", "stage_id", "stage_started_at", "prompt", "evidence"):
         active[key] = None
     state.write_active(active)
     print(f"stage {args.stage} recorded ({stage['started_at']} to {stage['ended_at']})")
@@ -1428,9 +1486,17 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
     stage = last_stage(data, "approve", round_number)
     if latest(data, "decisions", round_number) is not None:
         fail(f"round {round_number} already has its decision")
+    head, impl = git("rev-parse", "HEAD"), implementation(rules, run)
+    evidence = evidence_digest(data, round_number, impl)
+    if stage.get("evidence_sha256") != evidence:
+        fail(
+            "the evidence changed after the approver was given it (a new poll of the checks, "
+            "a new publication, or a change to the work): nothing is recorded. Run 'checks' "
+            "if it is not current, then 'begin approve' again."
+        )
     message, source, eligible = stage_result(run, stage)
     proposed = keyword(message, "DECISION", DECISIONS)
-    head, impl = git("rev-parse", "HEAD"), implementation(rules, run)
+    independence, _ = model_independence(data, round_number)
     recorded, blockers = decide(
         proposed,
         data=data,
@@ -1445,6 +1511,7 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
         "",
         f"- Proposed by the approver: {proposed or 'unreadable'} ({source})",
         f"- Recorded: {recorded}",
+        f"- Verifier's model against the builders' models: {independence}",
     ]
     body += [f"- Changed by rule: {blocker}" for blocker in blockers]
     body += ["", "### The approver's message", "", public.redact(message.strip())[:_MAX_MESSAGE]]
@@ -1460,6 +1527,8 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
             "proposal_eligible": eligible,
             "stage_id": stage.get("stage_id"),
             "result_sha256": stage.get("result_sha256") if eligible else None,
+            "evidence_sha256": evidence,
+            "model_independence": independence,
             "head_commit": head,
             "impl": impl,
         }
@@ -1690,6 +1759,50 @@ def cmd_status(args: argparse.Namespace) -> None:
     print(json.dumps({"stopped": state.stopped(), "active": active}, indent=2))
 
 
+def repository_problems(rules: Policy, run: str, data: object) -> list[str] | None:
+    """What the Git history says about an accepted record, or None when this clone
+    cannot tell (a shallow clone lacks the history the record names).
+
+    The commit the gates judged, the one published, the one whose checks were read and
+    the one the decision was recorded for must exist, follow one another, differ only
+    in the three record files, and hold the implementations the record names."""
+    if git_try("rev-parse", "--is-shallow-repository")[1].strip() != "false":
+        return None
+    decisions = dicts(data, "decisions")
+    round_number = field(decisions[-1], "round") if decisions else None
+    gates = latest(data, "gates", round_number)
+    checks = latest(data, "checks", round_number)
+    named = {
+        "the commit the gates judged": field(gates, "head_commit"),
+        "the published commit": field(field(data, "published"), "head"),
+        "the commit whose checks were read": field(checks, "head_commit"),
+        "the commit the decision was recorded for": field(field(data, "reviewed"), "commit"),
+    }
+    problems: list[str] = []
+    for what, commit in named.items():
+        if not isinstance(commit, str) or git_try("cat-file", "-e", f"{commit}^{{commit}}")[0]:
+            problems.append(f"{what} ({commit}) is not in this repository")
+    if problems:
+        return problems
+    chain = list(named.values())
+    for earlier, later in itertools.pairwise(chain):
+        if git_try("merge-base", "--is-ancestor", str(earlier), str(later))[0]:
+            problems.append(f"{str(earlier)[:12]} does not come before {str(later)[:12]}")
+        elif touched := touched_since(rules, run, str(earlier), str(later)):
+            problems.append(
+                f"the commits from {str(earlier)[:12]} to {str(later)[:12]} change more than "
+                "the record files: " + ", ".join(touched[:10])
+            )
+    reviewed = field(data, "reviewed")
+    if implementation(rules, run, str(field(reviewed, "commit"))) != field(reviewed, "impl"):
+        problems.append("the reviewed commit does not hold the implementation the record names")
+    if implementation(rules, run, str(named["the commit whose checks were read"])) != field(
+        checks, "impl"
+    ):
+        problems.append("the commit whose checks were read does not hold their implementation")
+    return problems
+
+
 def cmd_validate(args: argparse.Namespace) -> None:
     rules = policy()
     folders = [Path(item) for item in args.folders] or sorted(
@@ -1713,6 +1826,10 @@ def cmd_validate(args: argparse.Namespace) -> None:
             for name in (SPEC_FILE, "verify.md", "decision.md"):
                 if not (folder / name).is_file():
                     problems.append(f"{folder.name}: an accepted run has its {name}")
+            found = repository_problems(rules, folder.name, data)
+            if found is None:
+                print(f"{folder.name}: the Git history it names was not checked (shallow clone)")
+            problems += [f"{folder.name}: {problem}" for problem in found or []]
         if field(data, "run") != folder.name:
             problems.append(f"{folder.name}: the record names another run")
         for path in sorted(folder.iterdir()):

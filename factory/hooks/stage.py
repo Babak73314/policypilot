@@ -47,13 +47,18 @@ def read_usage(transcript: Path) -> dict[str, object]:
     repeating the same message id and usage, so requests are counted by message id.
     A total is given only when every line can be read and every request carries all
     four counters, the same on each of its lines. Otherwise there is no total, and
-    the note says what was missing: a partial sum would look like a measurement.
+    the note says what was missing: a partial sum would look like a measurement. The
+    models the lines name are given either way: whether the counts are complete says
+    nothing about which model ran.
     """
     if not transcript.is_file():
         return {"tokens": None, "note": "The subagent transcript was not found."}
     if transcript.stat().st_size > _MAX_TRANSCRIPT_BYTES:
         return {"tokens": None, "note": "The subagent transcript is too large to read."}
     requests: dict[str, tuple[str, dict[str, int]]] = {}
+    # Every model an assistant line names, kept apart from the counts: a model that was
+    # used is known even when the counts are not complete.
+    models: set[str] = set()
     unreadable = incomplete = 0
     with transcript.open(encoding="utf-8", errors="replace") as lines:
         for line in lines:
@@ -71,6 +76,8 @@ def read_usage(transcript: Path) -> dict[str, object]:
                 incomplete += 1
                 continue
             identity, usage, model = message.get("id"), message.get("usage"), message.get("model")
+            if isinstance(model, str) and model:
+                models.add(model)
             counts = {
                 name: value
                 for name in _COUNTERS
@@ -88,6 +95,7 @@ def read_usage(transcript: Path) -> dict[str, object]:
     if unreadable or incomplete:
         return {
             "tokens": None,
+            "models": sorted(models),
             "note": (
                 f"The subagent transcript could not be read completely ({unreadable} "
                 f"unreadable line(s), {incomplete} assistant line(s) without a complete, "
@@ -95,11 +103,15 @@ def read_usage(transcript: Path) -> dict[str, object]:
             ),
         }
     if not requests:
-        return {"tokens": None, "note": "The subagent transcript held no usage entries."}
+        return {
+            "tokens": None,
+            "models": sorted(models),
+            "note": "The subagent transcript held no usage entries.",
+        }
     totals = {name: sum(counts[name] for _, counts in requests.values()) for name in _COUNTERS}
     return {
         "tokens": {"requests": len(requests), **totals},
-        "models": sorted({model for model, _ in requests.values() if model}),
+        "models": sorted(models),
         "note": (
             "Summed from the subagent transcript that Claude Code wrote (its layout is not "
             "documented), one entry per request."
