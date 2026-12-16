@@ -1420,5 +1420,218 @@ def test_nothing_is_published_that_the_verifier_did_not_read(factory: Factory) -
     factory.verify()
     factory.github()
     factory.work("docs/late.md", "Written after the verifier read the diff.\n")
-    assert "changed after the verifier read it" in factory.tool("publish", expect=1)
+    assert "differs from what the verifier read" in factory.tool("publish", expect=1)
     assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""
+
+
+# ------------------------------------------------------------- the fourth review: F01-F03
+
+
+def remote_tree(factory: Factory, path: str) -> str | None:
+    """A file as the run's branch on origin holds it, or None when it is not there."""
+    done = subprocess.run(
+        ["git", "-C", str(factory.origin), "show", f"factory/{factory.run}:{path}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done.stdout if done.returncode == 0 else None
+
+
+def verified(factory: Factory) -> None:
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.github()
+
+
+@pytest.mark.parametrize("name", ["spec.md", "intent.md"])
+@pytest.mark.parametrize("staged", [False, True])
+def test_f01_a_changed_contract_is_not_published(factory: Factory, name: str, staged: bool) -> None:
+    verified(factory)
+    target = factory.folder / name
+    target.write_text(target.read_text() + "\nAdded after the verdict.\n")
+    if staged:
+        git(factory.tree, "add", str(target))
+    out = factory.tool("publish", expect=1)
+    assert "nothing is published" in out
+    path = f"factory/runs/{factory.run}/{name}"
+    assert "Added after the verdict." not in git(factory.tree, "show", f"HEAD:{path}")
+    assert remote_tree(factory, path) is None
+    # Neither does an escalation and the closing push carry it.
+    factory.tool("escalate", "stage-failed")
+    git(factory.tree, "checkout", "HEAD", "--", path)
+    factory.tool("finish")
+    assert "Added after the verdict." not in (remote_tree(factory, path) or "")
+
+
+@pytest.mark.parametrize("name", ["spec.md", "intent.md"])
+@pytest.mark.parametrize("staged", [False, True])
+def test_f01_a_contract_changed_after_merge_is_never_committed_or_pushed(
+    factory: Factory, name: str, staged: bool
+) -> None:
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    published = remote_tree(factory, f"factory/runs/{factory.run}/{name}")
+    target = factory.folder / name
+    target.write_text(target.read_text() + "\nAdded after the decision.\n")
+    if staged:
+        git(factory.tree, "add", str(target))
+    out = factory.tool("finish", expect=1)
+    assert "only verify.md, decision.md and run.json may change" in out
+    assert (factory.tree / "factory/.work/active.json").exists(), "the run stays open"
+    assert remote_tree(factory, f"factory/runs/{factory.run}/{name}") == published
+    git(factory.tree, "checkout", "HEAD", "--", str(target))
+    assert "closed: accepted" in factory.tool("finish")
+
+
+def test_f01_a_contract_committed_after_merge_withdraws_and_stays_local(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    factory.decide()
+    published = git(factory.origin, "rev-parse", f"factory/{factory.run}")
+    spec = factory.folder / "spec.md"
+    spec.write_text(spec.read_text() + "\nWidened after the decision.\n")
+    git(factory.tree, "commit", "--quiet", "-am", "widen the spec")
+    out = factory.tool("finish")
+    assert "closed: escalated" in out
+    assert "the final record was not pushed" in out
+    data = json.loads((factory.folder / "run.json").read_text())
+    merge, escalation = data["decisions"][-2:]
+    assert merge["recorded"] == "merge"
+    assert merge.get("withdrawn_at")
+    assert any("spec.md in the HEAD" in reason for reason in escalation["changed_by_rule"])
+    assert git(factory.origin, "rev-parse", f"factory/{factory.run}") == published
+
+
+def test_f01_a_record_only_commit_after_merge_is_still_accepted(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    factory.decide()
+    out = factory.tool("finish")
+    assert "closed: accepted" in out
+    assert "the final record was pushed" in out
+    assert git(factory.origin, "rev-parse", f"factory/{factory.run}") == git(
+        factory.tree, "rev-parse", "HEAD"
+    )
+
+
+def test_f01_validate_finds_a_spec_that_is_not_the_one_checked(factory: Factory) -> None:
+    factory.start()
+    factory.spec()
+    assert "well-formed" in factory.tool("validate")
+    spec = factory.folder / "spec.md"
+    spec.write_text(spec.read_text() + "\nAnother allowed path.\n")
+    assert "spec.md is not the spec the record checked" in factory.tool("validate", expect=1)
+
+
+def test_f02_a_refused_publication_cannot_leave_through_escalation_or_abort(
+    factory: Factory,
+) -> None:
+    """Published once, then changed work: the refused publish, an escalation and
+    `finish` keep the change and the record local; origin keeps the verified commit."""
+    verified(factory)
+    factory.tool("publish")
+    published = git(factory.origin, "rev-parse", f"factory/{factory.run}")
+    factory.work("docs/unreviewed.md", "Never reviewed.\n")
+    assert "nothing is published" in factory.tool("publish", expect=1)
+    factory.tool("escalate", "stage-failed")
+    out = factory.tool("finish")
+    assert "closed: escalated" in out
+    assert "the final record was not pushed" in out
+    assert git(factory.origin, "rev-parse", f"factory/{factory.run}") == published
+    assert remote_tree(factory, "docs/unreviewed.md") is None
+
+
+def test_f02_abort_after_a_refused_publication_pushes_nothing_unreviewed(factory: Factory) -> None:
+    verified(factory)
+    factory.tool("publish")
+    published = git(factory.origin, "rev-parse", f"factory/{factory.run}")
+    factory.work("docs/unreviewed.md", "Never reviewed.\n")
+    out = factory.tool("abort")
+    assert "closed: stopped" in out
+    assert "not pushed" in out
+    assert git(factory.origin, "rev-parse", f"factory/{factory.run}") == published
+
+
+def test_f02_content_added_and_undone_after_the_gates_is_not_published(factory: Factory) -> None:
+    """The review's case: the tree at HEAD equals the verified tree, and a commit in
+    between held content nobody reviewed."""
+    verified(factory)
+    factory.work("docs/note.md", "Something else for a moment.\n")
+    factory.work("docs/note.md", "A note.\n")
+    out = factory.tool("publish", expect=1)
+    assert "commits after the gates changed: docs/note.md" in out
+    assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""
+
+
+def test_f02_an_interrupted_publication_can_be_run_again(factory: Factory) -> None:
+    verified(factory)
+    factory.origin.rename(factory.tmp / "away.git")
+    factory.tool("publish", expect=1)
+    (factory.tmp / "away.git").rename(factory.origin)
+    assert "pushed" in factory.tool("publish")
+    assert git(factory.origin, "rev-parse", f"factory/{factory.run}") == git(
+        factory.tree, "rev-parse", "HEAD"
+    )
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "a second push URL",
+        "a second fetch URL",
+        "a push rewrite",
+        "another destination",
+    ],
+)
+def test_f03_finish_validates_the_destination_before_it_pushes(
+    factory: Factory, setup: str
+) -> None:
+    factory.up_to_the_decision()
+    factory.decide()
+    other = factory.tmp / "other.git"
+    subprocess.run(["git", "init", "--quiet", "--bare", str(other)], check=True)
+    if setup == "a second push URL":
+        git(factory.tree, "config", "--add", "remote.origin.pushurl", GITHUB_URL)
+        git(factory.tree, "config", "--add", "remote.origin.pushurl", str(other))
+    elif setup == "a second fetch URL":
+        git(factory.tree, "config", "--add", "remote.origin.url", str(other))
+    elif setup == "a push rewrite":
+        git(factory.tree, "config", f"url.{other}.pushInsteadOf", GITHUB_URL)
+    else:
+        git(factory.origin, "push", "--quiet", str(other), f"factory/{factory.run}")
+        factory.connect(other)
+    before = git(other, "for-each-ref")
+    out = factory.tool("finish", expect=1)
+    assert "origin" in out
+    assert (factory.tree / "factory/.work/active.json").exists(), "the run stays open"
+    assert git(other, "for-each-ref") == before, "nothing reached the other place"
+    assert "decision.md" not in (
+        remote_tree(factory, f"factory/runs/{factory.run}/decision.md") or ""
+    )
+
+
+def test_f03_abort_validates_the_destination_too(factory: Factory) -> None:
+    verified(factory)
+    factory.tool("publish")
+    other = factory.tmp / "other.git"
+    subprocess.run(["git", "init", "--quiet", "--bare", str(other)], check=True)
+    git(factory.tree, "config", "--add", "remote.origin.pushurl", GITHUB_URL)
+    git(factory.tree, "config", "--add", "remote.origin.pushurl", str(other))
+    factory.tool("abort", expect=1)
+    assert git(other, "for-each-ref") == ""
+
+
+def test_f03_an_unreachable_destination_fails_safely_and_can_be_retried(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    factory.decide()
+    factory.origin.rename(factory.tmp / "away.git")
+    factory.tool("finish", expect=1)
+    assert (factory.tree / "factory/.work/active.json").exists()
+    (factory.tmp / "away.git").rename(factory.origin)
+    out = factory.tool("finish")
+    assert "the final record was pushed" in out
+    assert git(factory.origin, "rev-parse", f"factory/{factory.run}") == git(
+        factory.tree, "rev-parse", "HEAD"
+    )

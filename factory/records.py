@@ -294,8 +294,94 @@ def public_problems(rules: Policy, run: str) -> list[str]:
     return problems
 
 
+def frozen(data: dict[str, object]) -> bool:
+    """Whether the run's contract is fixed: once a build has begun, the intent and the
+    spec never change again, and only the three files the tool keeps writing may."""
+    return any(stage.get("stage") == "build" for stage in dicts(data, "stages"))
+
+
+def pending_paths(pathspec: str) -> list[str]:
+    """Paths under `pathspec` that differ from HEAD: staged, unstaged or untracked."""
+    raw = git_bytes("status", "--porcelain", "-z", "--untracked-files=all", "--", pathspec)
+    if raw is None:
+        fail("git status failed")
+    paths: list[str] = []
+    fields = raw.decode("utf-8", errors="surrogateescape").split("\0")
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        paths.append(entry[3:])
+        if entry[0] in "RC":  # a rename or copy names its source next
+            paths.append(fields[index])
+            index += 1
+    return paths
+
+
+def git_bytes(*args: str) -> bytes | None:
+    """A git command's output, byte for byte, or None when it fails."""
+    done = subprocess.run(  # noqa: S603
+        ["git", "-C", str(state.ROOT), *args],  # noqa: S607
+        capture_output=True,
+        check=False,
+    )
+    return done.stdout if done.returncode == 0 else None
+
+
+def contract_problems(rules: Policy, run: str, data: dict[str, object]) -> list[str]:
+    """What breaks the run's contract, in HEAD, in the index or in the working tree: an
+    intent other than the one the run started with, or, once the build has begun, a
+    spec other than the one `check-spec` accepted."""
+    folder = f"{rules.records}{run}"
+    head = _INTENT_HEAD.format(run=run).encode("utf-8")
+    problems: list[str] = []
+    for where in ("HEAD", "index", "working tree"):
+        if where == "working tree":
+            paths = [state.ROOT / folder / name for name in ("intent.md", SPEC_FILE)]
+            intent, spec = (
+                path.read_bytes() if path.is_file() and not path.is_symlink() else None
+                for path in paths
+            )
+        else:
+            prefix = "HEAD:" if where == "HEAD" else ":"
+            intent = git_bytes("show", f"{prefix}{folder}/intent.md")
+            spec = git_bytes("show", f"{prefix}{folder}/{SPEC_FILE}")
+        if (
+            intent is None
+            or not intent.startswith(head)
+            or (hashlib.sha256(intent.removeprefix(head)).hexdigest() != data.get("intent_sha256"))
+        ):
+            problems.append(f"intent.md in the {where} is not the intent the run started with")
+        if frozen(data) and (
+            spec is None or hashlib.sha256(spec).hexdigest() != field(data.get("spec"), "sha256")
+        ):
+            problems.append(f"spec.md in the {where} is not the spec checked before the build")
+    return problems
+
+
+def refuse_contract_changes(rules: Policy, run: str, data: dict[str, object]) -> None:
+    """Once the build has begun, the run folder may change only in the three files the
+    tool keeps writing; staged or not, anything else stops the command before it
+    changes the record."""
+    if not frozen(data):
+        return
+    folder = f"{rules.records}{run}"
+    allowed = {f"{folder}/{name}" for name in MUTABLE}
+    if other := sorted(set(pending_paths(folder)) - allowed):
+        fail(
+            "the run's contract is fixed once the build has begun; only verify.md, "
+            "decision.md and run.json may change, and these did:\n  "
+            + "\n  ".join(other)
+            + "\nRestore them (git checkout HEAD -- <file>) and run this again."
+        )
+
+
 def commit_records(rules: Policy, run: str, subject: str) -> None:
-    """Commit the run folder, and only the run folder, as one commit."""
+    """Commit the run folder, and only the run folder, as one commit. Once the build
+    has begun, only the three files the tool keeps writing may be part of it."""
+    refuse_contract_changes(rules, run, load(rules, run))
     if problems := public_problems(rules, run):
         fail(
             "this repository is public; the run folder is not committed while it holds:\n  "
@@ -418,19 +504,88 @@ def stage_result(run: str, stage: dict[str, object]) -> tuple[str, str, bool]:
     return text, source, False
 
 
-def repository_slug() -> str:
-    """The GitHub repository `origin` names, when origin fetches from and pushes to the
-    same place: a push URL of its own would publish somewhere else."""
-    found = _REMOTE.fullmatch(git("config", "--get", "remote.origin.url"))
+def remote_identity() -> tuple[str, str]:
+    """The GitHub repository `origin` names, and the one place it fetches from and
+    pushes to, after git's URL rewriting. A remote can list several URLs, and git
+    pushes to every push URL: there must be exactly one of each, the same place."""
+    configured = git("config", "--get-all", "remote.origin.url").splitlines()
+    found = _REMOTE.fullmatch(configured[0]) if len(configured) == 1 else None
     if found is None:
-        fail("the 'origin' remote is not a GitHub repository")
-    # A remote can list several URLs, and git pushes to every push URL: there must be
-    # exactly one of each, and they must be the same place.
+        fail("the 'origin' remote is not one GitHub repository")
     fetch = git("remote", "get-url", "--all", "origin").splitlines()
     push = git("remote", "get-url", "--all", "--push", "origin").splitlines()
     if len(fetch) != 1 or push != fetch:
         fail("'origin' must fetch from and push to one and the same place")
-    return found.group("slug")
+    return found.group("slug"), fetch[0]
+
+
+def repository_slug() -> str:
+    return remote_identity()[0]
+
+
+def checked_destination(data: dict[str, object]) -> str:
+    """The one place a push of this run may go, checked right before it: the place the
+    run was bound to when it started (or when it was first published)."""
+    _, url = remote_identity()
+    bound = data.get("remote")
+    if bound is not None and bound != url:
+        fail(
+            "'origin' points to another place than when the run started; nothing is "
+            "pushed. Restore the remote, or close the run with its record kept local."
+        )
+    return url
+
+
+def push_exact(data: dict[str, object], branch: str, commit: str) -> None:
+    """Push one commit, the one checked, to the run's branch on its one destination."""
+    data["remote"] = checked_destination(data)
+    code, _, err = git_try("push", "--quiet", "origin", f"{commit}:refs/heads/{branch}")
+    try:
+        arrived = remote_head(branch)
+    except RemoteUnreadableError:
+        arrived = None
+    if code != 0 or arrived != commit:
+        fail(
+            f"the push did not arrive ({err[:200] or 'origin is elsewhere'}); "
+            "nothing is lost, run this again"
+        )
+
+
+def unreviewed_since(rules: Policy, run: str, start: str | None) -> list[str]:
+    """Paths that commits after `start` changed other than the three record files the
+    tool keeps writing, even when a later commit undid the change. A start that is not
+    in the local history counts as everything changed."""
+    if not start or git_try("cat-file", "-e", f"{start}^{{commit}}")[0]:
+        return ["(the starting commit is not in the local history)"]
+    return touched_since(rules, run, start)
+
+
+def verified_commit(data: dict[str, object], round_number: object) -> str | None:
+    """The commit the gates judged for the round whose verdict was recorded last."""
+    verify = latest(data, "verify", round_number)
+    gates = latest(data, "gates", round_number)
+    if verify is None or gates is None or gates.get("impl") != verify.get("impl"):
+        return None
+    commit = gates.get("head_commit")
+    return commit if isinstance(commit, str) else None
+
+
+def publication_problems(rules: Policy, run: str, data: dict[str, object]) -> list[str]:
+    """Why the committed state may not leave this machine as the run's verified work:
+    the contract changed, the work differs from what the verifier read, or a commit
+    after the gates touched more than the three record files (even if undone)."""
+    problems = contract_problems(rules, run, data)
+    rounds = [entry.get("round") for entry in dicts(data, "verify")]
+    round_number = rounds[-1] if rounds else None
+    verify = latest(data, "verify", round_number)
+    gated = verified_commit(data, round_number)
+    if verify is None or gated is None:
+        return [*problems, "no verified work to publish"]
+    if field(verify, "impl") != implementation(rules, run):
+        problems.append("the work or its spec differs from what the verifier read")
+    if touched := unreviewed_since(rules, run, gated):
+        problems.append("commits after the gates changed: " + ", ".join(touched[:10]))
+    return problems
 
 
 class RemoteUnreadableError(RuntimeError):
@@ -515,9 +670,13 @@ def cmd_new(args: argparse.Namespace) -> None:
     git("switch", "--quiet", "-c", branch, base)
     folder.mkdir(parents=True)
     (folder / "intent.md").write_text(_INTENT_HEAD.format(run=run) + intent, encoding="utf-8")
+    remote = None
+    if git_try("config", "--get", "remote.origin.url")[0] == 0:
+        remote = remote_identity()[1]
     data: dict[str, object] = {
         "schema": SCHEMA,
         "run": run,
+        "remote": remote,
         "created_at": state.now(),
         "ended_at": None,
         "base_commit": base,
@@ -854,32 +1013,29 @@ def cmd_publish(args: argparse.Namespace) -> None:
     between_stages(active)
     if latest(data, "verify", round_number) is None:
         fail("record the verifier's verdict first ('record-verify'); the run is published after it")
-    branch, slug = str(data["branch"]), repository_slug()
+    branch = str(data["branch"])
+    slug, _ = remote_identity()
+    checked_destination(data)
     if git("rev-parse", "--abbrev-ref", "HEAD") != branch:
         fail(f"the current branch is not {branch}")
-    verify = latest(data, "verify", round_number)
     if git("status", "--porcelain", "--", ".", f":(exclude){rules.records}{run}"):
         fail("the working tree holds uncommitted work; nothing is published")
-    if field(verify, "impl") != implementation(rules, run):
+    if problems := publication_problems(rules, run, data):
         # Nothing leaves the machine that the gates and the verifier did not see.
         fail(
-            "the work or its spec changed after the verifier read it, so it is not "
-            "published; record 'escalate stage-failed' or run the round again"
+            "nothing is published: " + "; ".join(problems) + ". Record 'escalate "
+            "stage-failed' (the record then stays local) or run the round again."
         )
     # Whatever the checks said before, they were about another publication.
     entries(data, "checks").append(
         {"round": round_number, "at": state.now(), "passed": False, "error": "published again"}
     )
     save(rules, run, data)
-    settle(rules, run, f"record round {round_number}")
+    commit_records(rules, run, f"record round {round_number}")
     head = git("rev-parse", "HEAD")
-    git("push", "--quiet", "-u", "origin", f"{branch}:refs/heads/{branch}")
-    try:
-        arrived = remote_head(branch)
-    except RemoteUnreadableError:
-        arrived = None
-    if arrived != head:
-        fail("the push did not arrive: origin's branch is not at the local commit")
+    if problems := publication_problems(rules, run, data):
+        fail("nothing is published: " + "; ".join(problems))
+    push_exact(data, branch, head)
     data["published"] = {"branch": branch, "head": head, "at": state.now()}
     save(rules, run, data)
     known = field(data.get("pull_request"), "number")
@@ -1259,8 +1415,12 @@ def cmd_escalate(args: argparse.Namespace) -> None:
     between_stages(active)
     reasons = [ESCALATIONS[args.reason]]
     spec = run_folder(rules, run) / SPEC_FILE
-    if spec.exists() and (
-        spec.is_symlink() or public.kinds(spec.read_text(encoding="utf-8", errors="replace"))
+    # After the build has begun the committed spec is the contract and is never
+    # removed; 'finish' refuses an uncommitted change to it.
+    if (
+        not frozen(data)
+        and spec.exists()
+        and (spec.is_symlink() or public.kinds(spec.read_text(encoding="utf-8", errors="replace")))
     ):
         # Nothing that must not be public is kept, not even in a record of a failure.
         spec.unlink()
@@ -1286,6 +1446,10 @@ def close(*, stopped: bool) -> None:
     data = load(rules, run)
     branch = str(data.get("branch"))
     decisions = dicts(data, "decisions")
+    if not stopped:
+        # Refused before anything is written: an edit that was never committed does not
+        # cost the run its outcome.
+        refuse_contract_changes(rules, run, data)
     if stopped:
         if data.get("outcome") == "accepted" and decisions:
             decisions[-1]["withdrawn_at"] = state.now()
@@ -1303,6 +1467,9 @@ def close(*, stopped: bool) -> None:
             blockers.append("The working tree holds work that is not committed.")
         if not accepted or accepted[0].get("impl") != impl:
             blockers.append("The work or its spec changed after the decision was recorded.")
+        blockers += [
+            f"The contract changed: {problem}." for problem in contract_problems(rules, run, data)
+        ]
         gates = latest(data, "gates", round_number)
         gated = field(gates, "head_commit")
         if not isinstance(gated, str) or git_try("cat-file", "-e", f"{gated}^{{commit}}")[0]:
@@ -1349,20 +1516,24 @@ def close(*, stopped: bool) -> None:
     except RemoteUnreadableError:
         fail("origin could not be asked whether the run was published; run this again")
     published = on_origin is not None or bool(data.get("published") or data.get("pull_request"))
+    kept_local = ""
     if published:
-        code, _, err = git_try("push", "--quiet", "origin", f"{branch}:refs/heads/{branch}")
-        try:
-            arrived = remote_head(branch)
-        except RemoteUnreadableError:
-            arrived = None
-        if code != 0 or arrived != git("rev-parse", "HEAD"):
-            fail(
-                "the final record is committed but did not reach origin "
-                f"({err[:200] or 'the remote branch is elsewhere'}); run this again"
-            )
+        checked_destination(data)
+        start = on_origin or field(data.get("published"), "head")
+        # After the last publication, only the record may follow the verified work.
+        if touched := unreviewed_since(rules, run, start if isinstance(start, str) else None):
+            kept_local = ", ".join(touched[:10])
+        else:
+            push_exact(data, branch, git("rev-parse", "HEAD"))
     state.clear_active()
     print(f"run {run} closed: {data['outcome']}")
-    if published:
+    if kept_local:
+        print(
+            "the final record was not pushed: commits after the last publication changed "
+            f"more than the record files ({kept_local}). It stays on the local branch "
+            f"{branch}; a person decides what to do with it."
+        )
+    elif published:
         print("the final record was pushed")
     else:
         print(
@@ -1422,6 +1593,12 @@ def cmd_validate(args: argparse.Namespace) -> None:
         digest = hashlib.sha256(text.removeprefix(head).encode("utf-8")).hexdigest()
         if not text.startswith(head) or digest != field(data, "intent_sha256"):
             problems.append(f"{folder.name}: intent.md is not the intent the record was made for")
+        spec_digest = field(field(data, "spec"), "sha256")
+        spec_file = folder / SPEC_FILE
+        if spec_digest is not None and (
+            not spec_file.is_file() or sha256_of(spec_file) != spec_digest
+        ):
+            problems.append(f"{folder.name}: spec.md is not the spec the record checked")
     for problem in problems:
         print(problem)
     if problems:

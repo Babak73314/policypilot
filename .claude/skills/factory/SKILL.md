@@ -73,7 +73,9 @@ exactly the prompt the tool prints, and report truthfully.
    tool records it and marks it as not counting toward acceptance.
 
 6. **Publish and wait.** Run `... publish` (it commits the records, pushes the branch,
-   and opens the pull request or checks the one it opened), then `... checks`. It waits
+   and opens the pull request or checks the one it opened), then `... checks`. It
+   publishes only what the verifier read: if the work, the spec or the intent changed
+   since, or a commit after the gates touched more than the record, it pushes nothing. It waits
    up to 45 minutes for the jobs the policy requires on the pull request's head, and
    records them. Publishing again makes the checks read before it count for nothing, so
    run `... checks` after every `... publish`.
@@ -86,8 +88,10 @@ exactly the prompt the tool prints, and report truthfully.
      The next build prompt points the builder at the approver's reasons and at the
      checks that failed.
    - `merge` or `escalate`: run `... finish`. It checks the outcome once more against
-     what is committed, commits the final record and pushes it. If it says the record
-     did not reach origin, run `... finish` again.
+     what is committed, commits the final record and pushes it to the one destination
+     the run started with. If commits after the last publication changed more than the
+     record, the record stays on the local branch and `finish` says so; never push it
+     by hand. If it says the record did not reach origin, run `... finish` again.
 
 8. **Report** to the person, in this order: the run id and the pull request; the
    recorded decision and each reason the tool gave; the result of each gate and the
