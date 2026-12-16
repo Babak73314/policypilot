@@ -85,7 +85,8 @@ def test_a_change_by_hand_skips_scope_and_still_runs_risk_and_price(
     code, gates = local(tree, base, tmp_path)
     assert code == 1
     assert statuses(gates) == {"scope": "skipped", "risk": "fail", "price": "fail"}
-    assert "does not declare price_change" in gates["price"]["summary"]
+    assert gates["price"]["data"]["unversioned"]
+    assert "unchanged rate-table version and engine version" in gates["price"]["summary"]
 
     write(tree, "docs/by-hand.md", "A harmless change made by hand.\n")
     harmless_base = commit(tree, "reset point")
@@ -424,3 +425,18 @@ def test_the_anchor_fails_when_what_it_read_may_be_incomplete_or_mixed(
     code, record = anchor(link, small, tmp_path, monkeypatch, "synchronize")
     assert code == 1
     assert record["gates"]["risk"]["data"]["paths"] == ["docs/alias.md"]  # type: ignore[index]
+
+
+def test_a_local_run_does_not_compare_prices_across_a_changed_dependency_lock(
+    tree: Path, tmp_path: Path
+) -> None:
+    """One interpreter prices both sides locally, which is only fair while both sides
+    lock the same dependencies."""
+    write(tree, "apps/api/uv.lock", "version = 1\n")
+    base = commit(tree, "a lock file")
+    write(tree, "apps/api/uv.lock", "version = 1\n# changed\n")
+    commit(tree, "change the lock")
+    code, gates = local(tree, base, tmp_path)
+    assert code == 1
+    assert gates["price"]["status"] == "fail"
+    assert "dependency lock" in gates["price"]["details"][0]

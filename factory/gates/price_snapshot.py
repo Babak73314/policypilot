@@ -10,6 +10,17 @@ loads the tree's `data/seed`, and prices every product of the catalog against ev
 combination of the grid for the product's line. The output is plain JSON and depends on
 nothing but the tree, so two trees with the same prices give identical output.
 
+It refuses to produce a snapshot, and exits with an error, when
+
+- one of the three modules it prices with was not loaded from its expected file in the
+  tree (a package that shadows `seed/loader.py`, for example);
+- any project module was loaded from outside the tree;
+- the catalog has no product, or any single case raises instead of returning a quote
+  or an ineligibility. A pricing failure is never recorded as an outcome.
+
+The snapshot also lists every project file the run loaded, so the gate can check that
+each of them is a path the risk policy protects.
+
 It is a regression detector, not a sandbox: it runs the tree's code and reports what that
 code returns. Code that behaves differently when it is observed is out of its reach; the
 risk gate covers that by path.
@@ -24,6 +35,18 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+
+SCHEMA = 2
+PACKAGE = "policypilot"
+EXPECTED = {
+    "policypilot.domain.rating.engine": "apps/api/src/policypilot/domain/rating/engine.py",
+    "policypilot.domain.rating.models": "apps/api/src/policypilot/domain/rating/models.py",
+    "policypilot.seed.loader": "apps/api/src/policypilot/seed/loader.py",
+}
+
+
+class SnapshotRefusedError(RuntimeError):
+    """The tree cannot be priced in a way the gate may trust."""
 
 
 def _values(spec: Any) -> list[Any]:
@@ -52,6 +75,29 @@ def _canonical(outcome: Any) -> dict[str, Any]:
     }
 
 
+def _loaded_project_files(root: Path) -> list[str]:
+    """Repository-relative paths of the files of the tree that this run loaded as code.
+
+    The interpreter's own environment (its installed dependencies) and this script are
+    left out: the first comes from the dependency lock, the second from the gate. Raises
+    when a module of the project's package came from anywhere but the tree."""
+    environment = Path(sys.prefix).resolve()
+    this_file = Path(__file__).resolve()
+    files: list[str] = []
+    for name, module in sorted(sys.modules.items()):
+        origin = getattr(module, "__file__", None)
+        if origin is None:
+            continue
+        path = Path(origin).resolve()
+        if path == this_file or path.is_relative_to(environment):
+            continue
+        if path.is_relative_to(root):
+            files.append(path.relative_to(root).as_posix())
+        elif name == PACKAGE or name.startswith(PACKAGE + "."):
+            raise SnapshotRefusedError(f"{name} was loaded from outside the tree under test")
+    return files
+
+
 def snapshot(root: Path, grid: dict[str, Any]) -> dict[str, Any]:
     source = root / "apps" / "api" / "src"
     seed = root / "data" / "seed"
@@ -63,16 +109,23 @@ def snapshot(root: Path, grid: dict[str, Any]) -> dict[str, Any]:
     from pydantic import TypeAdapter
 
     for module in (engine, models, loader):
-        origin = Path(module.__file__ or "").resolve()
-        if not origin.is_relative_to(source.resolve()):
-            raise RuntimeError(f"{module.__name__} was not loaded from the tree under test")
+        expected = (root / EXPECTED[module.__name__]).resolve()
+        if Path(module.__file__ or "").resolve() != expected:
+            raise SnapshotRefusedError(
+                f"{module.__name__} was not loaded from {EXPECTED[module.__name__]}"
+            )
 
     catalog = loader.load_catalog(seed)
     inputs = TypeAdapter(models.QuoteInputs)
     cases: dict[str, Any] = {}
     products: dict[str, Any] = {}
+    failures: list[str] = []
     for product in sorted(catalog.products, key=lambda item: item.code):
-        products[product.code] = {"line": product.line, "currency": product.currency}
+        products[product.code] = {
+            "line": product.line,
+            "currency": product.currency,
+            "rate_table_version": product.rate_table.version,
+        }
         fields = grid[product.line]
         names = list(fields)
         for combination in itertools.product(*(_values(fields[name]) for name in names)):
@@ -84,11 +137,23 @@ def snapshot(root: Path, grid: dict[str, Any]) -> dict[str, Any]:
                     product.rate_table.factors,
                     currency=product.currency,
                 )
-            except Exception as error:  # the error's type is the recorded outcome
-                cases[key] = {"error": type(error).__name__}
-            else:
                 cases[key] = _canonical(outcome)
-    return {"schema": 1, "products": products, "cases": cases}
+            except Exception as error:  # every failure is collected and refuses the snapshot
+                failures.append(f"{key}: {type(error).__name__}")
+    if failures:
+        raise SnapshotRefusedError(
+            f"{len(failures)} of {len(failures) + len(cases)} cases could not be priced; "
+            f"the first is {failures[0]}"
+        )
+    if not products or not cases:
+        raise SnapshotRefusedError("the catalog has no product to price")
+    return {
+        "schema": SCHEMA,
+        "engine_version": str(engine.ENGINE_VERSION),
+        "products": products,
+        "cases": cases,
+        "loaded": _loaded_project_files(root),
+    }
 
 
 def main() -> int:
@@ -96,9 +161,12 @@ def main() -> int:
     parser.add_argument("--root", type=Path, required=True, help="the checked-out tree to price")
     args = parser.parse_args()
     grid = json.load(sys.stdin)
-    json.dump(
-        snapshot(args.root.resolve(), grid), sys.stdout, sort_keys=True, separators=(",", ":")
-    )
+    try:
+        result = snapshot(args.root.resolve(), grid)
+    except SnapshotRefusedError as refusal:
+        print(f"SnapshotRefusedError: {refusal}", file=sys.stderr)
+        return 1
+    json.dump(result, sys.stdout, sort_keys=True, separators=(",", ":"))
     return 0
 
 

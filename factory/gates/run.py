@@ -45,6 +45,7 @@ from factory.gates.sources import (
 
 LABEL_EVENTS = ("labeled", "unlabeled")
 PRICED_PATHS = ("apps/api/src", "data/seed")
+ENVIRONMENT = ("apps/api/uv.lock", "apps/api/pyproject.toml")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA = re.compile(r"[0-9a-f]{40,64}")
 
@@ -78,7 +79,12 @@ def evaluate(
         declared = spec is not None and spec.price_change
         results.append(
             price_gate(
-                base, head, declared=declared, approved=approved, label=policy.approval_label
+                base,
+                head,
+                declared=declared,
+                approved=approved,
+                label=policy.approval_label,
+                protected=lambda path: policy.high_risk_rule(path) is not None,
             )
         )
     return results
@@ -155,6 +161,14 @@ def run_local(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRes
                 root.mkdir()
                 export_tree(repo, commit, root)
                 sides.append(_snapshot(root, python))
+            if _git(repo, "diff", "--name-only", source.base, source.head, "--", *ENVIRONMENT):
+                # One interpreter prices both sides here. That is only a fair comparison
+                # while both sides lock the same dependencies.
+                sides[1] = SnapshotError(
+                    "the dependency lock or the build configuration differs between the two "
+                    "commits, and a local run has one environment for both; the pull "
+                    "request job prices each side in its own"
+                )
             return sides[0], sides[1]
 
     results = evaluate(source, policy, approved=False, pricer=pricer)

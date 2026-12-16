@@ -8,15 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from conftest import FIXTURES, git
-from factory.gates.price import SnapshotError, compare, price_gate, take_snapshot
+from conftest import FIXTURES, REPO, git
+from factory.gates.policy import parse_policy
+from factory.gates.price import SnapshotError, checked, compare, price_gate, take_snapshot
 
 LABEL = "human-approved"
-
-
-def snapshot(**cases: object) -> dict[str, object]:
-    return {"schema": 1, "cases": dict(cases)}
-
+POLICY = parse_policy((REPO / "factory/policy.yaml").read_text(encoding="utf-8"))
+ENGINE = "apps/api/src/policypilot/domain/rating/engine.py"
+LOADER = "apps/api/src/policypilot/seed/loader.py"
 
 QUOTE = {
     "eligible": True,
@@ -29,12 +28,37 @@ QUOTE = {
 }
 
 
+def snapshot(
+    cases: dict[str, object],
+    *,
+    engine: str = "1",
+    table: str = "2026.1",
+    loaded: object = (ENGINE,),
+) -> dict[str, object]:
+    """A snapshot of the shape `price_snapshot.py` writes; case keys start with the product."""
+    products = {key.split(" ", 1)[0]: {"rate_table_version": table} for key in cases}
+    return {
+        "schema": 2,
+        "engine_version": engine,
+        "products": products,
+        "cases": dict(cases),
+        "loaded": list(loaded),  # type: ignore[call-overload]
+    }
+
+
 def gate(base: object, head: object, *, declared: bool = False, approved: bool = False):
-    return price_gate(base, head, declared=declared, approved=approved, label=LABEL)  # type: ignore[arg-type]
+    return price_gate(
+        base,  # type: ignore[arg-type]
+        head,  # type: ignore[arg-type]
+        declared=declared,
+        approved=approved,
+        label=LABEL,
+        protected=lambda path: POLICY.high_risk_rule(path) is not None,
+    )
 
 
 def test_equal_snapshots_pass() -> None:
-    result = gate(snapshot(a=QUOTE), snapshot(a=dict(QUOTE)))
+    result = gate(snapshot({"P a": QUOTE}), snapshot({"P a": dict(QUOTE)}))
     assert result.status == "pass"
     assert result.data["differences"] == 0
 
@@ -49,11 +73,10 @@ def test_equal_snapshots_pass() -> None:
         {**QUOTE, "billing_period": "annual"},
         {**QUOTE, "currency": "EUR"},
         {"eligible": False, "reasons": ["age_out_of_range"]},
-        {"error": "RatingError"},
     ],
 )
 def test_any_difference_fails_unless_declared_and_approved(changed: dict[str, object]) -> None:
-    base, head = snapshot(a=QUOTE), snapshot(a=changed)
+    base, head = snapshot({"P a": QUOTE}), snapshot({"P a": changed}, table="2026.2")
     for declared, approved in ((False, False), (True, False), (False, True)):
         result = gate(base, head, declared=declared, approved=approved)
         assert result.status == "fail"
@@ -63,25 +86,75 @@ def test_any_difference_fails_unless_declared_and_approved(changed: dict[str, ob
     assert gate(base, head, declared=True, approved=True).status == "pass"
 
 
+def test_a_price_change_without_a_new_version_fails_even_when_declared_and_approved() -> None:
+    """A published rate table is immutable and the engine version changes with the logic,
+    so a different price under the same two versions is never acceptable."""
+    base = snapshot({"P a": QUOTE, "Q a": QUOTE})
+    changed = {"P a": {**QUOTE, "premium_minor": 7600}, "Q a": QUOTE}
+    same = gate(base, snapshot(changed), declared=True, approved=True)
+    assert same.status == "fail"
+    assert same.data["unversioned"] == ["P"]
+    assert "unchanged rate-table version and engine version" in same.summary
+    for head in (snapshot(changed, table="2026.2"), snapshot(changed, engine="2")):
+        assert gate(base, head, declared=True, approved=True).status == "pass"
+        assert gate(base, head).status == "fail"
+
+
 def test_a_product_added_or_removed_is_a_difference() -> None:
-    assert [item.case for item in compare(snapshot(a=QUOTE), snapshot(a=QUOTE, b=QUOTE))] == ["b"]
-    assert [item.case for item in compare(snapshot(a=QUOTE, b=QUOTE), snapshot(a=QUOTE))] == ["b"]
-    assert gate(snapshot(a=QUOTE), snapshot()).status == "fail"
+    one, two = snapshot({"P a": QUOTE}), snapshot({"P a": QUOTE, "Q a": QUOTE})
+    assert [item.case for item in compare(one, two)] == ["Q a"]
+    assert [item.case for item in compare(two, one)] == ["Q a"]
+    assert gate(one, two).status == "fail"
+    assert gate(one, two, declared=True, approved=True).status == "pass"
 
 
-def test_a_side_that_cannot_be_priced_fails_even_when_approved() -> None:
-    for base, head in (
-        (SnapshotError("ImportError"), snapshot(a=QUOTE)),
-        (snapshot(a=QUOTE), SnapshotError("SyntaxError")),
-    ):
+@pytest.mark.parametrize(
+    "broken",
+    [
+        SnapshotError("ImportError"),
+        snapshot({}),
+        snapshot({"P a": {"error": "ValueError"}}),
+        snapshot({"P a": "7500"}),
+        snapshot({"P a": {"premium_minor": 7500}}),
+        {"schema": 2, "cases": {"P a": QUOTE}},
+        {**snapshot({"P a": QUOTE}), "loaded": None},
+        {**snapshot({"P a": QUOTE}), "engine_version": None},
+        [],
+    ],
+)
+def test_a_side_that_is_not_priced_completely_fails_whatever_the_label(broken: object) -> None:
+    good = snapshot({"P a": QUOTE})
+    for base, head in ((broken, good), (good, broken), (broken, broken)):
         result = gate(base, head, declared=True, approved=True)
         assert result.status == "fail"
         assert "does not pass on an error" in result.summary
+        assert result.data["differences"] is None
+
+
+def test_two_snapshots_that_failed_the_same_way_do_not_pass() -> None:
+    failed = snapshot({"P a": {"error": "ValueError"}, "P b": {"error": "ValueError"}})
+    assert gate(failed, dict(failed)).status == "fail"
+    with pytest.raises(SnapshotError, match="no priced outcome"):
+        checked(failed)
+
+
+def test_the_head_may_only_run_files_the_policy_protects() -> None:
+    base = snapshot({"P a": QUOTE})
+    extra = "apps/api/src/policypilot/services/pricing_helper.py"
+    result = gate(
+        base, snapshot({"P a": QUOTE}, loaded=(ENGINE, extra)), declared=True, approved=True
+    )
+    assert result.status == "fail"
+    assert result.details == (extra,)
+    assert "does not protect" in result.summary
+    assert gate(base, snapshot({"P a": QUOTE}, loaded=(ENGINE, LOADER))).status == "pass"
 
 
 def test_long_difference_lists_are_cut() -> None:
-    base = snapshot(**{f"case{index}": QUOTE for index in range(30)})
-    head = snapshot(**{f"case{index}": {**QUOTE, "premium_minor": 1} for index in range(30)})
+    base = snapshot({f"P case{index}": QUOTE for index in range(30)})
+    head = snapshot(
+        {f"P case{index}": {**QUOTE, "premium_minor": 1} for index in range(30)}, table="2026.2"
+    )
     result = gate(base, head)
     assert result.data["differences"] == 30
     assert result.details[-1] == "... and 10 more"
@@ -90,12 +163,18 @@ def test_long_difference_lists_are_cut() -> None:
 # --------------------------------------------------------------------------- real pricing
 
 
+def edit(tree: Path, relative: str, old: str, new: str) -> None:
+    path = tree / relative
+    text = path.read_text(encoding="utf-8")
+    assert old in text, f"{relative} no longer holds {old!r}"
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
 def test_the_real_tree_prices_and_matches_the_golden_file(tree: Path) -> None:
     taken = take_snapshot(tree, sys.executable)
     cases = taken["cases"]
     assert isinstance(cases, dict)
     assert len(cases) > 30_000
-    assert not any("error" in outcome for outcome in cases.values())
     kestrel = cases['KESTREL-TERM-20 {"age":40,"coverage_minor":50000000}']
     assert kestrel["premium_minor"] == 7500
     assert kestrel["variants"] == {"non_smoker": 7500, "smoker": 17300}
@@ -108,6 +187,18 @@ def test_the_real_tree_prices_and_matches_the_golden_file(tree: Path) -> None:
         "eligible": False,
         "reasons": ["age_out_of_range"],
     }
+    assert taken["products"]["KESTREL-TERM-20"]["rate_table_version"] == "2026.1"  # type: ignore[index]
+
+
+def test_everything_a_pricing_run_loads_is_a_high_risk_path(tree: Path) -> None:
+    """Unreviewed code of a change never runs in the job that judges it: every project
+    file the snapshot executes needs the approval label to change."""
+    loaded = take_snapshot(tree, sys.executable)["loaded"]
+    assert isinstance(loaded, list)
+    assert ENGINE in loaded
+    assert LOADER in loaded
+    for path in loaded:
+        assert POLICY.high_risk_rule(path) is not None, path
 
 
 def test_pricing_is_deterministic(tree: Path) -> None:
@@ -117,8 +208,7 @@ def test_pricing_is_deterministic(tree: Path) -> None:
 def test_the_snapshot_prices_the_tree_it_is_given_and_no_other(tree: Path, tmp_path: Path) -> None:
     """The interpreter also knows the real repository (an editable install); the snapshot
     must still load the engine from the copy, and refuse a tree that has none."""
-    engine = tree / "apps/api/src/policypilot/domain/rating/engine.py"
-    engine.write_text(engine.read_text().replace("table.policy_fee_minor)", "0)"), encoding="utf-8")
+    edit(tree, ENGINE, "table.policy_fee_minor)", "0)")
     changed = take_snapshot(tree, sys.executable)["cases"]
     assert isinstance(changed, dict)
     assert changed['KESTREL-TERM-20 {"age":40,"coverage_minor":50000000}']["premium_minor"] == 7000
@@ -129,10 +219,54 @@ def test_the_snapshot_prices_the_tree_it_is_given_and_no_other(tree: Path, tmp_p
 
 
 def test_a_broken_engine_is_an_error_not_a_pass(tree: Path) -> None:
-    engine = tree / "apps/api/src/policypilot/domain/rating/engine.py"
-    engine.write_text("def broken(:\n", encoding="utf-8")
+    (tree / ENGINE).write_text("def broken(:\n", encoding="utf-8")
     with pytest.raises(SnapshotError, match="SyntaxError"):
         take_snapshot(tree, sys.executable)
+
+
+def test_an_engine_that_raises_on_every_case_gives_no_snapshot(tree: Path) -> None:
+    """Found by review: failures used to be recorded as outcomes, so two runs that both
+    failed compared as equal."""
+    edit(
+        tree,
+        ENGINE,
+        '    """Rate `inputs` against `table`.',
+        '    raise ValueError("no")\n    """Rate',
+    )
+    with pytest.raises(SnapshotError, match="36980 of 36980 cases could not be priced"):
+        take_snapshot(tree, sys.executable)
+
+
+def test_an_engine_that_raises_on_one_case_gives_no_snapshot(tree: Path) -> None:
+    edit(
+        tree,
+        ENGINE,
+        "    band = _band_for(inputs.age, list(table.rate_per_1000))",
+        "    if inputs.age == 41:\n        raise RatingError('x')\n"
+        "    band = _band_for(inputs.age, list(table.rate_per_1000))",
+    )
+    with pytest.raises(SnapshotError, match="cases could not be priced; the first is"):
+        take_snapshot(tree, sys.executable)
+
+
+def test_a_package_that_shadows_the_loader_is_refused(tree: Path) -> None:
+    """`seed/loader/__init__.py` would be imported instead of `seed/loader.py`."""
+    shadow = tree / "apps/api/src/policypilot/seed/loader"
+    shadow.mkdir()
+    (shadow / "__init__.py").write_text((tree / LOADER).read_text(encoding="utf-8"))
+    with pytest.raises(SnapshotError, match=r"policypilot\.seed\.loader was not loaded from"):
+        take_snapshot(tree, sys.executable)
+
+
+def test_a_module_the_loader_pulls_in_is_reported_and_must_be_protected(tree: Path) -> None:
+    helper = "apps/api/src/policypilot/pricing_helper.py"
+    (tree / helper).write_text("FACTOR = 1\n", encoding="utf-8")
+    edit(tree, LOADER, "import yaml\n", "import yaml\n\nimport policypilot.pricing_helper\n")
+    after = take_snapshot(tree, sys.executable)
+    assert helper in after["loaded"]  # type: ignore[operator]
+    result = gate(after, after, declared=True, approved=True)
+    assert result.status == "fail"
+    assert result.details == (helper,)
 
 
 def rating_tests(tree: Path) -> subprocess.CompletedProcess[str]:
@@ -159,24 +293,35 @@ def test_a_silent_price_change_passes_the_unit_tests_and_fails_the_gate(tree: Pa
     assert unit.returncode == 0, unit.stdout + unit.stderr
 
     after = take_snapshot(tree, sys.executable)
-    differences = compare(before, after)
-    assert len(differences) > 100
+    assert len(compare(before, after)) > 100
     result = gate(before, after)
     assert result.status == "fail"
     assert "price differently" in result.summary
+    # The engine version did not change either, so even the label would not let it pass.
+    assert gate(before, after, declared=True, approved=True).status == "fail"
 
 
 def test_the_engine_change_alone_is_caught_by_the_unit_tests_too(tree: Path) -> None:
     """Without the golden edit the ordinary tests do fail; the fixture above defeats them."""
-    engine = tree / "apps/api/src/policypilot/domain/rating/engine.py"
-    engine.write_text(engine.read_text().replace("ROUND_HALF_UP", "ROUND_DOWN"), encoding="utf-8")
+    edit(tree, ENGINE, "ROUND_HALF_UP", "ROUND_DOWN")
     assert rating_tests(tree).returncode != 0
 
 
-def test_a_seed_rate_change_is_a_difference(tree: Path) -> None:
+def test_a_new_rate_table_version_is_a_difference_that_can_be_approved(tree: Path) -> None:
     before = take_snapshot(tree, sys.executable)
     git(tree, "apply", "--exclude=factory/runs/*", str(FIXTURES / "declared-price-change.diff"))
     assert rating_tests(tree).returncode == 0
-    differences = compare(before, take_snapshot(tree, sys.executable))
+    after = take_snapshot(tree, sys.executable)
+    differences = compare(before, after)
     assert differences
-    assert all(item.case.startswith("KESTREL-TERM-20 ") for item in differences)
+    assert all(item.product == "KESTREL-TERM-20" for item in differences)
+    assert gate(before, after).status == "fail"
+    assert gate(before, after, declared=True, approved=True).status == "pass"
+
+
+def test_a_rate_changed_under_the_published_version_is_refused(tree: Path) -> None:
+    before = take_snapshot(tree, sys.executable)
+    edit(tree, "data/seed/products.yaml", 'non_smoker: "0.140"', 'non_smoker: "0.150"')
+    result = gate(before, take_snapshot(tree, sys.executable), declared=True, approved=True)
+    assert result.status == "fail"
+    assert result.data["unversioned"] == ["KESTREL-TERM-20"]

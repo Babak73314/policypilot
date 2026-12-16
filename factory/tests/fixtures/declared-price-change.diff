@@ -14,9 +14,20 @@ index e92e880..114dc53 100644
      product: EVERGREEN-TERM-20
      inputs: {line: life, age: 40, coverage_minor: 50000000}
 diff --git a/data/seed/products.yaml b/data/seed/products.yaml
-index b4922c6..5782109 100644
+index b4922c6..783759d 100644
 --- a/data/seed/products.yaml
 +++ b/data/seed/products.yaml
+@@ -46,8 +46,8 @@ products:
+         highlights: ["Level premium for 20 years", "Conversion option to permanent cover", "Terminal illness advance of up to 50% of cover"]
+         exclusions_summary: Suicide in the first two years; death while committing a crime; misrepresentation.
+     rate_table:
+-      version: "2026.1"
+-      effective_from: "2026-01-01"
++      version: "2026.2"
++      effective_from: "2027-01-01"
+       factors:
+         line: life
+         policy_fee_minor: 500
 @@ -58,7 +58,7 @@ products:
          rate_per_1000:
            "18-29": {non_smoker: "0.055", smoker: "0.132"}
@@ -28,7 +39,7 @@ index b4922c6..5782109 100644
  
 diff --git a/factory/runs/20261201-0930-raise-kestrel-rate/intent.md b/factory/runs/20261201-0930-raise-kestrel-rate/intent.md
 new file mode 100644
-index 0000000..b1bfedc
+index 0000000..897f50a
 --- /dev/null
 +++ b/factory/runs/20261201-0930-raise-kestrel-rate/intent.md
 @@ -0,0 +1,7 @@
@@ -38,10 +49,10 @@ index 0000000..b1bfedc
 +
 +---
 +
-+Raise the non-smoker rate of Kestrel Term Life 20 for ages 40 to 49 from 0.140 to 0.150.
++Raise the non-smoker rate of Kestrel Term Life 20 for ages 40 to 49 from 0.140 to 0.150, as rate table 2026.2.
 diff --git a/factory/runs/20261201-0930-raise-kestrel-rate/spec.md b/factory/runs/20261201-0930-raise-kestrel-rate/spec.md
 new file mode 100644
-index 0000000..4b5edcd
+index 0000000..9a79475
 --- /dev/null
 +++ b/factory/runs/20261201-0930-raise-kestrel-rate/spec.md
 @@ -0,0 +1,19 @@
@@ -58,7 +69,7 @@ index 0000000..4b5edcd
 +
 +## Behaviour
 +
-+The non-smoker rate for the 40-49 band becomes 0.150. Premiums in that band rise.
++Rate table 2026.2 of Kestrel Term Life 20 sets the non-smoker rate for the 40-49 band to 0.150. Premiums in that band rise.
 +
 +## Acceptance checks
 +
