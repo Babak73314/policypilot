@@ -244,13 +244,20 @@ def test_the_gates_workflow_needs_no_secret_and_reads_no_pull_request_text() -> 
         for step in job["steps"]:
             assert "${{" not in step.get("run", "")
     # The job's own read-only token reaches one step: the one that asks whether the
-    # approval label is still on the pull request.
+    # approval label counts, which runs before anything of the pull request is
+    # installed or run. The step that prices the pull request's engine has no token.
     gates = workflow["jobs"]["factory-gates"]
     assert gates["permissions"] == {"contents": "read", "pull-requests": "read"}
-    with_token = [step for step in gates["steps"] if "github.token" in str(step)]
+    steps = gates["steps"]
+    with_token = [index for index, step in enumerate(steps) if "github.token" in str(step)]
     assert len(with_token) == 1
-    assert with_token[0]["env"] == {"GITHUB_TOKEN": "${{ github.token }}"}
-    assert "factory.gates ci" in with_token[0]["run"]
+    approval = steps[with_token[0]]
+    assert approval["env"] == {"GITHUB_TOKEN": "${{ github.token }}"}
+    assert "factory.gates approval" in approval["run"]
+    install = next(i for i, step in enumerate(steps) if "uv sync" in step.get("run", ""))
+    assert with_token[0] < install
+    pricing = next(step for step in steps if "factory.gates ci" in step.get("run", ""))
+    assert pricing["env"] == {"FACTORY_APPROVAL": "${{ steps.approval.outputs.approval }}"}
     assert "github.token" not in str(workflow["jobs"]["factory-tests"])
     label_events = {"labeled", "unlabeled"}
     for text in (ANCHOR, GATES):

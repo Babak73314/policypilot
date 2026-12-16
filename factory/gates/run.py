@@ -1,17 +1,21 @@
 """Run the gates: on a local branch, in a pull request job, or from the base branch.
 
-    python -m factory.gates local  [--base REV] [--head REV] [--json FILE]
-    python -m factory.gates ci     --base-root DIR --head-root DIR [--json FILE]
-    python -m factory.gates anchor [--json FILE]
+    python -m factory.gates local    [--base REV] [--head REV] [--json FILE]
+    python -m factory.gates approval --base-root DIR --head-root DIR
+    python -m factory.gates ci       --base-root DIR --head-root DIR [--json FILE]
+    python -m factory.gates anchor   [--json FILE]
     python -m factory.gates reset-approval
 
 `local` compares two commits of this repository and treats the approval label as absent.
-`ci` runs in a `pull_request` job on the merge commit: it reads the changed files from
-git and prices both trees. `anchor` runs in a `pull_request_target` job that has only the
-base branch on disk: it reads the pull request through the GitHub API, never executes
-anything from it, and runs the scope and risk gates only. `reset-approval` runs in the
-same kind of job when the head commit changes, and removes an approval label that is
-older than that change.
+`approval` and `ci` run in a `pull_request` job on the merge commit. `approval` runs
+first, before anything of the pull request is installed or run: it is the only step
+that holds a token, and it asks the API whether the approval label counts for this head.
+`ci` then reads the changed files from git and prices both trees, with no token, and
+takes the answer of `approval` from the environment. `anchor` runs in a
+`pull_request_target` job that has only the base branch on disk: it reads the pull
+request through the GitHub API, never executes anything from it, and runs the scope and
+risk gates only. `reset-approval` runs in the same kind of job when the head commit
+changes, and removes an approval label that is older than that change.
 
 The exit code is 0 when no gate failed and 1 otherwise, including on any error.
 """
@@ -53,6 +57,7 @@ PRICED_PATHS = ("apps/api/src", "data/seed")
 ENVIRONMENT = ("apps/api/uv.lock", "apps/api/pyproject.toml")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA = re.compile(r"[0-9a-f]{40,64}")
+APPROVAL_ENV = "FACTORY_APPROVAL"
 
 Snapshot = dict[str, object] | SnapshotError
 Pricer = Callable[[], tuple[Snapshot, Snapshot]]
@@ -149,6 +154,15 @@ def run_local(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRes
     python = args.python or _default_python(repo)
 
     def pricer() -> tuple[Snapshot, Snapshot]:
+        if _git(repo, "diff", "--name-only", source.base, source.head, "--", *ENVIRONMENT):
+            # One interpreter prices both sides here. That is only a fair comparison while
+            # both sides lock the same dependencies, so neither side is run.
+            refused = SnapshotError(
+                "the dependency lock or the build configuration differs between the two "
+                "commits, and a local run has one environment for both; the pull request "
+                "job prices each side in its own"
+            )
+            return refused, refused
         with tempfile.TemporaryDirectory(prefix="factory-price-") as scratch:
             sides: list[Snapshot] = []
             for name, commit in (("base", source.base), ("head", source.head)):
@@ -156,14 +170,6 @@ def run_local(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRes
                 root.mkdir()
                 export_tree(repo, commit, root)
                 sides.append(_snapshot(root, python))
-            if _git(repo, "diff", "--name-only", source.base, source.head, "--", *ENVIRONMENT):
-                # One interpreter prices both sides here. That is only a fair comparison
-                # while both sides lock the same dependencies.
-                sides[1] = SnapshotError(
-                    "the dependency lock or the build configuration differs between the two "
-                    "commits, and a local run has one environment for both; the pull "
-                    "request job prices each side in its own"
-                )
             return sides[0], sides[1]
 
     results = evaluate(source, policy, approved=False, pricer=pricer)
@@ -215,15 +221,43 @@ def _live(event: dict[str, object]) -> dict[str, object] | None:
         return None
 
 
+def _merge_tip(head_root: Path) -> tuple[str, str]:
+    """The base and the pull request's head of the merge commit GitHub checked out."""
+    parents = _git(head_root, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    if len(parents) != 3:
+        raise GateRunError("the checked-out commit is not the pull request's merge commit")
+    return parents[1], parents[2]
+
+
+def run_approval(
+    args: argparse.Namespace,
+) -> tuple[dict[str, object], list[GateResult], list[str]]:
+    """Whether the approval label counts for this head, asked before any code of the pull
+    request runs. The answer goes to the step's outputs for the gates step to read."""
+    base_root, head_root = Path(args.base_root).resolve(), Path(args.head_root).resolve()
+    event = _event()
+    _, tip = _merge_tip(head_root)
+    policy = combine(_load(base_root), _load(head_root))
+    label = policy.approval_label
+    if approval.head_sha(event["pull_request"]) != tip:
+        raise GateRunError("the checked-out merge commit is not built from the event's head")
+    live = _live(event) if approval.started_by_label(event, label) else None
+    approved, reason = approval.in_force(event, live, label)
+    answer = f"approved:{tip}" if approved else "absent"
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with Path(output).open("a", encoding="utf-8") as handle:
+            handle.write(f"approval={answer}\n")
+    result = GateResult("approval", "pass", f"Approval: {reason}.", data={"answer": answer})
+    return report.as_record("approval", "", tip, [result], []), [result], []
+
+
 def run_ci(args: argparse.Namespace) -> tuple[dict[str, object], list[GateResult], list[str]]:
     base_root, head_root = Path(args.base_root).resolve(), Path(args.head_root).resolve()
     event = _event()
     pull_request = event["pull_request"]
     assert isinstance(pull_request, dict)
-    parents = _git(head_root, "rev-list", "--parents", "-n", "1", "HEAD").split()
-    if len(parents) != 3:
-        raise GateRunError("the checked-out commit is not the pull request's merge commit")
-    _, base, tip = parents
+    base, tip = _merge_tip(head_root)
     if _git(base_root, "rev-parse", "HEAD") != base:
         raise GateRunError("the base tree is not the first parent of the merge commit")
     source = GitSource(head_root, base, "HEAD", history_head=tip)
@@ -233,10 +267,14 @@ def run_ci(args: argparse.Namespace) -> tuple[dict[str, object], list[GateResult
     # The event names the head commit, the checkout is GitHub's test merge of it.
     if approval.head_sha(pull_request) != tip:
         raise GateRunError("the checked-out merge commit is not built from the event's head")
-    # The pull request's live state is asked for only when this run could count the label.
-    live = _live(event) if approval.started_by_label(event, policy.approval_label) else None
-    approved, reason = approval.in_force(event, live, policy.approval_label)
-    notes.append(f"Approval: {reason}.")
+    # The approval was read by the step before, with a token, before anything of the pull
+    # request ran. This step holds no token: the pull request's engine runs below it.
+    approved = os.environ.get(APPROVAL_ENV) == f"approved:{tip}"
+    notes.append(
+        f"Approval: the '{policy.approval_label}' label "
+        + ("counts for this head" if approved else "does not count for this head")
+        + ", as read before any code of the pull request ran."
+    )
 
     def pricer() -> tuple[Snapshot, Snapshot]:
         return (
@@ -304,10 +342,16 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
     head_policy = parse_policy(head_text) if head_text is not None else None
     policy = combine(base_policy, head_policy)
     approved, reason = approval.in_force(event, current, policy.approval_label)
+    checkout = (
+        _git(Path(args.base_root).resolve(), "rev-parse", "HEAD")
+        if args.transport != "gh"
+        else "local"
+    )
     notes = [
         f"Approval: {reason}.",
         "Read through the API from the base branch; no code of the pull request was run. "
         "The price gate runs in the pull request's own job.",
+        f"Policy and gate code: the base branch as checked out at {checkout}.",
     ]
     results = evaluate(source, policy, approved=approved, pricer=None)
     if source.moved():
@@ -315,7 +359,23 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
             "the pull request changed while it was being read, so what was read may mix "
             "two versions of it; the run for the new version judges it"
         )
+    if approved:
+        # The label may have been taken off while the gates ran: ask once more.
+        still, _ = approval.in_force(event, source.pull_request(), policy.approval_label)
+        if not still:
+            raise GateRunError(
+                "the approval label was withdrawn while the gates ran, so this run does "
+                "not count it; the run for that event judges again"
+            )
     return report.as_record("anchor", base_sha, head_sha, results, notes), results, notes
+
+
+def _stale(pull: ApiSource, repository: str, number: int, label: str, changed: object) -> bool:
+    try:
+        events = pull.pages(f"repos/{repository}/issues/{number}/events", MAX_EVENTS)
+    except TooManyError:
+        events = []  # too many to read: withdrawing is the careful side
+    return approval.is_stale(events, label, changed)
 
 
 def run_reset(args: argparse.Namespace) -> tuple[dict[str, object], list[GateResult], list[str]]:
@@ -334,16 +394,23 @@ def run_reset(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRes
     elif event.get("action") not in approval.HEAD_CHANGES:
         summary = f"The head commit did not change; the '{label}' label stays."
     else:
-        try:
-            events = pull.pages(f"repos/{repository}/issues/{number}/events", MAX_EVENTS)
-        except TooManyError:
-            events = []  # too many to read: withdrawing is the careful side
-        if approval.is_stale(events, label, pull_request.get("updated_at")):
-            transport.delete(f"repos/{repository}/issues/{number}/labels/{label}")
-            summary = (
-                f"The '{label}' label was withdrawn: the head commit changed after it was "
-                "added. A person adds it again after reviewing the new commit."
-            )
+        if _stale(pull, repository, number, label, pull_request.get("updated_at")):
+            # Look once more just before removing it: a person may have added the label
+            # again, to this head, in the meantime.
+            now = pull.pull_request()
+            moved = approval.head_sha(now) != approval.head_sha(pull_request)
+            if moved:
+                summary = "The head moved on again; the run for that change withdraws the label."
+            elif label in approval.labels(now) and _stale(
+                pull, repository, number, label, pull_request.get("updated_at")
+            ):
+                transport.delete(f"repos/{repository}/issues/{number}/labels/{label}")
+                summary = (
+                    f"The '{label}' label was withdrawn: the head commit changed after it "
+                    "was added. A person adds it again after reviewing the new commit."
+                )
+            else:
+                summary = f"The '{label}' label was added again after this change; it stays."
         else:
             summary = f"The '{label}' label was added after this change of the head; it stays."
     result = GateResult("approval-reset", "pass", summary)
@@ -360,6 +427,10 @@ def _parser() -> argparse.ArgumentParser:
     local.add_argument("--base", help="default: the merge base with the protected branch")
     local.add_argument("--head", default="HEAD")
     local.add_argument("--python", help="interpreter with the API's dependencies")
+
+    approve = modes.add_parser("approval", help="ask whether the approval label counts")
+    approve.add_argument("--base-root", required=True)
+    approve.add_argument("--head-root", required=True)
 
     ci = modes.add_parser("ci", help="judge the merge commit of a pull request")
     ci.add_argument("--base-root", required=True)
@@ -378,7 +449,7 @@ def _parser() -> argparse.ArgumentParser:
     reset = modes.add_parser("reset-approval", help="withdraw an approval older than the head")
     reset.add_argument("--base-root", default=".")
 
-    for mode in (local, ci, anchor, reset):
+    for mode in (local, approve, ci, anchor, reset):
         mode.add_argument("--json", dest="json_file", help="also write the results to this file")
     return parser
 
@@ -393,6 +464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         runners = {
             "local": run_local,
+            "approval": run_approval,
             "ci": run_ci,
             "anchor": run_anchor,
             "reset-approval": run_reset,

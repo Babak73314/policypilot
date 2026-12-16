@@ -217,12 +217,22 @@ def event(
 
 
 def ci(
-    base_root: Path, head_root: Path, tmp_path: Path
+    base_root: Path, head_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[int, dict[str, dict[str, object]]]:
-    output = tmp_path / "ci.json"
-    code = run.main(
-        ["ci", "--base-root", str(base_root), "--head-root", str(head_root), "--json", str(output)]
-    )
+    """Run the job's two steps as the workflow does: `approval` with a token, writing its
+    answer to the step's outputs, then `ci` with that answer and no token."""
+    roots = ["--base-root", str(base_root), "--head-root", str(head_root)]
+    outputs = tmp_path / "outputs.txt"
+    outputs.write_text("")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    assert run.main(["approval", *roots]) == 0
+    answer = dict(line.split("=", 1) for line in outputs.read_text().splitlines())["approval"]
+    with monkeypatch.context() as step:
+        step.delenv("GITHUB_TOKEN", raising=False)
+        step.setenv(run.APPROVAL_ENV, answer)
+        step.setattr(run, "UrllibTransport", None)  # no API in this step
+        output = tmp_path / "ci.json"
+        code = run.main(["ci", *roots, "--json", str(output)])
     return code, json.loads(output.read_text())["gates"]
 
 
@@ -238,12 +248,12 @@ def test_the_pull_request_job_judges_the_merge_commit(
     tip = tip_of(head_root)
 
     event(tmp_path, monkeypatch, "synchronize", head=tip, now=([LABEL], tip))
-    code, gates = ci(base_root, head_root, tmp_path)
+    code, gates = ci(base_root, head_root, tmp_path, monkeypatch)
     assert code == 1
     assert statuses(gates) == {"scope": "pass", "risk": "fail", "price": "fail"}
 
     event(tmp_path, monkeypatch, "labeled", head=tip, label=LABEL, now=([LABEL], tip))
-    code, gates = ci(base_root, head_root, tmp_path)
+    code, gates = ci(base_root, head_root, tmp_path, monkeypatch)
     assert code == 0
     assert statuses(gates) == {"scope": "pass", "risk": "pass", "price": "pass"}
     assert gates["price"]["data"]["differences"] > 0
@@ -274,18 +284,10 @@ def test_the_pull_request_job_counts_the_label_only_for_the_commit_it_was_added_
     head_moved: bool,
     why: str,
 ) -> None:
-    tree = small()
-    git(tree, "switch", "--quiet", "-c", "work")
-    write(tree, "factory/policy.yaml", (tree / "factory/policy.yaml").read_text() + "# edited\n")
-    commit(tree, "edit the policy")
-    git(tree, "switch", "--quiet", "--detach", "main")
-    git(tree, "merge", "--quiet", "--no-ff", "-m", "test merge", "work")
-    base_root = tmp_path / "base"
-    git(tree, "worktree", "add", "--quiet", "--detach", str(base_root), "HEAD^1")
-    tip = tip_of(tree)
+    base_root, tree, tip = policy_edit(small, tmp_path)
     now = None if labels_now is None else (labels_now, "c" * 40 if head_moved else tip)
     event(tmp_path, monkeypatch, action, head=tip, label=label, now=now)
-    code, gates = ci(base_root, tree, tmp_path)
+    code, gates = ci(base_root, tree, tmp_path, monkeypatch)
     assert code == 1
     assert gates["risk"]["status"] == "fail"
     assert why in capsys.readouterr().out
@@ -297,7 +299,7 @@ def test_the_label_does_not_excuse_an_undeclared_price_change(
     base_root, head_root = merge_ref(tree, "silent-price-change", tmp_path)
     tip = tip_of(head_root)
     event(tmp_path, monkeypatch, "labeled", head=tip, label=LABEL, now=([LABEL], tip))
-    code, gates = ci(base_root, head_root, tmp_path)
+    code, gates = ci(base_root, head_root, tmp_path, monkeypatch)
     assert code == 1
     assert statuses(gates) == {"scope": "pass", "risk": "pass", "price": "fail"}
 
@@ -316,9 +318,52 @@ def test_the_pull_request_job_refuses_a_merge_of_another_head(
 ) -> None:
     base_root, head_root = merge_ref(tree, "in-scope", tmp_path)
     event(tmp_path, monkeypatch, "labeled", head="c" * 40, label=LABEL, now=([LABEL], "c" * 40))
-    code = run.main(["ci", "--base-root", str(base_root), "--head-root", str(head_root)])
-    assert code == 1
-    assert "not built from the event's head" in capsys.readouterr().out
+    for mode in ("approval", "ci"):
+        code = run.main([mode, "--base-root", str(base_root), "--head-root", str(head_root)])
+        assert code == 1
+        assert "not built from the event's head" in capsys.readouterr().out
+
+
+def policy_edit(small: Callable[[], Path], tmp_path: Path) -> tuple[Path, Path, str]:
+    """A merge commit whose pull request edits the policy (a high-risk path)."""
+    tree = small()
+    git(tree, "switch", "--quiet", "-c", "work")
+    write(tree, "factory/policy.yaml", (tree / "factory/policy.yaml").read_text() + "# edited\n")
+    commit(tree, "edit the policy")
+    git(tree, "switch", "--quiet", "--detach", "main")
+    git(tree, "merge", "--quiet", "--no-ff", "-m", "test merge", "work")
+    base_root = tmp_path / "base"
+    git(tree, "worktree", "add", "--quiet", "--detach", str(base_root), "HEAD^1")
+    return base_root, tree, tip_of(tree)
+
+
+@pytest.mark.parametrize(
+    ("answer", "risk"),
+    [
+        ("approved:{tip}", "pass"),
+        ("approved:" + "c" * 40, "fail"),
+        ("approved", "fail"),
+        ("", "fail"),
+    ],
+)
+def test_the_gates_step_counts_only_an_answer_for_its_own_head(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+    risk: str,
+) -> None:
+    """The approval step's answer names the head it was given for; the gates step holds
+    no token and cannot ask again."""
+    base_root, head_root, tip = policy_edit(small, tmp_path)
+    event(tmp_path, monkeypatch, "synchronize", head=tip)
+    monkeypatch.delenv("GITHUB_TOKEN")
+    monkeypatch.setenv(run.APPROVAL_ENV, answer.format(tip=tip))
+    output = tmp_path / "ci.json"
+    run.main(
+        ["ci", "--base-root", str(base_root), "--head-root", str(head_root), "--json", str(output)]
+    )
+    assert json.loads(output.read_text())["gates"]["risk"]["status"] == risk
 
 
 def test_output_in_actions_cannot_issue_workflow_commands(
@@ -525,6 +570,23 @@ def test_the_anchor_fails_when_what_it_read_may_be_incomplete_or_mixed(
     assert record["gates"]["risk"]["data"]["paths"] == ["docs/alias.md"]  # type: ignore[index]
 
 
+def test_the_anchor_fails_when_the_label_is_withdrawn_while_it_runs(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The review's case: approved at the first read, withdrawn by the last."""
+    files = [{"filename": ".github/workflows/factory-gates.yml", "status": "modified"}]
+    answers = pull_request(files, labels=[LABEL], spec=None)
+    before = answers["repos/owner/name/pulls/7"]
+    after = {**before, "labels": []}  # type: ignore[dict-item]
+    answers["repos/owner/name/pulls/7"] = Then(before, after)
+    code, _ = anchor(answers, small, tmp_path, monkeypatch, "labeled", label=LABEL)
+    assert code == 1
+    assert "withdrawn while the gates ran" in capsys.readouterr().out
+
+
 # --------------------------------------------------------------------------- approval reset
 
 PUSHED = "2026-12-16T10:00:00Z"
@@ -540,9 +602,11 @@ def reset(
     labels: list[str],
     added_at: list[str],
     events: object = None,
+    pull: object = None,
 ) -> tuple[int, Canned]:
     """Run the reset for an event whose head changed at PUSHED, on a pull request that
-    carries `labels` now and had the approval label added at each of `added_at`."""
+    carries `labels` now and had the approval label added at each of `added_at`. `pull`
+    and `events` replace the canned pull request and its events when given."""
     path = tmp_path / "event.json"
     path.write_text(
         json.dumps({"action": action, "pull_request": {"number": 7, "updated_at": PUSHED}})
@@ -552,7 +616,9 @@ def reset(
     canned = api(
         monkeypatch,
         {
-            "repos/owner/name/pulls/7": {"labels": [{"name": name} for name in labels]},
+            "repos/owner/name/pulls/7": (
+                {"labels": [{"name": name} for name in labels]} if pull is None else pull
+            ),
             "repos/owner/name/issues/7/events": listed if events is None else events,
         },
     )
@@ -592,6 +658,43 @@ def test_an_approval_added_after_the_push_survives_a_late_or_repeated_reset(
     assert code == 0
     assert canned.deleted == []
     assert "it stays" in capsys.readouterr().out
+
+
+def test_the_reset_looks_again_before_it_removes_the_label(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    old = [{"event": "labeled", "label": {"name": LABEL}, "created_at": "2026-12-16T09:00:00Z"}]
+    again = [*old, {**old[0], "created_at": "2026-12-16T10:04:00Z"}]
+    # A person added the label again, to the new head, while the reset was reading.
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[LABEL],
+        added_at=[],
+        events=Then(old, again),
+    )
+    assert (code, canned.deleted) == (0, [])
+    assert "added again after this change" in capsys.readouterr().out
+    # The head moved on again: that change has its own reset.
+    first = {"labels": [{"name": LABEL}], "head": {"sha": None}}
+    moved = {"labels": [{"name": LABEL}], "head": {"sha": "c" * 40}}
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=old,
+        pull=Then(first, moved),
+    )
+    assert (code, canned.deleted) == (0, [])
+    assert "moved on again" in capsys.readouterr().out
 
 
 def test_the_reset_leaves_other_labels_and_other_events_alone(

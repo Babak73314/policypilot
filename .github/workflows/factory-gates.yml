@@ -1,5 +1,6 @@
 # The agent factory's own checks. No job here uses a configured secret or calls a model.
-# The gates job reads the pull request's labels with its own read-only token.
+# The gates job reads the pull request's labels with its own read-only token, in one step
+# that runs before anything of the pull request is installed or run.
 #
 #   factory-tests   lint, types and unit tests of the gates, the hooks and the record tool
 #   factory-gates   the three deterministic gates on a pull request's merge commit:
@@ -71,6 +72,23 @@ jobs:
           persist-credentials: false
       - name: Add the base commit as a second tree
         run: git -C head worktree add --detach ../base 'HEAD^1'
+      - name: Approval, read before anything of the pull request runs
+        id: approval
+        env:
+          # Read-only, and for this step only. Nothing of the pull request has been
+          # installed or run yet; the gate code comes from the base branch. The answer
+          # leaves the step as an output, which later steps cannot change.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gates=base
+          if [ ! -f base/factory/gates/run.py ]; then
+            gates=head
+            echo "Bootstrap: the base branch has no gate code yet; using the pull request's copy."
+          fi
+          cd "${gates}"
+          python3 -m factory.gates approval \
+            --base-root "${GITHUB_WORKSPACE}/base" \
+            --head-root "${GITHUB_WORKSPACE}/head"
       - uses: astral-sh/setup-uv@v10.3.3  # no moving major tag is published
         with:
           version: ${{ env.UV_VERSION }}
@@ -83,18 +101,14 @@ jobs:
           (cd head/apps/api && uv sync --frozen)
       - name: Scope, risk and price-difference gates
         env:
-          # Read-only, and for this step only: the approval label counts only while it
-          # is still on the pull request, which this step asks the API. The pull
-          # request's engine runs in a child process that is given PATH and LANG and
-          # nothing else. The token can write nothing, and what it can read is public.
-          GITHUB_TOKEN: ${{ github.token }}
+          # No token here: the pull request's engine runs in this step.
+          FACTORY_APPROVAL: ${{ steps.approval.outputs.approval }}
         run: |
           # The gate code and the fixed price inputs come from the base branch. Only a pull
           # request that introduces the factory is judged by its own copy.
           gates=base
           if [ ! -f base/factory/gates/run.py ]; then
             gates=head
-            echo "Bootstrap: the base branch has no gate code yet; using the pull request's copy."
           fi
           cd "${gates}"
           python3 -m factory.gates ci \
