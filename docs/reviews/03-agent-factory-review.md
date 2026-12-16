@@ -244,3 +244,9 @@ table calls fixed is fixed in code and in unit tests.
 | G | does not hold | Findings 14 and 22. |
 | H | does not hold | Finding 6. |
 | I | does not hold | The claim was too broad and is withdrawn; finding 24. |
+
+### Checked again
+
+[Review 04](04-agent-factory-fixes-review.md) tested each row of this table against the
+fixes and found most of them only partly fixed. Its triage records what was changed
+after that, finding by finding.
