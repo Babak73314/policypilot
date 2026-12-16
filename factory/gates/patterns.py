@@ -53,6 +53,11 @@ def _regex(pattern: str, casefold: bool) -> re.Pattern[str]:
     return re.compile("".join(parts), flags | re.DOTALL)
 
 
+def regex(pattern: str) -> re.Pattern[str]:
+    """The compiled form of a pattern, compared without regard to case."""
+    return _regex(pattern, True)
+
+
 def matches(pattern: str, path: str, *, casefold: bool = False) -> bool:
     """Whether `path` (a file path) is covered by `pattern`."""
     return _regex(pattern, casefold).fullmatch(path) is not None

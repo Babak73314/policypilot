@@ -746,3 +746,135 @@ def test_every_check_claude_md_documents_is_allowed_to_the_builder(
     cwd = "apps/api" if command.startswith("uv run") else ""
     cwd = "apps/web" if command.startswith("npm run") else cwd
     assert bash(project, command, agent="builder", cwd=cwd) is None, command
+
+
+# ------------------------------------------------------------- the fourth review: F06
+
+FILE_TOOLS = ("Read", "Edit", "Write", "NotebookEdit")
+
+
+def file_tool(project: Path, tool: str, path: str, *, agent: str | None = "builder") -> str | None:
+    if tool == "Read":
+        return call(project, "Read", {"file_path": str(project / path)}, agent=agent)
+    return edit(project, path, agent=agent, tool=tool)
+
+
+def moved_behind_a_link(project: Path, folder: str, to: str) -> None:
+    """Replace a folder of the tree by a symbolic link to a copy of it elsewhere."""
+    (project / to).parent.mkdir(parents=True, exist_ok=True)
+    (project / folder).rename(project / to)
+    (project / folder).symlink_to(project / to, target_is_directory=True)
+
+
+@pytest.mark.parametrize("tool", ["Edit", "Write", "NotebookEdit"])
+def test_f06_a_protected_folder_that_is_itself_a_link_stays_protected(
+    project: Path, tool: str
+) -> None:
+    """The review's case: `data/seed` a link to an ordinary folder; resolving the folder
+    first lost the protected name."""
+    moved_behind_a_link(project, "data/seed", "docs/elsewhere/seed")
+    reason = edit(project, "data/seed/products.yaml", agent="builder", tool=tool)
+    assert reason is not None
+    assert "data/seed/products.yaml is a high-risk path" in reason
+
+
+def test_f06_a_chain_of_links_through_a_protected_folder_is_seen(project: Path) -> None:
+    moved_behind_a_link(project, "data/seed", "docs/elsewhere/seed")
+    (project / "docs/hop").symlink_to(project / "data", target_is_directory=True)
+    reason = edit(project, "docs/hop/seed/products.yaml", agent="builder")
+    assert reason is not None
+    assert "data/seed/products.yaml" in reason
+
+
+@pytest.mark.parametrize("tool", FILE_TOOLS)
+def test_f06_the_file_an_env_link_points_at_is_an_env_file(project: Path, tool: str) -> None:
+    """The reverse case: `.env` is a link to an ordinary name. Reading that name reads
+    what `.env` shows."""
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/settings.txt").write_text("TOKEN=dummy\n")
+    (project / ".Env").symlink_to(project / "docs/settings.txt")
+    (project / "docs/plain.txt").write_text("plain\n")
+    assert file_tool(project, tool, "docs/settings.txt", agent=None) is not None
+    assert file_tool(project, tool, "docs/plain.txt", agent=None) is None
+
+
+@pytest.mark.parametrize("tool", ["Edit", "Write", "NotebookEdit"])
+def test_f06_the_file_a_protected_link_points_at_is_protected(project: Path, tool: str) -> None:
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/plain.py").write_text("x = 1\n")
+    (project / "docs/conftest.py").symlink_to(project / "docs/plain.py")
+    (project / "docs/other.py").write_text("y = 2\n")
+    reason = edit(project, "docs/plain.py", agent="builder", tool=tool)
+    assert reason is not None
+    assert "same file as a high-risk path" in reason
+    assert edit(project, "docs/other.py", agent="builder", tool=tool) is None
+
+
+@pytest.mark.parametrize(
+    "where", ["apps/web/node_modules/pkg/.env", "apps/api/.venv/.ENV.local", ".git/x/.env"]
+)
+@pytest.mark.parametrize("tool", FILE_TOOLS)
+def test_f06_an_env_file_in_a_folder_the_guard_used_to_skip_still_counts(
+    project: Path, where: str, tool: str
+) -> None:
+    (project / where).parent.mkdir(parents=True, exist_ok=True)
+    (project / where).write_text("TOKEN=dummy\n")
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/notes.txt").hardlink_to(project / where)
+    assert file_tool(project, tool, "docs/notes.txt", agent=None) is not None
+
+
+def test_f06_a_hard_link_is_judged_by_identity_whatever_its_link_count_shows(
+    project: Path,
+) -> None:
+    """Identity, not the link count, decides: a link to the file through a `.env` name
+    makes it a `.env` file even when the file itself has one name."""
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/one-name.txt").write_text("TOKEN=dummy\n")
+    assert (project / "docs/one-name.txt").stat().st_nlink == 1
+    (project / "apps/api/.env.test").symlink_to(project / "docs/one-name.txt")
+    assert file_tool(project, "Read", "docs/one-name.txt", agent=None) is not None
+
+
+def test_f06_a_file_that_cannot_be_identified_is_not_edited(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/odd.md").write_text("x\n")
+    real_stat = guard.os.stat
+
+    def failing(path: object, *args: object, **kwargs: object) -> object:
+        if str(path).endswith("docs/odd.md"):
+            raise PermissionError(13, "Permission denied")
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(guard.os, "stat", failing)
+    reason = edit(project, "docs/odd.md", agent="builder")
+    assert reason is not None
+    assert "cannot be identified" in reason
+    assert file_tool(project, "Read", "docs/odd.md", agent=None) is not None
+
+
+@pytest.mark.parametrize("tool", FILE_TOOLS)
+def test_f06_ordinary_files_stay_usable(project: Path, tool: str) -> None:
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/plain.md").write_text("plain\n")
+    (project / "apps/web/node_modules/pkg").mkdir(parents=True, exist_ok=True)
+    (project / "apps/web/node_modules/pkg/.env").write_text("TOKEN=dummy\n")
+    assert file_tool(project, tool, "docs/plain.md") is None
+    assert file_tool(project, "Read", ".env.example", agent=None) is None
+    if tool == "Write":
+        assert file_tool(project, tool, "docs/new-note.md") is None
+
+
+def test_f06_the_spec_writer_writes_its_spec_only_by_its_own_name(project: Path) -> None:
+    prompt = start_run(project, "spec")
+    assert prompt
+    folder = project / RECORDS / RUN
+    folder.mkdir(parents=True, exist_ok=True)
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/draft.md").write_text("draft\n")
+    own = f"{RECORDS}{RUN}/spec.md"
+    assert edit(project, own, agent="spec-writer", tool="Write") is None
+    (folder / "spec.md").symlink_to(project / "docs/draft.md")
+    assert edit(project, own, agent="spec-writer", tool="Write") is not None

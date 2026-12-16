@@ -7,21 +7,26 @@ with code 2, which also blocks the call: the guard fails closed.
 
 Rules, in this order:
 
-1. No tool reads a `.env` file, in any letter case, under that name, through a
-   symbolic link or as a hard link to one (`.env.example` is fine).
+1. No tool reads a `.env` file, in any letter case: under any of its names, through a
+   symbolic link to it, as a hard link to one, or as the file a `.env` link points
+   at, wherever in the tree that `.env` lies (`.env.example` is fine).
 2. While `factory/STOP` exists, no edit, command or subagent runs.
 3. A factory agent is started only for the stage the record tool has begun, and only
    with the prompt the tool printed for it, word for word.
-4. During a build, no edit to a high-risk path (`factory/policy.yaml`), judged by the
-   name given and by the file it resolves to, and none to a file that has a second
-   name (a hard link). "During a build" means the caller is a factory agent, or a run
-   is active. The spec-writer writes its run's spec, during the spec stage, only.
+4. During a build, no edit to a high-risk path (`factory/policy.yaml`), judged by
+   every name the path reaches its file under (as written, through each link on the
+   way, and resolved) and by being the same file as a high-risk one; none to a file
+   that has a second name (a hard link), and none to a file that cannot be
+   identified. "During a build" means the caller is a factory agent, or a run is
+   active. The spec-writer writes its run's spec, during the spec stage, only.
 5. No command adds a label, pushes to the protected branch or merges a pull request.
    A factory agent pushes nothing, does not use `gh`, does not run the record tool and
    does not rewrite or move the run's history; only the builder runs commands at all.
    During a build no check or gate run writes its output to a high-risk path.
 
-The rules for file tools resolve links before they judge a path. The rules for shell
+The rules for file tools judge every name a path reaches its file under, and the
+file's identity, which takes a walk over the working tree (about 0.1 s on 30,000 files;
+the high-risk comparison, made only for edits during a build, adds about 0.2 s). The rules for shell
 commands read the command text and are a best effort, not a security boundary: a
 command written to get around them can. What slips through is caught afterwards by the
 deterministic gates, which do not run on this machine's say-so.
@@ -40,6 +45,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from factory import state
+from factory.gates import patterns
 from factory.gates.policy import HighRisk, Policy, load_policy
 
 READ_TOOLS = {"Read", "Grep", "Glob"}
@@ -112,44 +118,96 @@ def is_env_file(path: str) -> bool:
     return bool(_ENV_FILE.match(name)) and name.casefold() != ".env.example"
 
 
-_SKIPPED_DIRS = {
-    ".git",
-    "node_modules",
-    ".venv",
-    "__pycache__",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".pytest_cache",
-    "dist",
-}
+class UnclearIdentityError(Exception):
+    """A file exists but cannot be identified: the guard then refuses, as it does for a
+    protected file."""
 
 
-def _env_identities() -> set[tuple[int, int]]:
-    """The file identities (device, inode) of the .env files of the repository."""
+def _identity(path: str) -> tuple[int, int] | None:
+    """The identity (device, inode) of the file `path` names, links followed, or None
+    when there is no such file. Any other failure to tell raises UnclearIdentityError."""
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as error:
+        raise UnclearIdentityError(path) from error
+    return (info.st_dev, info.st_ino)
+
+
+def _root_relative(absolute: str) -> str | None:
+    for root in {os.path.normpath(state.ROOT), os.path.realpath(state.ROOT)}:
+        if absolute == root:
+            return "."
+        if absolute.startswith(root + os.sep):
+            return Path(absolute[len(root) + 1 :]).as_posix()
+    return None
+
+
+def spellings(raw: str, cwd: Path) -> set[str]:
+    """Every repository-relative name under which a path reaches its file.
+
+    The name as given, read without following any link; then, for each leading part in
+    turn, that part resolved and the rest kept as written; last, the whole path resolved.
+    A protected directory therefore counts whether it is named directly, reached
+    through a link to it, or is itself a link to somewhere else.
+    """
+    joined = os.path.normpath(os.path.join(cwd, os.path.expanduser(raw.strip("`'\""))))
+    parts = Path(joined).parts
+    names = {joined}
+    for index in range(1, len(parts) + 1):
+        head = os.path.realpath(os.path.join(*parts[:index]))
+        names.add(os.path.normpath(os.path.join(head, *parts[index:])))
+    found = {relative for name in names if (relative := _root_relative(name)) is not None}
+    return found
+
+
+def _tree_entries() -> list[tuple[str, str]]:
+    """(absolute path, repository-relative path) of every file and link in the working
+    tree, dependency and ignored folders included: a protected file there counts too."""
+    entries: list[tuple[str, str]] = []
+    root = os.path.normpath(state.ROOT)
+    for folder, directories, files in os.walk(root):
+        relative_folder = os.path.relpath(folder, root)
+        for name in files + [d for d in directories if os.path.islink(os.path.join(folder, d))]:
+            relative = name if relative_folder == "." else f"{relative_folder}/{name}"
+            entries.append((os.path.join(folder, name), relative.replace(os.sep, "/")))
+    return entries
+
+
+def env_identities() -> set[tuple[int, int]]:
+    """The identities of the files every `.env` name of the tree leads to, in any letter
+    case, links followed: so a hard link to one, or a file a `.env` link points at,
+    is a `.env` file too."""
     found: set[tuple[int, int]] = set()
-    for folder, directories, files in os.walk(state.ROOT):
-        directories[:] = [name for name in directories if name not in _SKIPPED_DIRS]
-        for name in files:
-            if is_env_file(name):
-                try:
-                    info = os.stat(os.path.join(folder, name))
-                except OSError:
-                    continue
-                found.add((info.st_dev, info.st_ino))
+    for absolute, _ in _tree_entries():
+        if is_env_file(os.path.basename(absolute)) and (identity := _identity(absolute)):
+            found.add(identity)
+    return found
+
+
+def high_risk_identities(policy: Policy) -> set[tuple[int, int]]:
+    """The identities of the files every high-risk name of the tree leads to."""
+    combined = re.compile(
+        "|".join(f"(?:{patterns.regex(entry.path).pattern})" for entry in policy.high),
+        re.IGNORECASE | re.DOTALL,
+    )
+    found: set[tuple[int, int]] = set()
+    for absolute, relative in _tree_entries():
+        if combined.fullmatch(relative) and (identity := _identity(absolute)):
+            found.add(identity)
     return found
 
 
 def names_env_file(raw: str, cwd: Path) -> bool:
-    """Whether a path is a .env file: by its own name, by the name it resolves to, or,
-    for a file with more than one name (a hard link), by being the same file as one."""
-    joined = os.path.join(cwd, os.path.expanduser(raw.strip("`'\"")))
-    if is_env_file(raw) or is_env_file(os.path.realpath(joined)):
+    """Whether a path is a .env file: by any of its names, or by being the same file as
+    one, however that came about. Raises UnclearIdentityError for a file that cannot be
+    identified."""
+    if is_env_file(raw) or any(is_env_file(name) for name in spellings(raw, cwd)):
         return True
-    try:
-        info = os.stat(joined)
-    except OSError:
-        return False
-    return info.st_nlink > 1 and (info.st_dev, info.st_ino) in _env_identities()
+    joined = os.path.join(cwd, os.path.expanduser(raw.strip("`'\"")))
+    identity = _identity(joined)  # UnclearIdentityError goes to the caller
+    return identity is not None and identity in env_identities()
 
 
 def lexical_path(raw: str, cwd: Path) -> str | None:
@@ -157,11 +215,7 @@ def lexical_path(raw: str, cwd: Path) -> str | None:
     its last part kept, so a link named `conftest.py` is judged by that name too."""
     joined = os.path.join(cwd, os.path.expanduser(raw))
     folder, name = os.path.split(os.path.normpath(joined))
-    absolute = os.path.join(os.path.realpath(folder), name)
-    root = os.path.realpath(state.ROOT)
-    if not absolute.startswith(root + os.sep):
-        return None
-    return Path(absolute[len(root) + 1 :]).as_posix()
+    return _root_relative(os.path.join(os.path.realpath(folder), name))
 
 
 def has_second_name(raw: str, cwd: Path) -> bool:
@@ -213,7 +267,11 @@ def read_rule(tool: str, tool_input: dict[str, object], cwd: Path) -> str | None
         if not isinstance(value, str):
             continue
         pattern = key in ("glob", "pattern")
-        if is_env_file(value) if pattern else names_env_file(value, cwd):
+        try:
+            env = is_env_file(value) if pattern else names_env_file(value, cwd)
+        except UnclearIdentityError:
+            return f"{value} cannot be identified, so it is not read."
+        if env:
             return "reading .env files is not allowed; .env.example shows the variable names."
     return None
 
@@ -228,15 +286,27 @@ def edit_rule(
     raw = tool_input.get("file_path") or tool_input.get("notebook_path")
     if not isinstance(raw, str) or not raw:
         return "the edit names no file."
-    if names_env_file(raw, cwd):
+    try:
+        env = names_env_file(raw, cwd)
+    except UnclearIdentityError:
+        return f"{raw} cannot be identified, so it is not edited."
+    if env:
         return "editing .env files is not allowed."
-    relative = project_path(raw, cwd)
     if role in ("verifier", "approver"):
         return f"the {role} is read-only and does not edit files."
+    names = spellings(raw, cwd)
+    relative = project_path(raw, cwd)
     if relative is None:
         if role in FACTORY_AGENTS:
             return "factory agents edit files inside the repository only."
-        return None
+        if not names:
+            return None
+        # It lands outside, but one of its names lies inside: it is judged by that.
+        relative = sorted(names)[0]
+    try:
+        identity = _identity(os.path.join(cwd, os.path.expanduser(raw)))
+    except UnclearIdentityError:
+        return f"{relative} cannot be identified, so it is not edited."
     if role == "spec-writer":
         run = active.get("run") if active else None
         own = f"{policy.records}{run}/spec.md"
@@ -244,9 +314,9 @@ def edit_rule(
         if (
             isinstance(run, str)
             and in_stage
-            and relative == own
-            and lexical_path(raw, cwd) == own
+            and names == {own}
             and not has_second_name(raw, cwd)
+            and (identity is None or identity not in high_risk_identities(policy))
         ):
             return None
         return (
@@ -254,17 +324,23 @@ def edit_rule(
             "and nothing else."
         )
     guarded = role == "builder" or active is not None
-    named = lexical_path(raw, cwd)
-    for path in (relative, named):
-        if guarded and path is not None and (rule := high_risk(policy, path)) is not None:
+    if not guarded:
+        return None
+    for path in sorted(names):
+        if (rule := high_risk(policy, path)) is not None:
             return (
                 f"{path} is a high-risk path ({rule.reason}) and is not edited during a "
                 "build. If the spec needs it, stop and say so: a person makes that change."
             )
-    if guarded and has_second_name(raw, cwd):
+    if has_second_name(raw, cwd):
         return (
             f"{relative} has a second name (a hard link), so an edit here would also change "
             "a file somewhere else. It is not edited during a build."
+        )
+    if identity is not None and identity in high_risk_identities(policy):
+        return (
+            f"{relative} is the same file as a high-risk path (a link points to it), so it is "
+            "not edited during a build."
         )
     return None
 
