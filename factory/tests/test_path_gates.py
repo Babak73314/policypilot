@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
 from conftest import REPO, spec_text
@@ -76,6 +78,56 @@ def test_overlap_errs_on_the_side_of_yes(allowed: str, high: str, expected: bool
     assert patterns.may_overlap(allowed, high) is expected
 
 
+EXISTING = [
+    "apps/api/tests/conftest.py",
+    "apps/api/tests/unit/test_tokens.py",
+    "docs/roadmap.md",
+    "docs/tools/build.py",
+]
+
+
+@pytest.mark.parametrize(
+    ("allowed", "high", "expected"),
+    [
+        # A protected place: any overlap counts, as before.
+        ("data/", "data/seed/", True),
+        ("docs/", "data/seed/", False),
+        ("apps/**/*.md", "apps/api/evals/", True),
+        # A protected file name: a directory that holds none is not a request for one.
+        ("docs/", "**/conftest.py", False),
+        ("docs/roadmap.md", "**/conftest.py", False),
+        ("docs/**/*.md", "**/conftest.py", False),
+        ("docs/**/*.py", "**/conftest.py", False),
+        # Naming one, or covering one that exists, is.
+        ("docs/conftest.py", "**/conftest.py", True),
+        ("conftest.py", "**/conftest.py", True),
+        ("docs/CONFTEST.py", "**/conftest.py", True),
+        ("apps/api/tests/", "**/conftest.py", True),
+        ("apps/**/*.py", "**/conftest.py", True),
+        ("**/*.py", "**/conftest.py", True),
+        ("apps/api/tests/unit/", "**/conftest.py", False),
+    ],
+)
+def test_a_spec_reaches_a_protected_name_only_by_naming_it_or_covering_one(
+    allowed: str, high: str, expected: bool
+) -> None:
+    assert patterns.reaches(allowed, high, EXISTING) is expected
+
+
+def test_a_spec_for_ordinary_paths_does_not_reach_the_real_policy() -> None:
+    """Every spec would escalate if a protected file name counted for every directory."""
+    tracked = subprocess.run(
+        ["git", "-C", str(REPO), "ls-files", "-z"], capture_output=True, text=True, check=True
+    ).stdout.split("\0")
+    for allowed in ("docs/", "README.md", "apps/web/src/chat/", "apps/api/src/policypilot/api/"):
+        hit = [
+            entry.path for entry in POLICY.high if patterns.reaches(allowed, entry.path, tracked)
+        ]
+        assert hit == [], (allowed, hit)
+    for allowed in ("apps/api/tests/", "apps/web/", "apps/api/src/policypilot/"):
+        assert any(patterns.reaches(allowed, entry.path, tracked) for entry in POLICY.high), allowed
+
+
 # --------------------------------------------------------------------------- policy
 
 
@@ -100,23 +152,81 @@ def test_the_policy_lists_the_paths_the_owner_named() -> None:
         ".GITHUB/workflows/ci.yml",
     ):
         assert POLICY.high_risk_rule(path) is not None, path
-    for path in ("README.md", "docs/roadmap.md", "apps/web/src/lib/format.ts", "scripts/smoke.py"):
+    for path in (
+        "README.md",
+        "docs/roadmap.md",
+        "apps/web/src/chat/ChatPage.tsx",
+        "apps/api/src/policypilot/services/leads.py",
+        "apps/api/tests/unit/test_pii.py",
+    ):
         assert POLICY.high_risk_rule(path) is None, path
     assert POLICY.approval_label == "human-approved"
     assert POLICY.protected_branch == "main"
+    assert "factory-anchor" in POLICY.required_checks
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # what carries a premium to the customer, beyond the engine itself
+        "apps/api/src/policypilot/services/quoting.py",
+        "apps/api/src/policypilot/services/catalog.py",
+        "apps/api/src/policypilot/i18n/formatting.py",
+        "apps/api/src/policypilot/seed/run.py",
+        "apps/web/src/components/QuoteCard.tsx",
+        "apps/web/src/lib/format.ts",
+        # a file that would shadow a protected module or reconfigure a check
+        "apps/api/src/policypilot/seed/loader/__init__.py",
+        "apps/api/tests/unit/conftest.py",
+        "apps/api/conftest.py",
+        "apps/api/pytest.ini",
+        "apps/api/src/sitecustomize.py",
+        "apps/api/src/usercustomize.py",
+        # dependencies and the audit's exceptions
+        "apps/api/uv.lock",
+        "apps/api/pip-audit-ignore.txt",
+        "apps/web/package.json",
+        "apps/web/package-lock.json",
+        "scripts/smoke.py",
+        ".gitmodules",
+    ],
+)
+def test_the_policy_covers_what_the_review_found_unprotected(path: str) -> None:
+    assert POLICY.high_risk_rule(path) is not None
+
+
+def policy_text(
+    *,
+    version: str = "1",
+    label: str = "human-approved",
+    branch: str = "main",
+    returns: str = "2",
+    checks: str = "required_checks:\n  - api\n",
+    records: str = "factory/runs/",
+    high: str = "high:\n  - path: data/seed/\n    reason: Rates.\n",
+    extra: str = "",
+) -> str:
+    return (
+        f"version: {version}\napproval_label: {label}\nprotected_branch: {branch}\n"
+        f"max_returns: {returns}\n{checks}records: {records}\n{high}{extra}"
+    )
 
 
 def test_a_change_can_add_rules_but_not_remove_them() -> None:
-    base = parse_policy(
-        "version: 1\napproval_label: human-approved\nprotected_branch: main\nmax_returns: 2\n"
-        "records: factory/runs/\nhigh:\n  - path: data/seed/\n    reason: Rates.\n"
-    )
+    base = parse_policy(policy_text())
     head = parse_policy(
-        "version: 1\napproval_label: anything\nprotected_branch: other\nmax_returns: 9\n"
-        "records: elsewhere/\nhigh:\n  - path: docs/\n    reason: New.\n"
+        policy_text(
+            label="anything",
+            branch="other",
+            returns="9",
+            checks="required_checks:\n  - web\n",
+            records="elsewhere/",
+            high="high:\n  - path: docs/\n    reason: New.\n",
+        )
     )
     merged = combine(base, head)
     assert [entry.path for entry in merged.high] == ["data/seed/", "docs/"]
+    assert merged.required_checks == ("api", "web")
     assert (merged.approval_label, merged.protected_branch) == ("human-approved", "main")
     assert (merged.max_returns, merged.records) == (2, "factory/runs/")
     assert combine(None, head) is head
@@ -128,18 +238,16 @@ def test_a_change_can_add_rules_but_not_remove_them() -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "version: 2\n",
-        "version: true\napproval_label: x\nprotected_branch: main\nmax_returns: 2\nrecords: r/\n"
-        "high:\n  - path: a/\n    reason: b\n",
-        "version: 1\napproval_label: x\nprotected_branch: main\nmax_returns: 2\nrecords: r/\n",
-        "version: 1\napproval_label: x\nprotected_branch: main\nmax_returns: 2\nrecords: r\n"
-        "high:\n  - path: a/\n    reason: b\n",
-        "version: 1\napproval_label: x\nprotected_branch: main\nmax_returns: 2\nrecords: r/\n"
-        "high:\n  - path: ../a\n    reason: b\n",
-        "version: 1\napproval_label: x\nprotected_branch: main\nmax_returns: 2\nrecords: r/\n"
-        "high:\n  - path: a/\n    reason: b\nextra: 1\n",
-        "version: 1\napproval_label: x\nprotected_branch: main\nmax_returns: true\nrecords: r/\n"
-        "high:\n  - path: a/\n    reason: b\n",
+        policy_text(version="2"),
+        policy_text(version="true"),
+        policy_text(high=""),
+        policy_text(records="r"),
+        policy_text(high="high:\n  - path: ../a\n    reason: b\n"),
+        policy_text(extra="extra: 1\n"),
+        policy_text(returns="true"),
+        policy_text(checks=""),
+        policy_text(checks="required_checks: api\n"),
+        policy_text(checks="required_checks:\n  - api\n  - api\n"),
     ],
 )
 def test_a_malformed_policy_is_an_error(text: str) -> None:

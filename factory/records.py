@@ -536,12 +536,13 @@ def cmd_check_spec(args: argparse.Namespace) -> None:
         fail(f"the spec names run {spec.run}, but the active run is {run}")
     if found := contact_details(text):
         fail(f"this repository is public: the spec holds contact details ({len(found)} found)")
+    existing = [name for name in git("ls-files", "-z").split("\0") if name]
     high = sorted(
         {
             entry.path
             for allowed in spec.allowed_paths
             for entry in rules.high
-            if patterns.may_overlap(allowed, entry.path)
+            if patterns.reaches(allowed, entry.path, existing)
         }
     )
     data = load(rules, run)

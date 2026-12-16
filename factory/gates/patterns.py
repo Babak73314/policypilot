@@ -10,6 +10,7 @@ A pattern is a repository-relative POSIX path:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from functools import lru_cache
 
 _WILDCARDS = re.compile(r"[*?]")
@@ -80,6 +81,23 @@ def may_overlap(pattern: str, other: str) -> bool:
     return first == second
 
 
-def covers_parent(pattern: str, directory: str) -> bool:
-    """Whether `directory` (ending in '/') contains paths that `pattern` could match."""
-    return literal_prefix(pattern).casefold().startswith(directory.casefold())
+def reaches(allowed: str, high: str, existing: Iterable[str] = ()) -> bool:
+    """Whether a spec that allows `allowed` reaches into what `high` protects.
+
+    Where the protected pattern is tied to a place (`data/seed/`, `apps/api/uv.lock`,
+    `apps/api/evals/**/*.yaml`), any overlap of the literal prefixes counts, which errs
+    on the side of yes. A pattern that protects a file name wherever it lies
+    (`**/conftest.py`) cannot be compared that way: every directory could hold one. It
+    is reached when the allowed pattern names such a file outright, or covers one of
+    the `existing` files. A file of that name that does not exist yet is judged when it
+    is written, by the local guard and by the risk gate, which both see real paths.
+    """
+    if literal_prefix(high):
+        return may_overlap(allowed, high)
+    named = not allowed.endswith("/") and _WILDCARDS.search(allowed) is None
+    if named and matches(high, allowed, casefold=True):
+        return True
+    return any(
+        matches(allowed, path, casefold=True) and matches(high, path, casefold=True)
+        for path in existing
+    )

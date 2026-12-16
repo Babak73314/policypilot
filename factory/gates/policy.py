@@ -9,7 +9,15 @@ from factory.gates import patterns
 from factory.gates.subset_yaml import SubsetYamlError, parse
 
 POLICY_PATH = "factory/policy.yaml"
-_KEYS = {"version", "approval_label", "protected_branch", "max_returns", "records", "high"}
+_KEYS = {
+    "version",
+    "approval_label",
+    "protected_branch",
+    "max_returns",
+    "required_checks",
+    "records",
+    "high",
+}
 
 
 class PolicyError(ValueError):
@@ -27,6 +35,7 @@ class Policy:
     approval_label: str
     protected_branch: str
     max_returns: int
+    required_checks: tuple[str, ...]
     records: str
     high: tuple[HighRisk, ...]
 
@@ -71,6 +80,14 @@ def parse_policy(text: str) -> Policy:
     if isinstance(max_returns, bool) or not isinstance(max_returns, int):
         raise PolicyError("'max_returns' must be a whole number")
     records = _text(document, "records")
+    checks = document.get("required_checks")
+    if (
+        not isinstance(checks, list)
+        or not checks
+        or not all(isinstance(name, str) and name for name in checks)
+        or len(set(checks)) != len(checks)
+    ):
+        raise PolicyError("'required_checks' must be a non-empty list of distinct check names")
     entries = document.get("high")
     if not isinstance(entries, list) or not entries:
         raise PolicyError("'high' must be a non-empty list")
@@ -92,6 +109,7 @@ def parse_policy(text: str) -> Policy:
         approval_label=_text(document, "approval_label"),
         protected_branch=_text(document, "protected_branch"),
         max_returns=max_returns,
+        required_checks=tuple(str(name) for name in checks),
         records=records,
         high=tuple(high),
     )
@@ -101,9 +119,9 @@ def combine(base: Policy | None, head: Policy | None) -> Policy:
     """The policy a change is judged by: the base branch's, plus anything the change adds.
 
     A pull request can make the rules stricter for itself but never looser, because every
-    high-risk entry of the base branch stays in force. The base branch's label, branch,
-    limit and records folder win. Only a pull request that introduces the policy file is
-    judged by its own copy.
+    high-risk entry and every required check of the base branch stays in force. The base
+    branch's label, branch, limit and records folder win. Only a pull request that
+    introduces the policy file is judged by its own copy.
     """
     if base is None and head is None:
         raise PolicyError(f"{POLICY_PATH} not found on either side of the change")
@@ -117,6 +135,8 @@ def combine(base: Policy | None, head: Policy | None) -> Policy:
         approval_label=base.approval_label,
         protected_branch=base.protected_branch,
         max_returns=base.max_returns,
+        required_checks=base.required_checks
+        + tuple(name for name in head.required_checks if name not in base.required_checks),
         records=base.records,
         high=base.high + added,
     )

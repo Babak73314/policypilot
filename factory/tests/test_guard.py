@@ -174,8 +174,10 @@ def test_the_builder_cannot_edit_a_high_risk_path(project: Path, path: str) -> N
 
 def test_the_builder_edits_ordinary_files(project: Path) -> None:
     assert edit(project, "docs/development.md", agent="builder") is None
-    assert edit(project, "apps/web/src/lib/format.ts", agent="builder", tool="Write") is None
-    assert edit(project, "apps/api/src/policypilot/services/quoting.py", agent="builder") is None
+    assert (
+        edit(project, "apps/web/src/components/RichText.tsx", agent="builder", tool="Write") is None
+    )
+    assert edit(project, "apps/api/src/policypilot/services/tokens.py", agent="builder") is None
 
 
 def test_a_symlink_to_a_high_risk_file_is_still_that_file(project: Path) -> None:

@@ -233,10 +233,22 @@ def test_the_gates_workflow_needs_no_secret_and_reads_no_pull_request_text() -> 
 # --------------------------------------------------------------------------- policy and hygiene
 
 
-def test_every_high_risk_entry_names_something_that_exists() -> None:
+def test_every_literal_high_risk_entry_names_something_that_exists() -> None:
+    """A typo in the policy would protect nothing. Patterns, and the one file that must
+    not appear without review, are left out."""
+    absent_on_purpose = {".gitmodules"}
     for entry in POLICY.high:
+        if "*" in entry.path or entry.path in absent_on_purpose:
+            continue
         assert (REPO / entry.path).exists(), entry.path
     assert (REPO / POLICY.records).is_dir()
+
+
+def test_the_required_checks_are_jobs_that_exist() -> None:
+    jobs: set[str] = set()
+    for workflow in (REPO / ".github/workflows").glob("*.yml"):
+        jobs |= set(yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"])
+    assert set(POLICY.required_checks) <= jobs, set(POLICY.required_checks) - jobs
 
 
 def test_the_factorys_own_files_hold_no_contact_details() -> None:
