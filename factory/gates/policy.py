@@ -21,9 +21,12 @@ _KEYS = {
     "protected_branch",
     "max_returns",
     "required_checks",
+    "pull_request_target_workflows",
     "records",
     "high",
 }
+TARGET_EVENT = "pull_request_target"
+PULL_REQUEST_EVENT = "pull_request"
 
 
 class PolicyError(ValueError):
@@ -44,6 +47,13 @@ class Policy:
     required_checks: tuple[str, ...]
     records: str
     high: tuple[HighRisk, ...]
+    # Workflows of required checks that run on `pull_request_target`; every other one
+    # counts only from a `pull_request` run.
+    target_workflows: tuple[str, ...] = ()
+
+    def event_of(self, workflow: str) -> str:
+        """The one event a run of this required workflow must come from."""
+        return TARGET_EVENT if workflow in self.target_workflows else PULL_REQUEST_EVENT
 
     def high_risk_rule(self, path: str) -> HighRisk | None:
         """The first high-risk entry that covers `path`, compared without regard to case."""
@@ -101,6 +111,17 @@ def parse_policy(text: str) -> Policy:
         raise PolicyError(
             "'required_checks' must be a non-empty list of distinct '<workflow file>/<job>'"
         )
+    targets = document.get("pull_request_target_workflows", [])
+    workflows = {str(name).split("/", 1)[0] for name in checks}
+    if (
+        not isinstance(targets, list)
+        or not all(isinstance(name, str) and name in workflows for name in targets)
+        or len(set(targets)) != len(targets)
+    ):
+        raise PolicyError(
+            "'pull_request_target_workflows' must list distinct workflow files of the "
+            "required checks"
+        )
     entries = document.get("high")
     if not isinstance(entries, list) or not entries:
         raise PolicyError("'high' must be a non-empty list")
@@ -125,6 +146,7 @@ def parse_policy(text: str) -> Policy:
         required_checks=tuple(str(name) for name in checks),
         records=records,
         high=tuple(high),
+        target_workflows=tuple(str(name) for name in targets),
     )
 
 
@@ -144,6 +166,8 @@ def combine(base: Policy | None, head: Policy | None) -> Policy:
         return chosen
     seen = {entry.path.casefold() for entry in base.high}
     added = tuple(entry for entry in head.high if entry.path.casefold() not in seen)
+    # The event of a workflow the base branch already requires is the base branch's.
+    known = {name.split("/", 1)[0] for name in base.required_checks}
     return Policy(
         approval_label=base.approval_label,
         protected_branch=base.protected_branch,
@@ -152,6 +176,8 @@ def combine(base: Policy | None, head: Policy | None) -> Policy:
         + tuple(name for name in head.required_checks if name not in base.required_checks),
         records=base.records,
         high=base.high + added,
+        target_workflows=base.target_workflows
+        + tuple(name for name in head.target_workflows if name not in known),
     )
 
 

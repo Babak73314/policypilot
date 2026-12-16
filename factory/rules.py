@@ -299,22 +299,38 @@ def judge_checks(
             continue
         finished = job.get("status") == "completed"
         result = str(job.get("conclusion") if finished else job.get("status"))
-        results.append({"name": name, "result": result, "required": True})
+        run_finished = job.get("run_status") == "completed"
+        entry: dict[str, object] = {"name": name, "result": result, "required": True}
+        entry.update(
+            {key: job[key] for key in ("workflow", "run", "attempt", "event", "job") if key in job}
+        )
+        results.append(entry)
         if not finished:
             pending.append(name)
         elif result != "success":
             failed.append(name)
-    # Runs of one name in one check suite are attempts at one check: the newest counts.
-    # Runs of one name in different suites (another workflow, another app) are
-    # different checks, and each counts.
-    newest: dict[tuple[str, str], dict[str, object]] = {}
+        elif not run_finished:
+            # The job ended, its run has not: another job of it can still fail the run.
+            pending.append(f"{name} (its run has not finished)")
+        elif job.get("run_conclusion") != "success":
+            failed.append(f"{name} (its run ended {job.get('run_conclusion')})")
+    # Runs of one name in one check suite of one app are attempts at one check: the
+    # newest counts. Runs in different suites or apps are different checks, and each
+    # counts. A run whose suite or app cannot be told is a check of its own: it is never
+    # hidden behind another of the same name.
+    newest: dict[tuple[str, ...], dict[str, object]] = {}
     for item in runs:
-        key = (str(item.get("name")), str(field(item.get("check_suite"), "id")))
+        suite = field(item.get("check_suite"), "id")
+        app = field(item.get("app"), "id")
+        if _whole(suite) and _whole(app):
+            key: tuple[str, ...] = (str(item.get("name")), "suite", str(app), str(suite))
+        else:
+            key = (str(item.get("name")), "run", str(item.get("id")))
         held = newest.get(key)
         if held is None or _newest(item) >= _newest(held):
             newest[key] = item
-    for (raw, _), item in sorted(newest.items()):
-        name = public.redact(raw)
+    for key, item in sorted(newest.items()):
+        name = public.redact(key[0])
         finished = item.get("status") == "completed"
         result = str(item.get("conclusion") if finished else item.get("status"))
         results.append({"name": name, "result": result, "required": False})
@@ -348,6 +364,10 @@ def judge_checks(
         "failed": failed,
         "results": results,
     }
+
+
+def _whole(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _stage_problems(stages: list[object]) -> list[str]:

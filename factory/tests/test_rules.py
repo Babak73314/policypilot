@@ -281,8 +281,19 @@ def test_a_return_needs_a_captured_proposal_and_verdict() -> None:
 # --------------------------------------------------------------------------- the checks
 
 
-def job(conclusion: str | None = "success") -> dict[str, object]:
-    return {"status": "completed" if conclusion else "queued", "conclusion": conclusion}
+def job(conclusion: str | None = "success", run: str | None = "same") -> dict[str, object]:
+    """A required job as the record tool resolves it, with its run's state: by default
+    the run ended as the job did."""
+    run_conclusion = conclusion if run == "same" else run
+    return {
+        "status": "completed" if conclusion else "queued",
+        "conclusion": conclusion,
+        "run_status": "completed" if run_conclusion else "in_progress",
+        "run_conclusion": run_conclusion,
+    }
+
+
+SUITE = {"check_suite": {"id": 10}, "app": {"id": 15368}}
 
 
 def check(name: str, conclusion: str | None = "success", **extra: object) -> dict[str, object]:
@@ -430,27 +441,84 @@ def test_an_incomplete_list_of_check_runs_is_not_finished() -> None:
     assert (result["finished"], result["passed"]) == (False, False)
 
 
-def test_of_two_runs_with_one_name_the_later_one_counts_and_a_queued_one_is_latest() -> None:
-    early = check("lint", "failure", id=1, started_at="2026-12-01T09:00:00Z")
-    late = check("lint", "success", id=2, started_at="2026-12-01T09:05:00Z")
+def test_of_two_runs_of_one_check_the_later_one_counts_and_a_queued_one_is_latest() -> None:
+    """Attempts at one check: one name, one suite, one app (F13: only then)."""
+    early = check("lint", "failure", id=1, started_at="2026-12-01T09:00:00Z", **SUITE)
+    late = check("lint", "success", id=2, started_at="2026-12-01T09:05:00Z", **SUITE)
     assert judged(runs=[early, late])["passed"] is True
     assert judged(runs=[late, early])["passed"] is True
-    queued = check("lint", None, id=3, started_at=None)
+    queued = check("lint", None, id=3, started_at=None, **SUITE)
     assert "lint" in judged(runs=[late, queued])["pending"]  # type: ignore[operator]
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {},
+        {"check_suite": None, "app": {"id": 15368}},
+        {"check_suite": {"id": None}, "app": {"id": 15368}},
+        {"check_suite": {"id": "10"}, "app": {"id": 15368}},
+        {"check_suite": {"id": True}, "app": {"id": 15368}},
+        {"check_suite": {"id": 0}, "app": {"id": 15368}},
+        {"check_suite": {"id": 10}},
+        {"check_suite": {"id": 10}, "app": {"id": None}},
+    ],
+)
+def test_f13_without_a_known_suite_and_app_a_failure_is_never_hidden(
+    identity: dict[str, object],
+) -> None:
+    """The fourth review's case: a missing suite id used to group every such run under
+    one name, so a newer success hid an unrelated failure."""
+    failed = check("lint", "failure", id=1, started_at="2026-12-01T09:00:00Z", **identity)
+    later = check("lint", "success", id=2, started_at="2026-12-01T09:05:00Z", **identity)
+    result = judged(runs=[failed, later])
+    assert result["passed"] is False
+    assert "lint" in result["failed"]  # type: ignore[operator]
+
+
+def test_f13_one_name_in_two_apps_is_two_checks() -> None:
+    failed = check(
+        "lint", "failure", id=1, started_at="2026-12-01T09:00:00Z",
+        check_suite={"id": 10}, app={"id": 1},
+    )  # fmt: skip
+    later = check(
+        "lint", "success", id=2, started_at="2026-12-01T09:05:00Z",
+        check_suite={"id": 10}, app={"id": 2},
+    )  # fmt: skip
+    assert "lint" in judged(runs=[failed, later])["failed"]  # type: ignore[operator]
+
+
+@pytest.mark.parametrize(
+    ("conclusion", "run", "where"),
+    [
+        ("success", "failure", "failed"),
+        ("success", "cancelled", "failed"),
+        ("success", None, "pending"),
+    ],
+)
+def test_f05_a_successful_job_of_a_run_that_failed_or_runs_on_does_not_count(
+    conclusion: str, run: str | None, where: str
+) -> None:
+    jobs = dict(GREEN_JOBS)
+    jobs[REQUIRED[0]] = job(conclusion, run=run)
+    result = judged(jobs)
+    assert result["passed"] is False
+    assert any(REQUIRED[0] in item for item in result[where])  # type: ignore[attr-defined]
 
 
 def test_a_failed_check_is_not_hidden_by_another_check_of_the_same_name() -> None:
     """The review's case: two checks named alike in different suites, the older one
     failed and the newer one passed."""
+    app = {"app": {"id": 15368}}
     failed = check(
-        "lint", "failure", id=1, started_at="2026-12-01T09:00:00Z", check_suite={"id": 10}
+        "lint", "failure", id=1, started_at="2026-12-01T09:00:00Z", check_suite={"id": 10}, **app
     )
     other = check(
-        "lint", "success", id=2, started_at="2026-12-01T09:05:00Z", check_suite={"id": 20}
+        "lint", "success", id=2, started_at="2026-12-01T09:05:00Z", check_suite={"id": 20}, **app
     )
     assert "lint" in judged(runs=[failed, other])["failed"]  # type: ignore[operator]
     retried = check(
-        "lint", "success", id=3, started_at="2026-12-01T09:06:00Z", check_suite={"id": 10}
+        "lint", "success", id=3, started_at="2026-12-01T09:06:00Z", check_suite={"id": 10}, **app
     )
     assert judged(runs=[failed, other, retried])["passed"] is True
 

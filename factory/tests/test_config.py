@@ -306,6 +306,21 @@ def test_the_required_checks_are_jobs_that_exist() -> None:
         assert "strategy" not in jobs[job], check
 
 
+def test_f05_each_required_workflow_has_the_one_event_its_file_runs_on() -> None:
+    """The record tool counts a required workflow's run only from the event the policy
+    names; the policy must name the event the workflow file actually has."""
+    for workflow in sorted({check.split("/", 1)[0] for check in POLICY.required_checks}):
+        document = yaml.safe_load((REPO / ".github/workflows" / workflow).read_text("utf-8"))
+        events = document.get("on", document.get(True))
+        names = set(events) if isinstance(events, dict) else {events}
+        expected = POLICY.event_of(workflow)
+        assert expected in names, workflow
+        if expected == "pull_request_target":
+            assert "pull_request" not in names, workflow
+    assert POLICY.event_of("factory-anchor.yml") == "pull_request_target"
+    assert POLICY.event_of("ci.yml") == "pull_request"
+
+
 def test_the_factorys_own_files_hold_nothing_that_must_not_be_public() -> None:
     files = [REPO / "CLAUDE.md", *sorted((REPO / ".github/workflows").glob("factory-*.yml"))]
     for folder in ("factory", ".claude"):

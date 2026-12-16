@@ -259,6 +259,38 @@ def test_a_change_can_add_rules_but_not_remove_them() -> None:
         combine(None, None)
 
 
+def test_f05_the_event_of_a_workflow_the_base_requires_is_the_base_branchs() -> None:
+    base = parse_policy(
+        policy_text(
+            checks="required_checks:\n  - ci.yml/api\n  - a.yml/x\n",
+            extra="pull_request_target_workflows:\n  - a.yml\n",
+        )
+    )
+    head = parse_policy(
+        policy_text(
+            checks="required_checks:\n  - ci.yml/api\n  - b.yml/y\n",
+            extra="pull_request_target_workflows:\n  - ci.yml\n  - b.yml\n",
+        )
+    )
+    merged = combine(base, head)
+    assert merged.event_of("a.yml") == "pull_request_target"
+    assert merged.event_of("ci.yml") == "pull_request", "a change cannot move the base's event"
+    assert merged.event_of("b.yml") == "pull_request_target"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "pull_request_target_workflows:\n  - other.yml\n",
+        "pull_request_target_workflows:\n  - ci.yml\n  - ci.yml\n",
+        "pull_request_target_workflows: ci.yml\n",
+    ],
+)
+def test_f05_only_required_workflows_can_be_named_for_pull_request_target(extra: str) -> None:
+    with pytest.raises(PolicyError, match="pull_request_target_workflows"):
+        parse_policy(policy_text(extra=extra))
+
+
 @pytest.mark.parametrize(
     "text",
     [

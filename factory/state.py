@@ -7,15 +7,18 @@ the verifier, and the records the subagent hooks write.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import IO
 
 ROOT = Path(__file__).resolve().parents[1]
 STOP_FILE = ROOT / "factory" / "STOP"
 WORK = ROOT / "factory" / ".work"
 ACTIVE = WORK / "active.json"
+LOCK = WORK / "record.lock"
 
 ROLES = {
     "spec-writer": "spec",
@@ -119,3 +122,30 @@ def clear_active() -> None:
 def run_work(run: str) -> Path:
     """The scratch folder of one run."""
     return WORK / run
+
+
+class RecordLock:
+    """One record tool at a time changes the factory's records.
+
+    Every command that writes holds this lock from start to end, so two of them never
+    read the same record and write back different versions. The `checks` command lets
+    it go while it waits for GitHub and takes it again before it records what it read.
+    """
+
+    def __init__(self) -> None:
+        self._handle: IO[str] | None = None
+
+    def acquire(self) -> None:
+        if self._handle is not None:
+            return
+        WORK.mkdir(parents=True, exist_ok=True)
+        handle = LOCK.open("a", encoding="utf-8")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        self._handle = handle
+
+    def release(self) -> None:
+        if self._handle is None:
+            return
+        fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+        self._handle.close()
+        self._handle = None

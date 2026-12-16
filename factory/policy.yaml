@@ -29,6 +29,12 @@ required_checks:
   - factory-gates.yml/factory-gates
   - factory-anchor.yml/factory-anchor
 
+# The workflows above that GitHub runs on `pull_request_target`, from the protected
+# branch and for the base commit. The record tool counts a run of each of these only
+# from that event, and a run of any other required workflow only from `pull_request`.
+pull_request_target_workflows:
+  - factory-anchor.yml
+
 # Run records. A pull request may add one new run folder here, holding the five record
 # files. Editing or deleting a record that is already on the base branch is high risk,
 # like the entries below.
