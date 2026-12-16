@@ -3,22 +3,22 @@
 A small loop in which coding agents change this repository from a written intent, while
 deterministic checks decide what is acceptable and a person approves anything risky.
 
-> **Status on 16 December 2026: built and reviewed twice, not yet run.** The gates, the
-> local guard, the record tool, the four agents and the skill exist, and their unit
-> tests pass. Two independent reviews on 16 December 2026 found 24 and then 30
-> problems; the reviews and what was changed for each finding are in
+> **Status on 16 December 2026: built and reviewed three times, not yet run.** The
+> gates, the local guard, the record tool, the four agents and the skill exist, and
+> their unit tests pass. Independent reviews on 16 December 2026 found 24, then 30,
+> then 5 problems; the reviews and what was changed for each finding are in
 > [review 03](../docs/reviews/03-agent-factory-review.md) and
 > [review 04](../docs/reviews/04-agent-factory-fixes-review.md). The changes made after
-> the second review have not been reviewed by anyone else yet. No factory run has
-> taken place, the hooks have not been exercised in a live Claude Code session, and the
+> the third pass have not been reviewed by anyone else yet. No factory run has taken
+> place, the hooks have not been exercised in a live Claude Code session, and the
 > base-anchored workflow has never run.
 >
-> **The base-anchored workflow cannot run as things stand.** Since 2 December 2026
-> GitHub blocks `pull_request_target` in public repositories unless an Actions event
-> policy of the repository allows it, and such a policy can name a single workflow
-> file. Until the owner allows it for `factory-anchor.yml`, that workflow starts no
-> job, its check never succeeds, and the record tool never records `merge`. This is
-> the owner's decision; nothing in this repository changes the setting.
+> **The base-anchored workflow is allowed, and has not run yet.** Since 2 December
+> 2026 GitHub blocks `pull_request_target` in public repositories unless an Actions
+> event policy of the repository allows it. On 16 December 2026 the owner allowed it
+> for `factory-anchor.yml` only. GitHub runs that workflow from `main`, so its first
+> run will be on the pull request after the one that adds it; until a run shows it,
+> that it starts and that the record tool finds it are not confirmed.
 
 ## The loop
 
@@ -83,8 +83,9 @@ gate code and no policy yet, so `factory-gates.yml` judges it by its own copy an
 anchor does not run. Only the owner's review stands behind that one.
 
 The anchor's runs are listed for the base branch's commit, not for the pull request's
-head, so they do not appear among the head's checks. Its run name ends with the head it
-judged; the record tool finds it by that name.
+head, so they do not appear among the head's checks. Its run name ends with the pull
+request's number and the head it judged; the record tool finds it by that name, so a
+run for another pull request at the same commit is not taken for it.
 
 ## Local guardrails
 
@@ -126,8 +127,13 @@ What a recorded `merge` rests on (`factory/rules.py`):
 - The checks count only when every job `factory/policy.yaml` requires (`<workflow
   file>/<job>`) ended in success in the latest run of its workflow for the pull
   request's head, which must be the local commit, and when no other check or commit
-  status failed. They are read from the individual results, not from a summary, and
-  publishing again makes earlier checks count for nothing.
+  status failed (runs of one name in different check suites are different checks).
+  They are read from the individual results, not from a summary; publishing again
+  makes earlier checks count for nothing, and a poll that does not finish leaves a
+  failure, not the earlier result.
+- `publish` sends only what the verifier read: it refuses, before pushing, when the
+  work or the spec changed after the verdict. Origin must fetch from and push to one
+  and the same place.
 - The run started from the protected branch as fetched from origin, and the verifier
   did not run on a model the builder used (where the hooks reported models).
 - A final decision is final: nothing is recorded after it, `finish` checks it once

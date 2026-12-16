@@ -364,3 +364,24 @@ workflow therefore starts no job in this repository until the owner allows it fo
 | L | does not hold | Finding 27. |
 | M | does not hold | Finding 5, for consistency; not for authenticity. |
 | N | holds | Still holds in the tests. On GitHub it does not, until the owner allows `pull_request_target` for the anchor. |
+
+### Third pass
+
+Codex checked the fixes once more, at `f649a77`, on 16 December 2026, and again asked
+for changes. That pass answered in Persian, as a summary rather than a list of findings,
+so it is not reproduced here; this repository is written in English. It reproduced five
+problems in disposable repositories, with simulated GitHub answers, and found no
+evidence that they had happened in this repository. It also confirmed that the Actions
+policy the owner set for `factory-anchor.yml` is right.
+
+| Problem | Severity given | Status |
+|---|---|---|
+| A green poll of the checks stood in for a later one that GitHub could not answer | High | fixed (`8cafd66`): a poll records "being read" before it asks anything |
+| A green `factory-anchor` run of another pull request at the same commit counted | High | fixed (`8cafd66`): `pull_request` runs must list this pull request; the anchor's run name carries its number |
+| With several push URLs, git pushed to a second place as well | High | fixed (`8cafd66`): exactly one fetch URL and one push URL, the same |
+| A failed check was hidden by a newer check of the same name | Medium | fixed (`8cafd66`): grouped by name and check suite |
+| Work changed after the review could be published before the change was noticed | Medium | fixed (`8cafd66`): `publish` refuses unless the work and spec are what the verifier read |
+
+Each fix has a test that fails when the fix is undone. As with the rest of this
+triage, the fixes were written by the coding agent and have not been reviewed by
+anyone else.
