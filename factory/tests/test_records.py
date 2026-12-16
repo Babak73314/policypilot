@@ -733,7 +733,7 @@ def test_a_gate_run_that_fails_leaves_a_failure_not_the_earlier_result(factory: 
     first, second = factory.record()["gates"]  # type: ignore[misc]
     assert first["gates"]["scope"]["status"] == "pass"
     assert (second["gates"], second["error"]) == (None, "the gates wrote no result")
-    assert first["invocation"], second["invocation"] == (1, 2)
+    assert (first["invocation"], second["invocation"]) == (1, 2)
     # The failure is this round's result now: the verifier is not started on it.
     assert "run 'gates' first" in factory.tool("begin", "verify", expect=1)
 

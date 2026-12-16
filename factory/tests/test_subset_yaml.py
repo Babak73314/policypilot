@@ -162,4 +162,13 @@ def test_whatever_is_accepted_means_the_same_to_pyyaml(text: str) -> None:
         parsed = parse(text)
     except SubsetYamlError:
         return
-    assert parsed == yaml.safe_load(text)
+    assert typed(parsed) == typed(yaml.safe_load(text))
+
+
+def typed(value: object) -> object:
+    """A value with the type of every part beside it, so that True and 1 differ."""
+    if isinstance(value, dict):
+        return ("dict", sorted(((typed(k), typed(v)) for k, v in value.items()), key=repr))
+    if isinstance(value, list):
+        return ("list", [typed(item) for item in value])
+    return (type(value).__name__, value)
