@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import re
 from datetime import date
 from pathlib import Path
@@ -112,19 +114,112 @@ def test_a_lock_that_cannot_be_read_accepts_nothing() -> None:
             accepted(ENTRY, lock)
 
 
-def test_the_program_fails_when_a_file_is_missing(
+# --------------------------------------------------------------------------- the audit's findings
+
+
+def finding(
+    vuln: str = "PYSEC-2026-4404", name: str = "orjson", version: str = "3.13.0"
+) -> dict[str, object]:
+    return {
+        "name": name,
+        "version": version,
+        "vulns": [{"id": vuln, "aliases": ["CVE-2026-111186"], "fix_versions": []}],
+    }
+
+
+def audit(*dependencies: dict[str, object]) -> dict[str, object]:
+    clean = {"name": "typing-extensions", "version": "4.12.2", "vulns": []}
+    return {"dependencies": [clean, *dependencies], "fixes": []}
+
+
+def judged(text: str, report: object) -> tuple[list[str], list[str]]:
+    return checker.judge(checker.waivers(text, SMALL_LOCK, TODAY), report)  # type: ignore[no-any-return]
+
+
+def test_a_finding_is_accepted_by_an_entry_for_its_package_and_version() -> None:
+    accepted, problems = judged(ENTRY, audit(finding()))
+    assert (accepted, problems) == (["orjson==3.13.0 PYSEC-2026-4404"], [])
+    by_alias = ENTRY.replace("PYSEC-2026-4404", "CVE-2026-111186")
+    assert judged(by_alias, audit(finding()))[1] == []
+    assert judged("", audit()) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("text", "report", "problem"),
+    [
+        # Found and not accepted.
+        ("", audit(finding()), "found by the audit and not accepted"),
+        # The review's case: the advisory's entry pinned to another locked package.
+        (
+            ENTRY.replace("orjson==3.13.0", "typing-extensions==4.12.2"),
+            audit(finding()),
+            "found by the audit and not accepted",
+        ),
+        (
+            ENTRY.replace("orjson==3.13.0", "typing-extensions==4.12.2"),
+            audit(finding()),
+            "did not find it for that package and version; remove the entry",
+        ),
+        # Accepted, and no longer found: the entry goes.
+        (ENTRY, audit(), "did not find it for that package and version; remove the entry"),
+        (ENTRY, audit(finding("PYSEC-2026-9999")), "found by the audit and not accepted"),
+        # What the audit did not check, or an output that is not an audit.
+        (
+            ENTRY,
+            audit(finding(), {"name": "x", "version": "1", "skip_reason": "not on PyPI"}),
+            "skipped",
+        ),
+        (ENTRY, {"dependencies": []}, "lists no dependencies"),
+        (ENTRY, [], "lists no dependencies"),
+        (ENTRY, audit({"name": "orjson", "version": "3.13.0", "vulns": "x"}), "cannot be read"),
+    ],
+)
+def test_an_audit_that_does_not_match_the_entries_fails(
+    text: str, report: object, problem: str
+) -> None:
+    _, problems = judged(text, report)
+    assert any(problem in item for item in problems), problems
+
+
+def test_the_committed_exceptions_accept_exactly_what_the_last_audit_found() -> None:
+    """The four orjson findings pip-audit reported on 16 December 2026, as JSON."""
+    report = audit(
+        *[
+            finding(vuln, "orjson", "3.13.0")
+            for vuln in ("PYSEC-2026-4404", "PYSEC-2026-4405", "PYSEC-2026-4403", "PYSEC-2026-4406")
+        ]
+    )
+    entries = checker.waivers(
+        EXCEPTIONS.read_text(encoding="utf-8"), LOCK.read_text(encoding="utf-8"), TODAY
+    )
+    accepted, problems = checker.judge(entries, report)
+    assert problems == []
+    assert len(accepted) == 4
+
+
+def test_the_program_fails_when_a_file_is_missing_or_unreadable(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     lock = tmp_path / "uv.lock"
     lock.write_text(SMALL_LOCK)
-    assert checker.main([str(tmp_path / "absent.txt"), str(lock)]) == 1
     listed = tmp_path / "exceptions.txt"
+    listed.write_text(ENTRY)
+    report = tmp_path / "audit.json"
+    report.write_text(json.dumps(audit(finding())))
+    assert checker.main([str(listed), str(lock), "--audit", str(report)]) == 0
+    assert "accepted: orjson==3.13.0 PYSEC-2026-4404" in capsys.readouterr().out
+    for args in (
+        [str(tmp_path / "absent.txt"), str(lock), "--audit", str(report)],
+        [str(listed), str(lock), "--audit", str(tmp_path / "absent.json")],
+        [str(listed), str(lock)],
+        [str(listed)],
+    ):
+        assert checker.main(args) == 1, args
+    report.write_text("{not json")
+    assert checker.main([str(listed), str(lock), "--audit", str(report)]) == 1
     listed.write_text(ENTRY.replace("2027-01-15", "2027-99-99"))
-    assert checker.main([str(listed), str(lock)]) == 1
-    assert checker.main([str(listed)]) == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "is not accepted" in captured.err
+    report.write_text(json.dumps(audit(finding())))
+    assert checker.main([str(listed), str(lock), "--audit", str(report)]) == 1
 
 
 # --------------------------------------------------------------------------- what the list rests on
@@ -141,10 +236,35 @@ def text_of(*patterns: str) -> dict[str, str]:
 
 def test_the_project_does_not_use_what_calls_orjson() -> None:
     """The orjson exceptions hold only while none of this is used. If this test fails,
-    read apps/api/pip-audit-ignore.txt before changing it."""
+    read apps/api/pip-audit-ignore.txt before changing it. It searches the source for
+    names: an early warning, not proof that nothing calls orjson at run time."""
     used = re.compile(r"\borjson\b|ORJSONResponse|PostgresStore|\blanggraph_sdk\b|\blangsmith\b")
     for name, text in text_of("apps/api/src/**/*.py", "apps/api/evals/**/*.py").items():
         assert not used.search(text), name
+
+
+def test_the_projects_code_leaves_tracing_off_at_run_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With nothing in the environment, building the assistant's graph leaves LangSmith
+    tracing off and sets no fallback in code. The control shows that the environment
+    switch is the one this reads. This holds the default runtime only; it does not show
+    that nothing calls orjson."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langsmith import utils
+    from langsmith._internal import _context
+
+    for name in [name for name in os.environ if name.startswith(("LANGSMITH_", "LANGCHAIN_"))]:
+        monkeypatch.delenv(name)
+    utils.get_env_var.cache_clear()  # langsmith reads the environment once and caches it
+    from policypilot.agents.graph import build_graph
+
+    build_graph(InMemorySaver())
+    assert utils.tracing_is_enabled() is False
+    assert _context._GLOBAL_TRACING_ENABLED is None
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    utils.get_env_var.cache_clear()
+    assert utils.tracing_is_enabled() is True
+    monkeypatch.delenv("LANGSMITH_TRACING")
+    utils.get_env_var.cache_clear()
 
 
 def test_nothing_in_the_repository_turns_langsmith_tracing_on() -> None:

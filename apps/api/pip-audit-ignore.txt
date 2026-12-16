@@ -6,10 +6,13 @@
 #
 #     <ID>  <package>==<version>  <YYYY-MM-DD>
 #
-# scripts/audit_exceptions.py checks this file before the security job passes a single
-# ID to pip-audit, and the job fails when an entry has no reason, names a version that
-# is no longer the locked one, has no real review date, is past that date, or sets it
-# more than 92 days ahead. Remove an entry as soon as a fixed version can be locked.
+# The security job runs pip-audit with nothing ignored, and scripts/audit_exceptions.py
+# judges what it found. A finding passes only when an entry here names it (its ID or an
+# alias) for that package at that version. The job fails on any other finding, on an
+# entry that accepts nothing the audit found, and on an entry with no reason, a version
+# that is no longer the locked one, no real review date, a review date that has passed,
+# or one more than 92 days ahead. Remove an entry as soon as a fixed version can be
+# locked.
 #
 # orjson 3.13.0, assessed on 15 December 2026 and again on 16 December 2026. It is the
 # latest release, and the four advisories below name no fixed version.
@@ -29,11 +32,14 @@
 # Where that boundary ends:
 #
 # - LangSmith tracing is switched on by an environment variable, from outside the
-#   code. No file in this repository sets it, and a test checks that
-#   (apps/api/tests/unit/test_audit_exceptions.py). A deployment that sets it sends the
-#   conversation, customer text included, through orjson.dumps, and these exceptions
-#   do not cover that. The same holds if the Postgres store or ORJSONResponse is ever
-#   used.
+#   code. Two tests in apps/api/tests/unit/test_audit_exceptions.py hold this: no file
+#   that configures a run sets it, and building the assistant's graph leaves it off
+#   and sets no fallback in code. Both are early warnings; neither shows that nothing
+#   calls orjson at run time. A deployment that turns tracing on sends the
+#   conversation, customer text included, through orjson.dumps (seen in an offline
+#   experiment by the second independent review, 16 December 2026), and these
+#   exceptions do not cover that. The same holds if the Postgres store or
+#   ORJSONResponse is ever used.
 # - The type checker does call orjson, in CI and on a developer's machine: mypy uses it
 #   for its own cache when it is installed. What it serialises there is derived from
 #   this repository's source. Whoever can change that source already runs code in the

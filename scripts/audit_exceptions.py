@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Check the list of accepted advisories before the audit uses it (Python 3.12, no dependencies).
+"""Judge an audit's findings against the list of accepted advisories (Python 3.12, no dependencies).
 
-    python3 scripts/audit_exceptions.py apps/api/pip-audit-ignore.txt apps/api/uv.lock
+    pip-audit ... --format json --output audit.json
+    python3 scripts/audit_exceptions.py apps/api/pip-audit-ignore.txt apps/api/uv.lock \
+        --audit audit.json
 
-The security job runs `pip-audit` on the locked dependencies. An advisory that has no
-fixed version can be accepted for a while by listing it in the exceptions file. This
-script reads that file completely and checks every entry before a single ID reaches
-the audit:
+The security job runs `pip-audit` on the locked dependencies, with no advisory ignored,
+and writes what it found as JSON. This script decides. An advisory that has no fixed
+version can be accepted for a while by listing it in the exceptions file. The script
+reads that file completely and checks every entry first:
 
     # one or more comment lines with the reason
     <advisory ID>  <package>==<version>  <review date, YYYY-MM-DD>
@@ -17,13 +19,18 @@ the audit:
 - The review date is a real date, not in the past and at most 92 days ahead.
 - A reason stands directly above the entry.
 
-It prints the accepted IDs, one per line, and exits with 0. On any problem, including
-a file that cannot be read, it prints what is wrong and exits with 1, and nothing is
-accepted.
+Then it holds the audit's findings to the entries. A finding is accepted only by an
+entry that names it (by its ID or one of its aliases), for that package at that
+version. Any other finding fails the job, and so does an entry that accepts nothing the
+audit found (remove it), and a dependency the audit skipped.
+
+It prints what it accepted and exits with 0. On any problem, including a file that
+cannot be read, it prints what is wrong and exits with 1.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 import tomllib
@@ -64,11 +71,20 @@ def locked_versions(lock_text: str) -> dict[str, set[str]]:
     return versions
 
 
+Waiver = tuple[str, str, str]  # advisory ID, normalized package name, version
+
+
 def accepted(text: str, lock_text: str, today: date) -> list[str]:
     """The advisory IDs the file accepts, or an ExceptionsError naming every problem."""
+    return [advisory for advisory, _, _ in waivers(text, lock_text, today)]
+
+
+def waivers(text: str, lock_text: str, today: date) -> list[Waiver]:
+    """Every entry of the file, or an ExceptionsError naming every problem."""
     versions = locked_versions(lock_text)
     problems: list[str] = []
     ids: list[str] = []
+    found: list[Waiver] = []
     reason = False
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
@@ -121,24 +137,81 @@ def accepted(text: str, lock_text: str, today: date) -> list[str]:
                 "ahead; an exception is looked at again sooner than that"
             )
         ids.append(advisory)
+        if pin is not None:
+            found.append((advisory, _normal(pin.group("name")), pin.group("version")))
     if problems:
         raise ExceptionsError("\n".join(problems))
-    return ids
+    return found
+
+
+def judge(entries: list[Waiver], audit: object) -> tuple[list[str], list[str]]:
+    """The findings the entries accept, and every problem: a finding no entry accepts,
+    an entry that accepts nothing, a dependency the audit skipped, an audit that cannot
+    be read."""
+    dependencies = audit.get("dependencies") if isinstance(audit, dict) else None
+    if not isinstance(dependencies, list) or not dependencies:
+        return [], ["the audit's output lists no dependencies"]
+    accepted_now: list[str] = []
+    problems: list[str] = []
+    used: set[Waiver] = set()
+    for dependency in dependencies:
+        if not isinstance(dependency, dict) or not isinstance(dependency.get("name"), str):
+            problems.append("the audit's output holds an entry that is not a dependency")
+            continue
+        name, version = _normal(dependency["name"]), str(dependency.get("version"))
+        if "skip_reason" in dependency:
+            problems.append(f"{name}: the audit skipped it ({dependency['skip_reason']})")
+        vulns = dependency.get("vulns", [])
+        if not isinstance(vulns, list):
+            problems.append(f"{name}: the audit's findings cannot be read")
+            continue
+        for vuln in vulns:
+            ids = [vuln.get("id")] if isinstance(vuln, dict) else []
+            aliases = vuln.get("aliases") if isinstance(vuln, dict) else None
+            ids += aliases if isinstance(aliases, list) else []
+            known = {str(item) for item in ids if isinstance(item, str)}
+            matching = [
+                entry for entry in entries if entry[0] in known and entry[1:] == (name, version)
+            ]
+            primary = vuln.get("id") if isinstance(vuln, dict) else None
+            label = (
+                f"{dependency['name']}=={version} {primary if isinstance(primary, str) else '?'}"
+            )
+            if matching:
+                used.update(matching)
+                accepted_now.append(label)
+            else:
+                problems.append(f"{label}: found by the audit and not accepted")
+    for entry in entries:
+        if entry not in used:
+            problems.append(
+                f"{entry[0]} for {entry[1]}=={entry[2]}: accepted, but the audit did not find "
+                "it for that package and version; remove the entry"
+            )
+    return accepted_now, problems
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print("usage: audit_exceptions.py <exceptions file> <uv.lock>", file=sys.stderr)
+    if len(argv) != 4 or argv[2] != "--audit":
+        print(
+            "usage: audit_exceptions.py <exceptions file> <uv.lock> --audit <pip-audit JSON>",
+            file=sys.stderr,
+        )
         return 1
     try:
         text = Path(argv[0]).read_text(encoding="utf-8")
         lock_text = Path(argv[1]).read_text(encoding="utf-8")
-        ids = accepted(text, lock_text, datetime.now(UTC).date())
-    except (OSError, UnicodeDecodeError, ExceptionsError) as error:
-        print(f"{argv[0]} is not accepted:\n{error}", file=sys.stderr)
+        entries = waivers(text, lock_text, datetime.now(UTC).date())
+        audit = json.loads(Path(argv[3]).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, ExceptionsError) as error:
+        print(f"the audit cannot be judged:\n{error}", file=sys.stderr)
         return 1
-    print("\n".join(ids))
-    return 0
+    accepted_now, problems = judge(entries, audit)
+    for label in accepted_now:
+        print(f"accepted: {label}")
+    for problem in problems:
+        print(f"problem: {problem}", file=sys.stderr)
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":

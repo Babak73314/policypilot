@@ -132,7 +132,7 @@ The judge is never the only check for prices or citations; those are always dete
 | `web` | `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build` |
 | `evals` | `make eval` (offline) |
 | `compose-smoke` | Runs the **exact README path**: `python scripts/init_env.py`, `docker compose up -d --build --wait`, then `make smoke` (which includes an n8n event reaching Mailpit), and `docker compose logs` on failure. Docker layer caching (`actions/cache` with buildx) keeps the image's baked embedding model from being downloaded on every run. The `embeddings` quality tests run here, inside the API image. |
-| `security` | gitleaks; `pip-audit` and `npm audit --omit=dev` (fail on high severity). Advisories accepted for now are listed in `apps/api/pip-audit-ignore.txt`, each with its reason, the package version it was assessed for and a review date. `scripts/audit_exceptions.py` checks the whole list first; the job fails when an entry has no reason, names a version that is no longer locked, is past its date or sets it more than 92 days ahead |
+| `security` | gitleaks; `pip-audit` and `npm audit --omit=dev` (fail on high severity). `pip-audit` ignores nothing; `scripts/audit_exceptions.py` judges its findings against `apps/api/pip-audit-ignore.txt`, where each accepted advisory has a reason, the package version it was assessed for and a review date. A finding passes only when an entry names it for that package and version; the job fails on any other finding, on an entry that accepts nothing, and on an entry without a reason, with a version no longer locked, past its date or dated more than 92 days ahead |
 
 There is no workflow that deploys.
 
