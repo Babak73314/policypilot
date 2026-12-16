@@ -5,8 +5,10 @@ deterministic checks decide what is acceptable and a person approves anything ri
 
 > **Status on 16 December 2026: built and reviewed once, not yet run.** The gates, the
 > local guard, the record tool, the four agents and the skill exist, and their unit
-> tests pass. An independent review on 16 December 2026 found 24 problems; what was
-> changed for each is in the commits of that day. No factory run has taken place, the
+> tests pass. An independent review on 16 December 2026 found 24 problems; the review
+> and what was changed for each finding are in
+> [review 03](../docs/reviews/03-agent-factory-review.md). The fixes themselves have
+> not been reviewed by anyone else yet. No factory run has taken place, the
 > hooks have not been exercised in a live Claude Code session, and the base-anchored
 > workflow has never run: GitHub starts it only once it is on `main`. The first runs
 > will be recorded under `factory/runs/`.
