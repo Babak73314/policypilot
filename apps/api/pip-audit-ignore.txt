@@ -1,0 +1,39 @@
+# Advisories that pip-audit reports for a locked dependency and that are accepted for now.
+#
+# One entry per advisory: comment lines with the reason, then a line with the advisory
+# ID and the date to review it again. The security job in .github/workflows/ci.yml reads
+# this file, passes each ID to pip-audit, and fails once a review date has passed. Remove
+# an entry as soon as a fixed version can be locked.
+#
+# orjson 3.13.0, checked on 15 December 2026. It is the latest release, and the four
+# advisories below name no fixed version. Nothing in this project's own code imports
+# orjson. It is installed because langgraph-checkpoint-postgres, langgraph-sdk and
+# langsmith require it, and the parts of those packages that call it are not used here:
+#
+# - the LangGraph Postgres store (the project uses the checkpointer only, which
+#   serialises with msgpack);
+# - the LangGraph SDK client;
+# - the LangSmith client, which serialises run data only when LangSmith tracing is
+#   turned on. It is off, and no setting in this repository turns it on.
+#
+# FastAPI's optional ORJSONResponse is not used either. Measured on the same day: the
+# API test suite (217 tests, with PostgreSQL) and the 40 offline evals make no call to
+# orjson.dumps or orjson.loads.
+#
+# These exceptions stop holding if LangSmith tracing, the Postgres store or
+# ORJSONResponse is ever turned on: customer text would then reach orjson.dumps.
+
+# orjson.dumps can overflow its output buffer on a list or tuple whose contents an
+# attacker controls (CVE-2026-111186).
+PYSEC-2026-4404  2027-01-15
+
+# orjson.dumps can write past its output buffer on nested arrays (CVE-2026-120506).
+PYSEC-2026-4406  2027-01-15
+
+# orjson.loads can reuse a cached object key when two keys share a hash, and so assign a
+# value to the wrong field (CVE-2026-111182).
+PYSEC-2026-4403  2027-01-15
+
+# orjson.loads reads freed memory when it is given a released memoryview
+# (CVE-2026-111189).
+PYSEC-2026-4405  2027-01-15
