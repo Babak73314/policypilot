@@ -39,10 +39,13 @@ No check needs an API key: models are replaced by the scripted fake. Python is 3
 
 ## Rules
 
-- The repository is public. Write no e-mail address, telephone number, postal address,
+- The repository is public. Write nothing that could be used to reach the owner or
+  anyone else outside GitHub: no e-mail address, telephone number, postal address,
   messaging or social handle, personal or company site, or meeting link, in any file,
-  commit message, branch name or pull request. The owner is named only as "Babak", and
-  only where a name is needed. Name no client, employer or other project.
+  commit message, branch name or pull request. The no-reply address in the
+  `Co-Authored-By` trailer of a commit made with Claude Code reaches nobody and stays.
+  The owner is named only as "Babak", and only where a name is needed. Name no client,
+  employer or other project.
 - Keep the honesty standard of the README: say separately what is built, what was run
   and what was not, with dates. Claim no production use, users or team.
 - No secret in any file, log or workflow. CI has no model key. Never call a paid model
@@ -63,10 +66,16 @@ No check needs an API key: models are replaced by the scripted fake. Python is 3
 A change to one of these needs the owner's review and the `human-approved` label, which
 only the owner adds. `factory/policy.yaml` is the list the gates use; this is a summary.
 
-- `apps/api/src/policypilot/domain/rating/`, `data/seed/` and
-  `apps/api/src/policypilot/seed/loader.py`: everything a premium is computed from.
-- `apps/api/tests/unit/rating/`, `apps/api/evals/`, `apps/api/tests/conftest.py`,
-  `apps/api/pyproject.toml`, `.github/`: the checks and their configuration.
+- `apps/api/src/policypilot/domain/rating/`, `data/seed/` and the
+  `apps/api/src/policypilot/seed/` package: everything a premium is computed from.
+- `services/quoting.py`, `services/catalog.py`, `i18n/formatting.py` and the web
+  app's quote card and money formatter: what picks a rate table, stores a quote and
+  shows an amount.
+- `apps/api/tests/unit/rating/`, `apps/api/evals/`, any `conftest.py`, `pytest.ini` or
+  `sitecustomize.py`, `apps/api/pyproject.toml`, the web lint, type and test
+  configuration, the smoke scripts and `.github/`: the checks and their configuration.
+- `apps/api/uv.lock`, the web `package.json` and its lock, `apps/api/pip-audit-ignore.txt`
+  and `scripts/audit_exceptions.py`: the dependencies and the audit's exceptions.
 - `.claude/`, `factory/`, `CLAUDE.md`: the agents, the gates and these rules.
 
 ## The agent factory

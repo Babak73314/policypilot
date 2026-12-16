@@ -137,10 +137,11 @@ The judge is never the only check for prices or citations; those are always dete
 There is no workflow that deploys.
 
 Two more workflows belong to the agent factory ([`factory/README.md`](../../factory/README.md)).
-Neither uses a secret or calls a model.
+Neither uses a configured secret or calls a model; each reads the pull request's labels
+and files with the job's own short-lived token.
 
 | Workflow | Job | Steps |
 |---|---|---|
 | `factory-gates.yml` | `factory-tests` | ruff, mypy and pytest for `factory/` (the gates, the hooks, the record tool, and format checks of the agent and workflow files) |
 | `factory-gates.yml` | `factory-gates` | On a pull request's merge commit: the scope gate, the risk gate and the price-difference gate, which prices a fixed grid of inputs with the engine of the base commit and of the head commit |
-| `factory-anchor.yml` | `factory-approval-reset`, `factory-anchor` | Run by `pull_request_target` from the base branch: a new push removes the `human-approved` label, and the scope and risk gates are repeated through the GitHub API without checking out the pull request |
+| `factory-anchor.yml` | `factory-approval-reset`, `factory-anchor` | Run by `pull_request_target` from the base branch, with the base branch's gate code: a new head commit withdraws a `human-approved` label that is older than it, and the scope and risk gates are repeated through the GitHub API without checking out the pull request |
