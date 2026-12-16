@@ -17,16 +17,17 @@ protected_branch: main
 max_returns: 2
 
 # The checks a pull request must show, finished and successful, before the record tool
-# will record a change as accepted. A check that is missing counts as not passed.
+# will record a change as accepted: each is one job of one workflow file of this
+# repository, `<file>/<job id>`. A check that is missing counts as not passed.
 required_checks:
-  - api
-  - web
-  - evals
-  - compose-smoke
-  - security
-  - factory-tests
-  - factory-gates
-  - factory-anchor
+  - ci.yml/api
+  - ci.yml/web
+  - ci.yml/evals
+  - ci.yml/compose-smoke
+  - ci.yml/security
+  - factory-gates.yml/factory-tests
+  - factory-gates.yml/factory-gates
+  - factory-anchor.yml/factory-anchor
 
 # Run records. A pull request may add one new run folder here, holding the five record
 # files. Editing or deleting a record that is already on the base branch is high risk,

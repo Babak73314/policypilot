@@ -510,7 +510,7 @@ def test_the_anchor_judges_by_the_base_policy_even_if_the_change_empties_it(
     answers = pull_request(files, labels=[], spec=None)
     answers["repos/owner/name/contents/factory/policy.yaml"] = (
         "version: 1\napproval_label: anything\nprotected_branch: main\nmax_returns: 2\n"
-        "required_checks:\n  - none\n"
+        "required_checks:\n  - none.yml/none\n"
         "records: factory/runs/\nhigh:\n  - path: nothing/\n    reason: Emptied.\n"
     )
     code, record = anchor(answers, small, tmp_path, monkeypatch, "synchronize")

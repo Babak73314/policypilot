@@ -12,6 +12,9 @@
 #
 # The price gate has to run the pull request's code, so it is in factory-gates.yml.
 name: Factory anchor
+# The run is listed for the base branch's commit, not for the pull request's head. Its
+# name ends with the head it judged, so that the record tool can find it.
+run-name: factory-anchor ${{ github.event.pull_request.head.sha }}
 
 on:
   pull_request_target:

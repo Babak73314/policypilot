@@ -169,7 +169,7 @@ def test_the_policy_lists_the_paths_the_owner_named() -> None:
         assert POLICY.high_risk_rule(path) is None, path
     assert POLICY.approval_label == "human-approved"
     assert POLICY.protected_branch == "main"
-    assert "factory-anchor" in POLICY.required_checks
+    assert "factory-anchor.yml/factory-anchor" in POLICY.required_checks
 
 
 @pytest.mark.parametrize(
@@ -225,7 +225,7 @@ def policy_text(
     label: str = "human-approved",
     branch: str = "main",
     returns: str = "2",
-    checks: str = "required_checks:\n  - api\n",
+    checks: str = "required_checks:\n  - ci.yml/api\n",
     records: str = "factory/runs/",
     high: str = "high:\n  - path: data/seed/\n    reason: Rates.\n",
     extra: str = "",
@@ -243,14 +243,14 @@ def test_a_change_can_add_rules_but_not_remove_them() -> None:
             label="anything",
             branch="other",
             returns="9",
-            checks="required_checks:\n  - web\n",
+            checks="required_checks:\n  - ci.yml/web\n",
             records="elsewhere/",
             high="high:\n  - path: docs/\n    reason: New.\n",
         )
     )
     merged = combine(base, head)
     assert [entry.path for entry in merged.high] == ["data/seed/", "docs/"]
-    assert merged.required_checks == ("api", "web")
+    assert merged.required_checks == ("ci.yml/api", "ci.yml/web")
     assert (merged.approval_label, merged.protected_branch) == ("human-approved", "main")
     assert (merged.max_returns, merged.records) == (2, "factory/runs/")
     assert combine(None, head) is head
@@ -271,7 +271,9 @@ def test_a_change_can_add_rules_but_not_remove_them() -> None:
         policy_text(returns="true"),
         policy_text(checks=""),
         policy_text(checks="required_checks: api\n"),
-        policy_text(checks="required_checks:\n  - api\n  - api\n"),
+        policy_text(checks="required_checks:\n  - ci.yml/api\n  - ci.yml/api\n"),
+        policy_text(checks="required_checks:\n  - api\n"),
+        policy_text(checks="required_checks:\n  - ci.yml/api; rm\n"),
         policy_text(label="approved/../../pulls"),
         policy_text(label="needs review"),
         policy_text(label="-x"),

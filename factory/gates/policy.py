@@ -13,6 +13,8 @@ POLICY_PATH = "factory/policy.yaml"
 # The label is put into an API address and the branch into a git revision.
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,49}")
 _BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
+# A required check is a job of one workflow file: `<file>.yml/<job id>`.
+_CHECK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml/[A-Za-z0-9_][A-Za-z0-9_-]*")
 _KEYS = {
     "version",
     "approval_label",
@@ -93,10 +95,12 @@ def parse_policy(text: str) -> Policy:
     if (
         not isinstance(checks, list)
         or not checks
-        or not all(isinstance(name, str) and name for name in checks)
+        or not all(isinstance(name, str) and _CHECK.fullmatch(name) for name in checks)
         or len(set(checks)) != len(checks)
     ):
-        raise PolicyError("'required_checks' must be a non-empty list of distinct check names")
+        raise PolicyError(
+            "'required_checks' must be a non-empty list of distinct '<workflow file>/<job>'"
+        )
     entries = document.get("high")
     if not isinstance(entries, list) or not entries:
         raise PolicyError("'high' must be a non-empty list")

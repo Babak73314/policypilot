@@ -8,6 +8,7 @@ the verifier, and the records the subagent hooks write.
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -48,8 +49,9 @@ PROMPTS = {
     ),
 }
 BUILD_AGAIN = (
-    "\nFindings to address: {records}{run}/verify.md (round {previous}) and "
-    "factory/.work/{run}/round-{previous}-gates.txt"
+    "\nFindings to address: {records}{run}/verify.md (round {previous}), "
+    "factory/.work/{run}/round-{previous}-gates.txt and "
+    "factory/.work/{run}/round-{previous}-return.md"
 )
 SPEC_AGAIN = "\nThe record tool refused the first spec: factory/.work/{run}/spec-refused.txt"
 
@@ -98,9 +100,16 @@ def active_run() -> dict[str, object] | None:
     return data if isinstance(data, dict) else {"run": None}
 
 
+def write_atomically(path: Path, text: str) -> None:
+    """Write a file so that a reader sees the old text or the new, never half of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f".{path.name}.partial")
+    partial.write_text(text, encoding="utf-8")
+    os.replace(partial, path)
+
+
 def write_active(marker: dict[str, object]) -> None:
-    WORK.mkdir(parents=True, exist_ok=True)
-    ACTIVE.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+    write_atomically(ACTIVE, json.dumps(marker, indent=2) + "\n")
 
 
 def clear_active() -> None:

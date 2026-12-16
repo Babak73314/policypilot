@@ -11,6 +11,11 @@ and applies them.
 - `judge_checks` reads a pull request's checks against the list the policy requires.
 - `validate_run` checks a committed `run.json`, including that an outcome it claims is
   carried by the evidence it holds.
+
+These rules check that a record is consistent. They cannot tell whether it is
+authentic: the hook records and the scratch files a verdict rests on are files on the
+same machine, kept from the agents by the guard, and a record can be written by hand.
+The checks GitHub runs, and the person who merges, do not depend on them.
 """
 
 from __future__ import annotations
@@ -18,17 +23,25 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
-from factory import state
+from factory import public, state
 from factory.gates.spec import RUN_ID
 
-SCHEMA = 2
+SCHEMA = 3
 AGENT_OF = state.STAGES
 DECISIONS = ("merge", "return", "escalate")
 VERDICTS = ("pass", "fail", "escalate")
 OUTCOMES = ("accepted", "escalated", "stopped")
 # A check the policy does not require may also be skipped or neutral; a required one may not.
 NOT_BLOCKING = ("success", "skipped", "neutral")
-WORKFLOW_APP = "github-actions"
+TOKEN_KEYS = (
+    "requests",
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "output_tokens",
+)
+# The run started from the protected branch as fetched from origin.
+FETCHED = "fetched"
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 _SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -77,20 +90,69 @@ def _gate_blockers(results: dict[str, object], *, for_return: bool) -> list[str]
     return blockers
 
 
-def merge_blockers(data: object, round_number: object, impl: object) -> list[str]:
+def checks_blockers(checks: object, required: Sequence[str]) -> list[str]:
+    """Why a recorded poll of the checks does not show every required check green.
+
+    Read from the individual results, not from the poll's summary flag."""
+    if not isinstance(checks, dict):
+        return ["No checks of the pull request were recorded for this round."]
+    problems: list[str] = []
+    results = {
+        str(item.get("name")): item.get("result")
+        for item in dicts(checks, "results")
+        if item.get("required") is True
+    }
+    if field(checks, "required") != list(required):
+        problems.append("The checks were read against another list of required checks.")
+    for name in required:
+        if results.get(name) != "success":
+            problems.append(f"The required check {name} did not succeed ({results.get(name)}).")
+    for key in ("missing", "pending", "failed"):
+        if field(checks, key):
+            problems.append(f"Checks {key}: {', '.join(map(str, field(checks, key)))}.")  # type: ignore[call-overload]
+    if checks.get("complete_list") is not True or checks.get("passed") is not True:
+        problems.append("The checks were not read completely, or were not all green.")
+    return problems
+
+
+def _models(data: object, stage: str, round_number: object) -> set[str]:
+    found: set[str] = set()
+    for entry in dicts(data, "stages"):
+        reported = entry.get("models_reported")
+        if (
+            entry.get("stage") == stage
+            and entry.get("round") == round_number
+            and isinstance(reported, list)
+        ):
+            found.update(model for model in reported if isinstance(model, str))
+    return found
+
+
+def merge_blockers(
+    data: object, round_number: object, impl: object, required: Sequence[str]
+) -> list[str]:
     """Why a round's evidence does not support accepting the implementation `impl`.
 
-    An empty list means: every gate passed on a low-risk change with no price difference,
-    the verifier's captured verdict is pass, the required checks are green, and all of
-    it was taken for this very implementation.
+    An empty list means: the run started from the fetched protected branch; every gate
+    passed on a low-risk change with no price difference; the verifier's verdict, which
+    the stage hook captured, is pass, from a model the builder did not use (where the
+    hooks reported models); every required check succeeded; and all of it was taken
+    for this very implementation.
     """
     gates, verify = latest(data, "gates", round_number), latest(data, "verify", round_number)
     checks = latest(data, "checks", round_number)
     blockers: list[str] = []
+    if field(data, "base_source") != FETCHED:
+        blockers.append(
+            "The run did not start from the protected branch as fetched from origin, so "
+            "its local evidence compares against another base."
+        )
     results = gates.get("gates") if gates else None
     if not isinstance(results, dict):
         blockers.append("There are no gate results for this round.")
     else:
+        if gates is not None and gates.get("passed") is not True:
+            blockers.append("The gate run as a whole did not pass.")
         for name in ("scope", "risk", "price"):
             status = field(results.get(name), "status")
             if status != "pass":
@@ -103,10 +165,12 @@ def merge_blockers(data: object, round_number: object, impl: object) -> list[str
         blockers.append(
             "The verifier's verdict was not captured by the stage hook, so it does not count."
         )
-    if checks is None or checks.get("passed") is not True:
+    shared = _models(data, "verify", round_number) & _models(data, "build", round_number)
+    if shared:
         blockers.append(
-            "The pull request's required checks are not all green, or have not finished."
+            f"The verifier ran on a model the builder also used ({', '.join(sorted(shared))})."
         )
+    blockers += checks_blockers(checks, required)
     if not isinstance(impl, str) or not impl:
         blockers.append("The implementation under decision could not be identified.")
     for what, entry in (("gate results", gates), ("verdict", verify), ("checks", checks)):
@@ -131,6 +195,10 @@ def return_blockers(data: object, round_number: object, max_returns: int) -> lis
             f"The verifier did not judge the change as passed or failed (verdict: {verdict}); "
             "a person looks at it."
         )
+    elif verify is not None and verify.get("eligible") is not True:
+        blockers.append(
+            "The verifier's verdict was not captured by the stage hook; a person looks at it."
+        )
     gates = latest(data, "gates", round_number)
     results = gates.get("gates") if gates else None
     if not isinstance(results, dict):
@@ -148,28 +216,30 @@ def decide(
     impl: object,
     max_returns: int,
     proposal_eligible: bool,
+    required: Sequence[str],
 ) -> tuple[str, list[str]]:
     """Hold the approver's proposal to the fixed rules; return what is recorded and why.
 
-    The rules can only make a decision more careful. A proposal to merge stands only
-    when `merge_blockers` finds nothing and the proposal itself was captured by the
-    stage hook. A proposal to return the change stands only while returns are left and
+    The rules can only make a decision more careful. A proposal to merge or to return
+    the change counts only when the stage hook captured it. `merge` then stands only
+    when `merge_blockers` finds nothing, and `return` only while returns are left and
     nothing calls for a person. Everything else is recorded as an escalation.
     """
     if proposed not in DECISIONS:
         return "escalate", ["The approver gave no decision the record tool could read."]
     if proposed == "escalate":
         return "escalate", []
-    if proposed == "return":
-        blockers = return_blockers(data, round_number, max_returns)
-        return ("escalate", blockers) if blockers else ("return", [])
-    blockers = merge_blockers(data, round_number, impl)
+    blockers = (
+        return_blockers(data, round_number, max_returns)
+        if proposed == "return"
+        else merge_blockers(data, round_number, impl, required)
+    )
     if not proposal_eligible:
         blockers.append(
-            "The approver's message was not captured by the stage hook, so its proposal "
-            "to merge does not count."
+            f"The approver's message was not captured by the stage hook, so its proposal "
+            f"to {proposed} does not count."
         )
-    return ("escalate", blockers) if blockers else ("merge", [])
+    return ("escalate", blockers) if blockers else (proposed, [])
 
 
 def pull_request_problem(
@@ -194,51 +264,75 @@ def pull_request_problem(
     return None
 
 
-def _started(item: dict[str, object]) -> tuple[str, int]:
+def _newest(item: dict[str, object]) -> tuple[str, int]:
+    """Order of check runs of one name: a run that has not started yet is the newest."""
     identity = item.get("id")
-    return str(item.get("started_at") or ""), identity if isinstance(identity, int) else 0
+    return str(item.get("started_at") or "~"), identity if isinstance(identity, int) else 0
 
 
 def judge_checks(
-    runs: Sequence[dict[str, object]], statuses: object, required: Sequence[str], *, complete: bool
+    required: Sequence[str],
+    jobs: dict[str, dict[str, object] | None],
+    runs: Sequence[dict[str, object]],
+    statuses: object,
+    *,
+    complete: bool,
 ) -> dict[str, object]:
     """Read one poll of a commit's checks against the list the policy requires.
 
-    Of several runs with one name, the one that started last counts (a label event
-    starts a job again). A required check must come from a workflow of this repository
-    and have ended in success. Any other check or commit status must not have failed.
+    `jobs` holds, for each required check (`<workflow file>/<job>`), the job of the
+    latest run of that workflow for this commit, as the Actions API lists it, or None
+    when there is none. A required check counts only as that job, ended in success: a
+    job of the same name in another workflow does not stand in for it. `runs` are all
+    check runs of the commit and `statuses` its combined status; any of them that
+    failed, and any that has not finished, keeps the checks from being green. Names
+    from the API are recorded with anything that must not be public removed.
     """
+    results: list[dict[str, object]] = []
+    missing: list[str] = []
+    pending: list[str] = []
+    failed: list[str] = []
+    for name in required:
+        job = jobs.get(name)
+        if job is None:
+            missing.append(name)
+            continue
+        finished = job.get("status") == "completed"
+        result = str(job.get("conclusion") if finished else job.get("status"))
+        results.append({"name": name, "result": result, "required": True})
+        if not finished:
+            pending.append(name)
+        elif result != "success":
+            failed.append(name)
     newest: dict[str, dict[str, object]] = {}
     for item in runs:
         held = newest.get(str(item.get("name")))
-        if held is None or _started(item) >= _started(held):
+        if held is None or _newest(item) >= _newest(held):
             newest[str(item.get("name"))] = item
-    results: list[dict[str, object]] = []
-    pending: list[str] = []
-    failed: list[str] = []
-    missing = [
-        name
-        for name in required
-        if name not in newest or field(newest[name].get("app"), "slug") != WORKFLOW_APP
-    ]
-    for name, item in sorted(newest.items()):
+    for raw, item in sorted(newest.items()):
+        name = public.redact(raw)
         finished = item.get("status") == "completed"
         result = str(item.get("conclusion") if finished else item.get("status"))
-        results.append({"name": name, "result": result, "required": name in required})
+        results.append({"name": name, "result": result, "required": False})
         if not finished:
             pending.append(name)
-        elif (result != "success") if name in required else (result not in NOT_BLOCKING):
+        elif result not in NOT_BLOCKING:
             failed.append(name)
     listed = field(statuses, "statuses")
-    for status in listed if isinstance(listed, list) else []:
-        context, state_now = str(field(status, "context")), str(field(status, "state"))
-        results.append({"name": f"status: {context}", "result": state_now, "required": False})
-        if state_now == "pending":
-            pending.append(context)
-        elif state_now != "success":
-            failed.append(context)
-    if not isinstance(statuses, dict):
-        failed.append("commit statuses (not readable)")
+    count = field(statuses, "total_count")
+    if not isinstance(listed, list) or not isinstance(count, int) or count != len(listed):
+        failed.append("commit statuses (not readable completely)")
+    else:
+        for status in listed:
+            context = public.redact(str(field(status, "context")))
+            state_now = str(field(status, "state"))
+            results.append({"name": f"status: {context}", "result": state_now, "required": False})
+            if state_now == "pending":
+                pending.append(context)
+            elif state_now != "success":
+                failed.append(context)
+        if listed and field(statuses, "state") != "success" and not (pending or failed):
+            failed.append(f"commit statuses ({field(statuses, 'state')})")
     finished = complete and not missing and not pending
     return {
         "finished": finished,
@@ -252,9 +346,55 @@ def judge_checks(
     }
 
 
-def validate_run(data: object) -> list[str]:
+def _stage_problems(stages: list[object]) -> list[str]:
+    problems: list[str] = []
+    seen: set[object] = set()
+    for index, stage in enumerate(stages):
+        where = f"stages[{index}]"
+        if not isinstance(stage, dict):
+            problems.append(f"{where} is not an object")
+            continue
+        if stage.get("stage") not in AGENT_OF or stage.get("agent") != AGENT_OF.get(stage["stage"]):
+            problems.append(f"{where}: unknown stage or agent")
+        for key in ("started_at", "ended_at"):
+            if not isinstance(stage.get(key), str) or not TIME.fullmatch(stage[key]):
+                problems.append(f"{where}: '{key}' is not a time the record tool wrote")
+        for key in ("stage_id", "time_source", "tokens_note", "cost_note"):
+            if not isinstance(stage.get(key), str) or not stage[key]:
+                problems.append(f"{where}: '{key}' is missing")
+        if stage.get("stage_id") in seen:
+            problems.append(f"{where}: its stage id is used twice")
+        seen.add(stage.get("stage_id"))
+        if stage.get("cost_usd") is not None:
+            problems.append(f"{where}: 'cost_usd' must stay empty; no tool reports it")
+        tokens = stage.get("tokens")
+        if tokens is not None and not (
+            isinstance(tokens, dict)
+            and tuple(sorted(tokens)) == tuple(sorted(TOKEN_KEYS))
+            and all(
+                isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in tokens.values()
+            )
+        ):
+            problems.append(f"{where}: 'tokens' must be empty or the five counts")
+    return problems
+
+
+def _captured(data: dict[str, object], entry: dict[str, object], stage: str) -> bool:
+    """Whether an entry rests on a result the stage hook captured for that very stage."""
+    return any(
+        item.get("stage") == stage
+        and item.get("stage_id") == entry.get("stage_id")
+        and item.get("round") == entry.get("round")
+        and isinstance(item.get("result_sha256"), str)
+        and item.get("result_sha256") == entry.get("result_sha256")
+        for item in dicts(data, "stages")
+    )
+
+
+def validate_run(data: object, required: Sequence[str] | None = None) -> list[str]:
     """Problems with a `run.json`; an empty list means it is well-formed and that what
-    it claims as its outcome is carried by what it holds."""
+    it claims as its outcome is carried by what it holds. With `required`, the checks
+    are read against that list of required checks."""
     if not isinstance(data, dict):
         return ["the record is not an object"]
     problems: list[str] = []
@@ -271,7 +411,7 @@ def validate_run(data: object) -> list[str]:
     run = data.get("run")
     if not isinstance(run, str) or not RUN_ID.fullmatch(run):
         problems.append("'run' is not a run id")
-    for key in ("branch", "intent_sha256"):
+    for key in ("branch", "intent_sha256", "base_source"):
         expect(key, (str,))
     expect("risk", (str,), optional=True)
     for key in ("rounds", "returns"):
@@ -291,32 +431,8 @@ def validate_run(data: object) -> list[str]:
         problems.append(f"'outcome' must be one of {', '.join(OUTCOMES)} or empty")
     if data.get("ended_at") is not None and outcome is None:
         problems.append("the run has ended without an outcome")
-
     stages = data.get("stages")
-    for index, stage in enumerate(stages if isinstance(stages, list) else []):
-        where = f"stages[{index}]"
-        if not isinstance(stage, dict):
-            problems.append(f"{where} is not an object")
-            continue
-        if stage.get("stage") not in AGENT_OF or stage.get("agent") != AGENT_OF.get(stage["stage"]):
-            problems.append(f"{where}: unknown stage or agent")
-        for key in ("started_at", "ended_at"):
-            if not isinstance(stage.get(key), str) or not TIME.fullmatch(stage[key]):
-                problems.append(f"{where}: '{key}' is not a time the record tool wrote")
-        for key in ("stage_id", "time_source", "tokens_note", "cost_note"):
-            if not isinstance(stage.get(key), str) or not stage[key]:
-                problems.append(f"{where}: '{key}' is missing")
-        if stage.get("cost_usd") is not None:
-            problems.append(f"{where}: 'cost_usd' must stay empty; no tool reports it")
-        tokens = stage.get("tokens")
-        if tokens is not None and not (
-            isinstance(tokens, dict)
-            and tokens
-            and all(
-                isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in tokens.values()
-            )
-        ):
-            problems.append(f"{where}: 'tokens' must be empty or whole numbers")
+    problems += _stage_problems(stages if isinstance(stages, list) else [])
     if problems:
         return problems
 
@@ -334,21 +450,48 @@ def validate_run(data: object) -> list[str]:
         for entry in decisions[:-1]
     ):
         problems.append("a decision was recorded after a final decision")
+    for entry in decisions:
+        if entry.get("recorded") in ("merge", "return") and not _captured(data, entry, "approve"):
+            problems.append(
+                f"the {entry.get('recorded')} of round {entry.get('round')} does not rest on "
+                "a proposal the stage hook captured"
+            )
+    for entry in dicts(data, "verify"):
+        if entry.get("eligible") is True and not _captured(data, entry, "verify"):
+            problems.append(
+                f"the verdict of round {entry.get('round')} is marked as captured, but no "
+                "verify stage holds it"
+            )
     last = decisions[-1] if decisions else None
     if outcome == "accepted":
         if (
             last is None
             or last.get("recorded") != "merge"
+            or last.get("proposed") != "merge"
             or last.get("proposal_eligible") is not True
+            or last.get("withdrawn_at")
         ):
             problems.append("an accepted run ends with a 'merge' that the stage hook captured")
         else:
+            needed = (
+                required
+                if required is not None
+                else field(latest(data, "checks", last.get("round")), "required")
+            )
             problems += [
                 f"accepted, but: {blocker}"
-                for blocker in merge_blockers(data, last.get("round"), last.get("impl"))
+                for blocker in merge_blockers(
+                    data,
+                    last.get("round"),
+                    last.get("impl"),
+                    list(needed or []),  # type: ignore[call-overload]
+                )
             ]
             reviewed = data.get("reviewed")
-            if field(reviewed, "impl") != last.get("impl") or not field(reviewed, "commit"):
+            if field(reviewed, "impl") != last.get("impl") or not (
+                isinstance(field(reviewed, "commit"), str)
+                and _SHA.fullmatch(str(field(reviewed, "commit")))
+            ):
                 problems.append("an accepted run names the commit and implementation it reviewed")
         staged = {stage.get("stage") for stage in dicts(data, "stages")}
         if missing := sorted(set(AGENT_OF) - staged):
@@ -360,4 +503,11 @@ def validate_run(data: object) -> list[str]:
             problems.append("an accepted run has a pull request")
     elif outcome == "escalated" and (last is None or last.get("recorded") != "escalate"):
         problems.append("an escalated run ends with a recorded 'escalate'")
+    elif (
+        outcome == "stopped"
+        and last is not None
+        and last.get("recorded") == "merge"
+        and not last.get("withdrawn_at")
+    ):
+        problems.append("a stopped run withdraws the merge it had recorded")
     return problems

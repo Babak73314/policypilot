@@ -129,13 +129,15 @@ def test_every_stage_has_a_fixed_prompt_that_names_only_files() -> None:
         prompt = state.prompt(stage, run, 2, POLICY.records)
         assert run in prompt
         lines = prompt.splitlines()
-        assert all(re.fullmatch(r"[A-Za-z ]+: [A-Za-z0-9/._() -]+", line) for line in lines[1:]), (
+        assert all(re.fullmatch(r"[A-Za-z ]+: [A-Za-z0-9/._(), -]+", line) for line in lines[1:]), (
             prompt
         )
     verify = state.prompt("verify", run, 2, POLICY.records).splitlines()
     assert [line.split(":")[0] for line in verify[1:]] == ["Spec", "Diff"]
     assert "spec-refused.txt" in state.prompt("spec", run, 1, POLICY.records, again=True)
-    assert "verify.md (round 1)" in state.prompt("build", run, 2, POLICY.records)
+    again = state.prompt("build", run, 2, POLICY.records)
+    assert "verify.md (round 1)" in again
+    assert "round-1-return.md" in again
 
 
 # --------------------------------------------------------------------------- settings
@@ -192,7 +194,12 @@ def test_the_anchor_never_touches_the_pull_requests_code_or_text() -> None:
     workflow = yaml.safe_load(ANCHOR)
     assert list(workflow[True]) == ["pull_request_target"]
     assert workflow["permissions"] == {}
-    body = uncommented(ANCHOR)
+    # The run name carries the head commit id it judged, which GitHub sets and which is
+    # never text a person wrote; it is a display name, not a command.
+    assert workflow["run-name"] == "factory-anchor ${{ github.event.pull_request.head.sha }}"
+    body = "\n".join(
+        line for line in uncommented(ANCHOR).split("\n") if not line.startswith("run-name:")
+    )
     for forbidden in (
         "head.ref", "head_ref", "head.sha", "pull_request.title", "pull_request.body",
         "refs/pull", "secrets.", "ref:", "uv sync", "pip install", "npm ",
@@ -284,10 +291,16 @@ def test_every_literal_high_risk_entry_names_something_that_exists() -> None:
 
 
 def test_the_required_checks_are_jobs_that_exist() -> None:
-    jobs: set[str] = set()
-    for workflow in (REPO / ".github/workflows").glob("*.yml"):
-        jobs |= set(yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"])
-    assert set(POLICY.required_checks) <= jobs, set(POLICY.required_checks) - jobs
+    """Each required check names a job of a workflow file, and the job keeps its id as
+    its name (a `name:` would change what the API calls it)."""
+    for check in POLICY.required_checks:
+        workflow, job = check.split("/", 1)
+        jobs = yaml.safe_load((REPO / ".github/workflows" / workflow).read_text(encoding="utf-8"))[
+            "jobs"
+        ]
+        assert job in jobs, check
+        assert "name" not in jobs[job], check
+        assert "strategy" not in jobs[job], check
 
 
 def test_the_factorys_own_files_hold_nothing_that_must_not_be_public() -> None:

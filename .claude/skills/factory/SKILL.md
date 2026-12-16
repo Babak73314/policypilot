@@ -41,7 +41,8 @@ exactly the prompt the tool prints, and report truthfully.
    `python3 factory/bin/run_record.py new --slug <slug>`. The last line it prints is
    the run id. The tool has fetched the protected branch, created the branch
    `factory/<run>` from it and committed the intent. Exit code 5 means the intent holds
-   something that must not be in a public repository: report that and stop.
+   something that must not be in a public repository: report that and stop. Do not pass
+   `--start` or `--no-fetch`: a run started that way is recorded but never accepted.
 
 2. **Spec.** Run `... begin spec`, start the `spec-writer` agent with the printed
    prompt, then run `... end spec` and `... check-spec`.
@@ -73,14 +74,17 @@ exactly the prompt the tool prints, and report truthfully.
 
 6. **Publish and wait.** Run `... publish` (it commits the records, pushes the branch,
    and opens the pull request or checks the one it opened), then `... checks`. It waits
-   up to 45 minutes for the checks the policy requires on the pull request's head, and
-   records them.
+   up to 45 minutes for the jobs the policy requires on the pull request's head, and
+   records them. Publishing again makes the checks read before it count for nothing, so
+   run `... checks` after every `... publish`.
 
 7. **Decide.** Run `... begin approve`, start the `approver` agent with the printed
    prompt, then run `... end approve` and `... record-decision` (standard input as in
    step 5). The tool holds the approver's proposal to fixed rules and prints what it
    recorded.
    - `return`: run `... commit "decision"` and go back to step 3 for the next round.
+     The next build prompt points the builder at the approver's reasons and at the
+     checks that failed.
    - `merge` or `escalate`: run `... finish`. It checks the outcome once more against
      what is committed, commits the final record and pushes it. If it says the record
      did not reach origin, run `... finish` again.
@@ -97,4 +101,6 @@ exactly the prompt the tool prints, and report truthfully.
 When the tool refuses a step, do what its message says. If that is not possible, run
 `... escalate stage-failed` and `... finish`, and report the tool's message word for
 word. `python3 factory/bin/run_record.py status` shows where an interrupted run stands,
-and `... abort` closes a run that cannot continue.
+and `... abort` closes a run that cannot continue (it also removes a marker that cannot
+be read). While `factory/STOP` exists the guard denies every command, so a person runs
+`abort` in a terminal outside Claude Code.

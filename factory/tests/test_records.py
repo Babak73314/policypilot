@@ -45,8 +45,8 @@ print(json.dumps(store[key]).replace("@HEAD", head))
 '''
 
 
-def green(names: tuple[str, ...] = REQUIRED, **changed: object) -> list[dict[str, object]]:
-    """Check runs as GitHub lists them when every named workflow job succeeded."""
+def green(names: tuple[str, ...] = ("lint",), **changed: object) -> list[dict[str, object]]:
+    """Check runs as GitHub lists them on a commit, here for checks nobody requires."""
     return [
         {
             "id": index,
@@ -54,14 +54,63 @@ def green(names: tuple[str, ...] = REQUIRED, **changed: object) -> list[dict[str
             "status": "completed",
             "conclusion": "success",
             "started_at": "2026-12-01T09:00:00Z",
-            "app": {"slug": "github-actions"},
             **changed,
         }
         for index, name in enumerate(names, 1)
     ]
 
 
-def transcript(path: Path, *, usage: object = "complete", extra: str = "") -> Path:
+def actions(jobs: dict[str, str | None] | None = None) -> dict[str, object]:
+    """The Actions API's answers for the required checks: for each `<workflow>/<job>`,
+    the latest run of that workflow for the head and its job, ended with the given
+    conclusion (None: not finished; a check left out: no run at all). The anchor's
+    workflow is found by its run name, as `pull_request_target` runs are."""
+    given = dict.fromkeys(REQUIRED, "success") if jobs is None else jobs
+    answers: dict[str, object] = {}
+    by_workflow: dict[str, list[tuple[str, str | None]]] = {}
+    for check, conclusion in given.items():
+        workflow, job = check.split("/", 1)
+        by_workflow.setdefault(workflow, []).append((job, conclusion))
+    for workflow in {check.split("/", 1)[0] for check in REQUIRED}:
+        target = workflow == "factory-anchor.yml"
+        by_head = (
+            f"GET repos/owner/name/actions/workflows/{workflow}/runs?head_sha=@HEAD&per_page=100"
+        )
+        by_event = (
+            f"GET repos/owner/name/actions/workflows/{workflow}/runs"
+            "?event=pull_request_target&per_page=100"
+        )
+        answers[by_head] = {"workflow_runs": []}
+        answers[by_event] = {"workflow_runs": []}
+        if workflow not in by_workflow:
+            continue
+        run_id = 100 + sorted({c.split("/", 1)[0] for c in REQUIRED}).index(workflow)
+        listed = {
+            "id": run_id,
+            "path": f".github/workflows/{workflow}",
+            "head_sha": "b" * 40 if target else "@HEAD",
+            "display_title": "factory-anchor @HEAD" if target else "a commit",
+            "event": "pull_request_target" if target else "pull_request",
+            "run_number": 1,
+            "run_attempt": 1,
+        }
+        answers[by_event if target else by_head] = {"workflow_runs": [listed]}
+        answers[f"GET repos/owner/name/actions/runs/{run_id}/jobs?per_page=100"] = {
+            "jobs": [
+                {
+                    "name": job,
+                    "status": "completed" if conclusion else "in_progress",
+                    "conclusion": conclusion,
+                }
+                for job, conclusion in by_workflow[workflow]
+            ]
+        }
+    return answers
+
+
+def transcript(
+    path: Path, *, usage: object = "complete", extra: str = "", model: str = "model-a"
+) -> Path:
     """A transcript in the layout Claude Code wrote on 15 December 2026: one line per
     content block, each repeating the request's message id and usage."""
     counts = {
@@ -73,13 +122,13 @@ def transcript(path: Path, *, usage: object = "complete", extra: str = "") -> Pa
     first = counts if usage == "complete" else usage
     lines = [
         {"type": "user", "message": {"role": "user", "content": "go"}},
-        {"type": "assistant", "message": {"id": "msg_1", "model": "model-a", "usage": first}},
-        {"type": "assistant", "message": {"id": "msg_1", "model": "model-a", "usage": first}},
+        {"type": "assistant", "message": {"id": "msg_1", "model": model, "usage": first}},
+        {"type": "assistant", "message": {"id": "msg_1", "model": model, "usage": first}},
         {
             "type": "assistant",
             "message": {
                 "id": "msg_2",
-                "model": "model-a",
+                "model": model,
                 "usage": {**counts, "output_tokens": 60},
             },
         },
@@ -166,7 +215,9 @@ class Factory:
             agent,
             agent_id,
             last_assistant_message=message,
-            agent_transcript_path=str(transcript(self.tmp / f"{agent_id}.jsonl")),
+            agent_transcript_path=str(
+                transcript(self.tmp / f"{agent_id}.jsonl", model=f"model-of-{agent}")
+            ),
         )
 
     def stage(self, name: str, message: str = "done", *, hooked: bool = True) -> str:
@@ -215,7 +266,13 @@ class Factory:
         self.tool("commit", "gates and verification")
         return out
 
-    def github(self, *, checks: list[dict[str, object]] | None = None, **pull: object) -> None:
+    def github(
+        self,
+        *,
+        checks: list[dict[str, object]] | None = None,
+        jobs: dict[str, str | None] | None = None,
+        **pull: object,
+    ) -> None:
         branch = f"factory/{self.run}"
         found: dict[str, object] = {
             "number": 7,
@@ -241,12 +298,18 @@ class Factory:
                         "total_count": 0,
                         "statuses": [],
                     },
+                    **actions(jobs),
                 }
             )
         )
 
-    def publish(self, *, checks: list[dict[str, object]] | None = None) -> str:
-        self.github(checks=checks)
+    def publish(
+        self,
+        *,
+        checks: list[dict[str, object]] | None = None,
+        jobs: dict[str, str | None] | None = None,
+    ) -> str:
+        self.github(checks=checks, jobs=jobs)
         self.tool("publish")
         return self.tool("checks", "--wait", "0")
 
@@ -343,8 +406,11 @@ def test_a_run_in_the_skills_own_order_ends_accepted(tree: Path, tmp_path: Path)
     )
     assert git(tree, "rev-parse", "HEAD") == git(factory.origin, "rev-parse", f"factory/{run}")
     impls = {
-        entry["impl"] for key in ("gates", "verify", "checks", "decisions") for entry in data[key]
-    }  # type: ignore[union-attr,index]
+        entry["impl"]
+        for key in ("gates", "verify", "checks", "decisions")
+        for entry in data[key]  # type: ignore[union-attr,index]
+        if "error" not in entry
+    }
     assert impls == {data["reviewed"]["impl"]}  # type: ignore[index]
 
     build = next(item for item in data["stages"] if item["stage"] == "build")  # type: ignore[union-attr]
@@ -356,7 +422,7 @@ def test_a_run_in_the_skills_own_order_ends_accepted(tree: Path, tmp_path: Path)
         "cache_read_input_tokens": 40,
         "output_tokens": 100,
     }
-    assert build["models_reported"] == ["model-a"]
+    assert build["models_reported"] == ["model-of-builder"]
     assert build["cost_usd"] is None
     assert "estimate" in build["cost_note"]
     unhooked = next(item for item in data["stages"] if item["stage"] == "spec")  # type: ignore[union-attr]
@@ -461,7 +527,9 @@ def test_only_one_agent_that_ran_inside_the_stage_is_its_result(factory: Factory
     factory.tool("end", "verify")
     factory.agent_stops("verifier", late, PASS)
     stage = factory.record()["stages"][-1]  # type: ignore[index]
-    assert (stage["agents_captured"], stage["result"]) == (0, "no hook record of this stage")
+    assert stage["agents_captured"] == 2
+    assert "none is taken as its result" in stage["result"]
+    assert stage["tokens"] is None, "an agent that did not stop inside the stage is not counted"
     assert "does not count" in factory.tool("record-verify", stdin=PASS)
     assert factory.record()["verify"][-1]["eligible"] is False  # type: ignore[index]
 
@@ -484,40 +552,83 @@ def test_two_agents_in_one_stage_leave_no_result(factory: Factory) -> None:
 # --------------------------------------------------------------------------- the checks
 
 
-def test_the_checks_count_only_as_the_required_ones_on_the_pull_requests_head(
+def test_the_checks_count_only_as_the_required_jobs_on_the_pull_requests_head(
     factory: Factory,
 ) -> None:
     factory.start()
     factory.spec()
     factory.build()
     factory.tool("gates")
+    assert "record the verifier's verdict first" in factory.tool("publish", expect=1)
     factory.verify()
     assert "no pull request yet" in factory.tool("checks", "--wait", "0", expect=1)
 
-    # The review's case: one unrelated, skipped check.
-    out = factory.publish(checks=green(("unrelated",), conclusion="skipped"))
+    # The review's case: one unrelated, skipped check, and none of the required jobs.
+    out = factory.publish(checks=green(("unrelated",), conclusion="skipped"), jobs={})
     assert "checks: not all green, or not finished" in out
     assert "missing: " + ", ".join(REQUIRED) in out
     assert factory.record()["checks"][-1]["passed"] is False  # type: ignore[index]
 
-    # A list GitHub cut short is not a finished list.
+    # A required job that failed, and one that has not finished.
+    factory.github(jobs={**dict.fromkeys(REQUIRED, "success"), REQUIRED[0]: "failure"})
+    assert f"failed: {REQUIRED[0]}" in factory.tool("checks", "--wait", "0")
+    factory.github(jobs={**dict.fromkeys(REQUIRED, "success"), REQUIRED[-1]: None})
+    assert f"pending: {REQUIRED[-1]}" in factory.tool("checks", "--wait", "0")
+
+    # A list GitHub cut short, or one that repeats a run, is not a finished list.
+    factory.github()
     store = json.loads(factory.store.read_text())
     key = "GET repos/owner/name/commits/@HEAD/check-runs?per_page=100&page=1"
-    store[key] = {"total_count": 101, "check_runs": green()}
-    factory.store.write_text(json.dumps(store))
-    assert "not all green, or not finished" in factory.tool("checks", "--wait", "0")
-    assert factory.record()["checks"][-1]["complete_list"] is False  # type: ignore[index]
+    for listed in (
+        {"total_count": 101, "check_runs": green()},
+        {"total_count": 2, "check_runs": green() * 2},
+    ):
+        store[key] = listed
+        factory.store.write_text(json.dumps(store))
+        assert "not all green, or not finished" in factory.tool("checks", "--wait", "0")
+        assert factory.record()["checks"][-1]["complete_list"] is False  # type: ignore[index]
 
-    # The pull request moved on: its head is no longer the local commit.
+    # The pull request moved on: its head is no longer the local commit. The refusal is
+    # recorded, so an earlier green poll does not stand in for this one.
+    factory.github()
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
     factory.github(
         head={"ref": f"factory/{factory.run}", "sha": "c" * 40, "repo": {"full_name": "owner/name"}}
     )
     assert "not at the local commit" in factory.tool("checks", "--wait", "0", expect=1)
+    assert factory.record()["checks"][-1]["passed"] is False  # type: ignore[index]
 
     factory.github()
     assert "checks: all green" in factory.tool("checks", "--wait", "0")
     write(factory.tree, "docs/not-committed.md", "x\n")
     assert "uncommitted work" in factory.tool("checks", "--wait", "0", expect=1)
+
+
+def test_publishing_again_makes_the_earlier_checks_count_for_nothing(factory: Factory) -> None:
+    """The review's case: checks read once, then the run published again and decided
+    without reading them again."""
+    factory.up_to_the_decision()
+    factory.tool("publish")
+    assert factory.record()["checks"][-1]["error"] == "published again"  # type: ignore[index]
+    out = factory.decide()
+    assert "decision recorded: escalate (proposed: merge)" in out
+
+
+def test_a_recorded_summary_flag_does_not_make_the_checks_green(factory: Factory) -> None:
+    """The review's case: `passed` set to true by hand on a poll that lists the required
+    checks as missing."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.publish(jobs={})
+    data = factory.record()
+    data["checks"][-1]["passed"] = True  # type: ignore[index]
+    (factory.folder / "run.json").write_text(json.dumps(data, indent=2) + "\n")
+    out = factory.decide()
+    assert "decision recorded: escalate (proposed: merge)" in out
+    assert "Checks missing" in (factory.folder / "decision.md").read_text()
 
 
 # --------------------------------------------------------------------------- final is final
@@ -709,7 +820,7 @@ def test_finish_keeps_the_run_open_until_the_final_record_reached_origin(factory
     factory.decide()
     factory.connect(factory.tmp / "nowhere.git")
     out = factory.tool("finish", expect=1)
-    assert "did not reach origin" in out
+    assert "origin could not be asked" in out
     assert (factory.tree / "factory/.work/active.json").exists()
     factory.connect()
     out = factory.tool("finish")
@@ -785,7 +896,7 @@ def test_the_intent_file_is_an_ordinary_file_of_the_repository(factory: Factory)
         ".git/config",
     ):
         out = factory.tool("new", "--slug", "x", "--intent-file", path, expect=1)
-        assert "must be an ordinary file of this repository" in out, path
+        assert "must be an ordinary file that git tracks" in out, path
     write(tree, "docs/intent.md", "Add a note to the docs.\n")
     git(tree, "add", "docs/intent.md")
     git(tree, "commit", "--quiet", "-m", "an intent")
@@ -892,10 +1003,54 @@ def test_the_stage_hook_ignores_other_agents_and_idle_time(factory: Factory) -> 
     run = factory.start()
     factory.hook("SubagentStart", "Explore", "a2")
     factory.hook("SubagentStart", "factory:builder", "../../a3")
-    files = sorted(path.name for path in (factory.tree / f"factory/.work/{run}/agents").iterdir())
-    assert files == ["______a3.json"]
-    entry = json.loads((factory.tree / f"factory/.work/{run}/agents/______a3.json").read_text())
+    (only,) = (factory.tree / f"factory/.work/{run}/agents").iterdir()
+    assert only.name.endswith(".json")
+    assert ".." not in only.name
+    entry = json.loads(only.read_text())
+    assert entry["agent_id"] == "______a3"
     assert entry["stage_id"] is None, "no build stage was begun, so the agent belongs to none"
+
+
+def test_a_resumed_agent_does_not_bring_its_old_result_into_a_stage(factory: Factory) -> None:
+    """The review's case: an agent id that stopped earlier is started again, inside the
+    verify stage, and has not stopped when the stage ends."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.tool("begin", "verify")
+    agent = factory.agent_starts("verifier")
+    factory.agent_stops("verifier", agent, PASS)
+    factory.hook("SubagentStart", "verifier", agent)
+    factory.tool("end", "verify")
+    stage = factory.record()["stages"][-1]  # type: ignore[index]
+    assert "result_sha256" not in stage
+    assert "none is taken as its result" in stage["result"]
+
+
+def test_a_result_file_written_after_the_stage_is_not_a_captured_verdict(factory: Factory) -> None:
+    """The review's case: a stage ended with no agent, and its message file written by
+    hand afterwards."""
+    run = factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.tool("begin", "verify")
+    factory.tool("end", "verify")
+    stage = factory.record()["stages"][-1]  # type: ignore[index]
+    (factory.tree / f"factory/.work/{run}/{stage['stage_id']}.message").write_text(PASS)
+    assert "does not count" in factory.tool("record-verify", stdin=PASS)
+
+
+def test_a_captured_result_changed_after_the_stage_ended_is_refused(factory: Factory) -> None:
+    run = factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.stage("verify", "VERDICT: fail\n\nNo.")
+    stage = factory.record()["stages"][-1]  # type: ignore[index]
+    (factory.tree / f"factory/.work/{run}/{stage['stage_id']}.message").write_text(PASS)
+    assert "changed after the stage ended" in factory.tool("record-verify", expect=1)
 
 
 def usage_of(factory: Factory, tmp_path: Path, **layout: object) -> dict[str, object]:
@@ -938,6 +1093,46 @@ def test_token_counts_are_a_total_of_complete_usage_or_nothing(
             }
         },
         {"extra": "not json\n"},
+        # The review's cases: an assistant line without a message, or with an empty id,
+        # and one request id that reports two models.
+        {"extra": json.dumps({"type": "assistant", "message": None}) + "\n"},
+        {"extra": json.dumps({"type": "assistant"}) + "\n"},
+        {
+            "extra": json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "",
+                        "model": "model-a",
+                        "usage": {
+                            "input_tokens": 1,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "output_tokens": 1,
+                        },
+                    },
+                }
+            )
+            + "\n"
+        },
+        {
+            "extra": json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_2",
+                        "model": "model-b",
+                        "usage": {
+                            "input_tokens": 3,
+                            "cache_creation_input_tokens": 100,
+                            "cache_read_input_tokens": 20,
+                            "output_tokens": 60,
+                        },
+                    },
+                }
+            )
+            + "\n"
+        },
         {
             "extra": json.dumps(
                 {
@@ -1006,3 +1201,142 @@ def test_validate_checks_the_folder_and_the_intent_behind_a_record(factory: Fact
     git(factory.tree, "checkout", "--", str(intent))
     write(factory.tree, f"factory/runs/{factory.run}/extra.py", "x = 1\n")
     assert "extra.py does not belong in a run folder" in factory.tool("validate", expect=1)
+
+
+# --------------------------------------------------------------------------- the second review
+
+
+@pytest.mark.parametrize("name", ["spec.md", "intent.md"])
+def test_the_spec_or_the_intent_changed_after_the_decision_withdraws_it(
+    factory: Factory, name: str
+) -> None:
+    """The review's case: the spec rewritten after `merge`, so that the change is out of
+    its scope. The digest covers the intent and the spec, not only the work."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "already has its outcome" in factory.tool("commit", "late", expect=1)
+    target = factory.folder / name
+    target.write_text(target.read_text() + "\nChanged after the decision.\n")
+    git(factory.tree, "commit", "--quiet", "-am", "change the contract")
+    assert "closed: escalated" in factory.tool("finish")
+    assert "spec changed after the decision" in (factory.folder / "decision.md").read_text()
+
+
+def test_abort_after_a_merge_withdraws_it(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    factory.decide()
+    assert "closed: stopped" in factory.tool("abort")
+    data = factory.record()
+    assert data["outcome"] == "stopped"
+    assert data["decisions"][-1]["withdrawn_at"]  # type: ignore[index]
+    assert validate_run(data) == []
+
+
+def test_a_run_from_another_base_is_never_accepted(factory: Factory) -> None:
+    """The review's case: `new --start HEAD` from a commit that already held a change to
+    a protected file, so that the local gates compared against it."""
+    factory.work("CLAUDE.md", "Changed before the run.\n")
+    factory.run = (
+        factory.tool("new", "--slug", "x", "--start", "HEAD", "--no-fetch", stdin="Add a note.\n")
+        .strip()
+        .splitlines()[-1]
+    )
+    assert factory.record()["base_source"] != "fetched"
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.publish()
+    assert "escalate (proposed: merge)" in factory.decide()
+    assert "did not start from the protected branch" in (factory.folder / "decision.md").read_text()
+
+
+def test_publishing_refuses_a_remote_that_pushes_elsewhere(factory: Factory) -> None:
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.github()
+    other = factory.tmp / "elsewhere.git"
+    subprocess.run(["git", "init", "--quiet", "--bare", str(other)], check=True)
+    git(factory.tree, "config", "remote.origin.pushurl", str(other))
+    assert "pushes to another place" in factory.tool("publish", expect=1)
+    assert git(other, "branch", "--list") == ""
+
+
+def test_publication_is_remembered_even_when_the_pull_request_could_not_be_found(
+    factory: Factory,
+) -> None:
+    """The review's case: the push arrived, finding the pull request failed, and the run
+    was later reported as never published."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.store.write_text("{}")
+    factory.tool("publish", expect=1)
+    assert factory.record()["published"]["head"] == git(factory.tree, "rev-parse", "HEAD")  # type: ignore[index]
+    factory.tool("escalate", "stage-failed")
+    assert "the final record was pushed" in factory.tool("finish")
+
+
+def test_an_unreadable_marker_is_removed_by_abort(factory: Factory) -> None:
+    factory.start()
+    (factory.tree / "factory/.work/active.json").write_text("{trunc")
+    assert "still active" in factory.tool("preflight", expect=1)
+    assert "cannot be read" in factory.tool("finish", expect=1)
+    assert "it was removed" in factory.tool("abort")
+    assert "ok" in factory.tool(
+        "preflight", expect=1 if git(factory.tree, "status", "--porcelain") else 0
+    )
+
+
+def test_the_staged_text_is_scanned_not_only_the_working_file(factory: Factory) -> None:
+    """The review's case: git stores a file in another encoding than the working tree
+    holds, so a scan of the working file misses what is committed."""
+    write(factory.tree, "factory/runs/.gitattributes", "spec.md working-tree-encoding=UTF-16LE\n")
+    git(factory.tree, "add", "factory/runs/.gitattributes")
+    git(factory.tree, "commit", "--quiet", "-m", "an encoding")
+    git(factory.tree, "push", "--quiet", "origin", "main")
+    run = factory.start()
+    spec = factory.tree / f"factory/runs/{run}/spec.md"
+    text = spec_text(run, ["docs/"]) + "\nContact: someone" + "@" + "mail.invalid\n"
+    spec.write_bytes(text.encode("utf-16-le"))
+    out = factory.tool("commit", "add the spec", expect=records.EXIT_PUBLIC)
+    assert "spec.md: an e-mail address" in out
+    assert git(factory.tree, "diff", "--cached", "--name-only") == ""
+
+
+def test_a_return_tells_the_next_builder_why(factory: Factory) -> None:
+    """The review's case: the change was returned for a failing check, which neither
+    verify.md nor the gate report mentions."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.publish(jobs={**dict.fromkeys(REQUIRED, "success"), REQUIRED[0]: "failure"})
+    factory.decide("DECISION: return\n\nThe api job fails; fix the import.")
+    notes = (factory.tree / f"factory/.work/{factory.run}/round-1-return.md").read_text()
+    assert "fix the import" in notes
+    assert f"{REQUIRED[0]}: failure" in notes
+    factory.tool("commit", "decision")
+    assert f"factory/.work/{factory.run}/round-1-return.md" in factory.tool("begin", "build")
+
+
+def test_a_return_interrupted_before_the_marker_moved_is_finished_by_the_next_command(
+    factory: Factory,
+) -> None:
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify("VERDICT: fail\n\nThe note has no title.")
+    factory.publish()
+    factory.decide("DECISION: return")
+    marker = factory.tree / "factory/.work/active.json"
+    data = json.loads(marker.read_text())
+    marker.write_text(json.dumps({**data, "round": 1}))
+    assert "round 2" in factory.tool("begin", "build")

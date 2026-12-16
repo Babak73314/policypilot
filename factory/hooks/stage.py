@@ -20,6 +20,7 @@ This hook only records. It never blocks anything and always exits with code 0.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -63,8 +64,11 @@ def read_usage(transcript: Path) -> dict[str, object]:
             except ValueError:
                 unreadable += 1
                 continue
-            message = entry.get("message") if isinstance(entry, dict) else None
-            if not isinstance(message, dict) or entry.get("type") != "assistant":
+            if not isinstance(entry, dict) or entry.get("type") != "assistant":
+                continue
+            message = entry.get("message")
+            if not isinstance(message, dict):
+                incomplete += 1
                 continue
             identity, usage, model = message.get("id"), message.get("usage"), message.get("model")
             counts = {
@@ -75,19 +79,19 @@ def read_usage(transcript: Path) -> dict[str, object]:
                 and not isinstance(value, bool)
                 and value >= 0
             }
-            if not isinstance(identity, str) or len(counts) != len(_COUNTERS):
+            if not isinstance(identity, str) or not identity or len(counts) != len(_COUNTERS):
                 incomplete += 1
                 continue
             seen = requests.setdefault(identity, (model if isinstance(model, str) else "", counts))
-            if seen[1] != counts:
+            if seen != (model if isinstance(model, str) else "", counts):
                 incomplete += 1
     if unreadable or incomplete:
         return {
             "tokens": None,
             "note": (
                 f"The subagent transcript could not be read completely ({unreadable} "
-                f"unreadable line(s), {incomplete} request line(s) without complete or "
-                "consistent usage), so no total is given."
+                f"unreadable line(s), {incomplete} assistant line(s) without a complete, "
+                "consistent request id, model and usage), so no total is given."
             ),
         }
     if not requests:
@@ -110,7 +114,11 @@ def record(event: dict[str, object]) -> None:
     if role not in state.ROLES or not isinstance(run, str) or active is None:
         return
     agent_id = event.get("agent_id")
-    name = re.sub(r"[^A-Za-z0-9_-]", "_", agent_id)[:80] if isinstance(agent_id, str) else "unknown"
+    if not isinstance(agent_id, str) or not agent_id:
+        agent_id = "unknown"
+    # One file per agent id, named by a digest so that two ids never share a file.
+    shown = re.sub(r"[^A-Za-z0-9_-]", "_", agent_id)[:80]
+    name = hashlib.sha256(agent_id.encode("utf-8", errors="replace")).hexdigest()[:32]
     folder = state.run_work(run) / "agents"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{name}.json"
@@ -123,8 +131,14 @@ def record(event: dict[str, object]) -> None:
     # tool takes a result only when both name the stage it is ending.
     in_stage = active.get("stage") == state.ROLES[role] and isinstance(active.get("stage_id"), str)
     stage_id = active.get("stage_id") if in_stage else None
-    entry.update({"role": role, "agent_id": name, "round": active.get("round")})
+    entry.update({"role": role, "agent_id": shown, "round": active.get("round")})
     if event.get("hook_event_name") == "SubagentStart":
+        # An agent started again (resumed) is not a fresh result of a stage: what it
+        # left before is dropped, and the count of starts shows it.
+        for key in ("ended_at", "stopped_in", "last_message", "usage"):
+            entry.pop(key, None)
+        starts = entry.get("starts")
+        entry["starts"] = (starts if isinstance(starts, int) else 0) + 1
         entry["started_at"] = state.now()
         entry["stage_id"] = stage_id
     elif event.get("hook_event_name") == "SubagentStop":
@@ -139,7 +153,7 @@ def record(event: dict[str, object]) -> None:
             entry["usage"] = {"tokens": None, "note": "The event carried no transcript path."}
     else:
         return
-    path.write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
+    state.write_atomically(path, json.dumps(entry, indent=2) + "\n")
 
 
 def main() -> int:

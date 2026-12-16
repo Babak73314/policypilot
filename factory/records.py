@@ -51,9 +51,11 @@ from factory.gates.spec import RUN_ID, SPEC_FILE, SpecError, parse_spec
 from factory.rules import (
     AGENT_OF,
     DECISIONS,
+    FETCHED,
     OUTCOMES,
     SCHEMA,
     TIME,
+    TOKEN_KEYS,
     VERDICTS,
     decide,
     dicts,
@@ -69,11 +71,17 @@ from factory.rules import (
 
 RUN_FILE = "run.json"
 RECORD_FILES = ("intent.md", SPEC_FILE, "verify.md", "decision.md", RUN_FILE)
+# The files the tool keeps writing during a run. Everything else (the intent, the spec
+# and the work) is covered by the implementation digest.
+MUTABLE = ("verify.md", "decision.md", RUN_FILE)
 EXIT_ESCALATE = 4
 EXIT_PUBLIC = 5
 _SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+){0,7}")
 _SUBJECT = re.compile(r"[A-Za-z0-9 ,.()'/-]{3,72}")
-_REMOTE = re.compile(r"github\.com[:/](?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+_REMOTE = re.compile(
+    r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+    r"(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?"
+)
 _MAX_MESSAGE = 20_000
 _MAX_INTENT = 20_000
 _MAX_CHECK_PAGES = 10
@@ -191,8 +199,7 @@ def load(rules: Policy, run: str) -> dict[str, object]:
 
 def save(rules: Policy, run: str, data: dict[str, object]) -> None:
     data["rounds"] = sum(1 for stage in dicts(data, "stages") if stage.get("stage") == "build")
-    path = run_folder(rules, run) / RUN_FILE
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    state.write_atomically(run_folder(rules, run) / RUN_FILE, json.dumps(data, indent=2) + "\n")
 
 
 def entries(data: dict[str, object], key: str) -> list[dict[str, object]]:
@@ -210,6 +217,13 @@ def opened() -> tuple[dict[str, object], Policy, str, int, dict[str, object]]:
     data = load(rules, run)
     if data.get("outcome") is not None:
         fail(f"run {run} already has its outcome ({data['outcome']}); 'finish' closes it")
+    recorded = latest(data, "decisions", round_number)
+    if recorded is not None and recorded.get("recorded") == "return":
+        # The record says the round was returned, the marker was not moved on: the
+        # tool was interrupted between the two writes. Finish what it had begun.
+        round_number += 1
+        active.update({"round": round_number, "stage": None, "stage_id": None, "prompt": None})
+        state.write_active(active)
     return active, rules, run, round_number, data
 
 
@@ -234,19 +248,35 @@ def last_stage(data: dict[str, object], name: str, round_number: int) -> dict[st
 
 
 def implementation(rules: Policy, run: str, commit: str = "HEAD") -> str:
-    """A digest of everything in `commit` except this run's own folder.
+    """A digest of `commit`'s tree, byte for byte, without the three files of this run
+    that the record tool keeps writing (`verify.md`, `decision.md`, `run.json`).
 
-    The record tool's commits change only that folder, so they do not change the
-    digest; any other change to the tree does.
+    The intent, the spec and the work are inside it, so the change under decision and
+    the contract it was reviewed against cannot change without changing the digest;
+    the tool's own commits after the review do not change it.
     """
-    own = f"{rules.records}{run}/"
-    listing = git("ls-tree", "-r", "-z", "--full-tree", commit)
+    own = f"{rules.records}{run}/".encode()
+    skipped = {own + name.encode() for name in MUTABLE}
+    done = subprocess.run(  # noqa: S603
+        ["git", "-C", str(state.ROOT), "ls-tree", "-r", "-z", "--full-tree", commit],  # noqa: S607
+        capture_output=True,
+        check=False,
+    )
+    if done.returncode != 0:
+        fail("git ls-tree failed")
     kept = [
         entry
-        for entry in listing.split("\0")
-        if entry and not entry.split("\t", 1)[-1].startswith(own)
+        for entry in done.stdout.split(b"\0")
+        if entry and entry.split(b"\t", 1)[-1] not in skipped
     ]
-    return hashlib.sha256("\0".join(kept).encode("utf-8", errors="surrogateescape")).hexdigest()
+    return hashlib.sha256(b"\0".join(kept)).hexdigest()
+
+
+def touched_since(rules: Policy, run: str, commit: str) -> list[str]:
+    """Paths that any commit after `commit` changed, other than the tool's own files."""
+    own = {f"{rules.records}{run}/{name}" for name in MUTABLE}
+    listed = git("log", "--format=", "--name-only", "--no-renames", f"{commit}..HEAD")
+    return sorted({path for path in listed.splitlines() if path and path not in own})
 
 
 def sha256_of(path: Path) -> str | None:
@@ -274,8 +304,37 @@ def commit_records(rules: Policy, run: str, subject: str) -> None:
         )
     folder = f"{rules.records}{run}"
     git("add", "--", folder)
-    if not git("diff", "--cached", "--name-only", "--", folder):
+    staged = [
+        path
+        for path in git("diff", "--cached", "--name-only", "-z", "--", folder).split("\0")
+        if path
+    ]
+    if not staged:
         return
+    # Scan what git will store, not the working file: a filter or an encoding setting
+    # can make the two differ.
+    found: list[str] = []
+    for path in staged:
+        done = subprocess.run(  # noqa: S603
+            ["git", "-C", str(state.ROOT), "show", f":{path}"],  # noqa: S607
+            capture_output=True,
+            check=False,
+        )
+        try:
+            text = done.stdout.decode("utf-8") if done.returncode == 0 else None
+        except UnicodeDecodeError:
+            text = None
+        if text is None:
+            found.append(f"{path}: not readable as UTF-8 text")
+        elif kinds := public.kinds(text):
+            found.append(f"{path}: {', '.join(kinds)}")
+    if found:
+        git("reset", "--quiet", "--", folder)
+        fail(
+            "this repository is public; the run folder is not committed while it holds:\n  "
+            + "\n  ".join(found),
+            EXIT_PUBLIC,
+        )
     message = (
         f"factory({run}): {subject}\n\n"
         f"Factory-Run: {run}\n"
@@ -303,7 +362,8 @@ def configured_model(agent: str) -> str | None:
 
 
 def hook_records(run: str, stage_id: str) -> list[dict[str, object]]:
-    """What the stage hook captured of agents that started and stopped inside one stage."""
+    """What the stage hook recorded of every agent that started or stopped inside one
+    stage, finished or not."""
     folder = state.run_work(run) / "agents"
     found: list[dict[str, object]] = []
     for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
@@ -311,17 +371,22 @@ def hook_records(run: str, stage_id: str) -> list[dict[str, object]]:
             entry = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if (
-            isinstance(entry, dict)
-            and entry.get("stage_id") == stage_id
-            and entry.get("stopped_in") == stage_id
-            and all(
-                isinstance(entry.get(key), str) and TIME.fullmatch(entry[key])
-                for key in ("started_at", "ended_at")
-            )
-        ):
+        if isinstance(entry, dict) and stage_id in (entry.get("stage_id"), entry.get("stopped_in")):
             found.append(entry)
     return found
+
+
+def complete(entry: dict[str, object], stage_id: str) -> bool:
+    """An agent started once inside the stage and stopped inside it."""
+    return (
+        entry.get("stage_id") == stage_id
+        and entry.get("stopped_in") == stage_id
+        and entry.get("starts") == 1
+        and all(
+            isinstance(entry.get(key), str) and TIME.fullmatch(str(entry[key]))
+            for key in ("started_at", "ended_at")
+        )
+    )
 
 
 def stage_result(run: str, stage: dict[str, object]) -> tuple[str, str, bool]:
@@ -331,8 +396,15 @@ def stage_result(run: str, stage: dict[str, object]) -> tuple[str, str, bool]:
     that, the text is read from standard input and recorded, marked as not counting.
     """
     path = state.run_work(run) / f"{stage.get('stage_id')}.message"
-    if path.is_file():
-        return path.read_text(encoding="utf-8"), "captured by the SubagentStop hook", True
+    digest = stage.get("result_sha256")
+    if isinstance(digest, str) and path.is_file():
+        text = path.read_text(encoding="utf-8")
+        if hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
+            fail(
+                "the stored result of this stage changed after the stage ended; record "
+                "'escalate stage-failed'"
+            )
+        return text, "captured by the SubagentStop hook", True
     text = sys.stdin.read()
     if not text.strip():
         fail(
@@ -347,16 +419,29 @@ def stage_result(run: str, stage: dict[str, object]) -> tuple[str, str, bool]:
 
 
 def repository_slug() -> str:
-    found = _REMOTE.search(git("config", "--get", "remote.origin.url"))
+    """The GitHub repository `origin` names, when origin fetches from and pushes to the
+    same place: a push URL of its own would publish somewhere else."""
+    found = _REMOTE.fullmatch(git("config", "--get", "remote.origin.url"))
     if found is None:
         fail("the 'origin' remote is not a GitHub repository")
+    if git("remote", "get-url", "origin") != git("remote", "get-url", "--push", "origin"):
+        fail("'origin' pushes to another place than it fetches from")
     return found.group("slug")
 
 
+class RemoteUnreadableError(RuntimeError):
+    """Origin could not be asked."""
+
+
 def remote_head(branch: str) -> str | None:
-    """The commit the branch has on origin now, asked from origin itself."""
-    code, out, _ = git_try("ls-remote", "origin", f"refs/heads/{branch}")
-    return out.split()[0] if code == 0 and out else None
+    """The commit the branch has on origin now, asked from origin itself; None when
+    origin has no such branch. Raises when origin cannot be asked."""
+    code, out, _ = git_try("ls-remote", "--exit-code", "origin", f"refs/heads/{branch}")
+    if code == 2:
+        return None
+    if code != 0 or not out:
+        raise RemoteUnreadableError(branch)
+    return out.split()[0]
 
 
 def read_intent(source: str | None) -> str:
@@ -366,14 +451,16 @@ def read_intent(source: str | None) -> str:
     resolved = path.resolve()
     inside = resolved.is_relative_to(state.ROOT)
     relative = resolved.relative_to(state.ROOT).as_posix() if inside else ""
+    tracked = inside and git_try("ls-files", "--error-unmatch", "--", relative)[0] == 0
     if (
         path.is_symlink()
         or not resolved.is_file()
-        or not inside
+        or not tracked
+        or resolved.stat().st_nlink != 1
         or resolved.name.lower().startswith(".env")
         or relative.startswith((".git/", "factory/.work/"))
     ):
-        fail("the intent file must be an ordinary file of this repository")
+        fail("the intent file must be an ordinary file that git tracks in this repository")
     if resolved.stat().st_size > _MAX_INTENT:
         fail("the intent file is too long")
     return resolved.read_text(encoding="utf-8", errors="replace")
@@ -413,6 +500,11 @@ def cmd_new(args: argparse.Namespace) -> None:
         code, _, err = git_try("fetch", "--quiet", "origin", rules.protected_branch)
         if code != 0:
             fail(f"'{rules.protected_branch}' could not be fetched from origin: {err[:200]}")
+    # A run from another start, or without fetching, can be tried out; it is never
+    # accepted, because its local evidence compares against another base.
+    base_source = (
+        FETCHED if not args.start and not args.no_fetch else "given (--start or --no-fetch)"
+    )
     start = args.start or f"origin/{rules.protected_branch}"
     base = git("rev-parse", "--verify", f"{start}^{{commit}}")
     branch = f"factory/{run}"
@@ -425,6 +517,7 @@ def cmd_new(args: argparse.Namespace) -> None:
         "created_at": state.now(),
         "ended_at": None,
         "base_commit": base,
+        "base_source": base_source,
         "branch": branch,
         "intent_sha256": hashlib.sha256(intent.encode("utf-8")).hexdigest(),
         "pull_request": None,
@@ -506,24 +599,39 @@ def cmd_end(args: argparse.Namespace) -> None:
         "cost_usd": None,
         "cost_note": COST_NOTE,
     }
-    captured = hook_records(run, stage_id)
-    stage["agents_captured"] = len(captured)
-    if captured:
-        stage["started_at"] = min(str(entry["started_at"]) for entry in captured)
-        stage["ended_at"] = max(str(entry["ended_at"]) for entry in captured)
+    involved = hook_records(run, stage_id)
+    finished = [entry for entry in involved if complete(entry, stage_id)]
+    stage["agents_captured"] = len(involved)
+    timed = [
+        entry
+        for entry in involved
+        if all(
+            isinstance(entry.get(key), str) and TIME.fullmatch(str(entry[key]))
+            for key in ("started_at", "ended_at")
+        )
+    ]
+    if timed:
+        stage["started_at"] = min(str(entry["started_at"]) for entry in timed)
+        stage["ended_at"] = max(str(entry["ended_at"]) for entry in timed)
         stage["time_source"] = "SubagentStart and SubagentStop hooks"
-        usages = [entry.get("usage") for entry in captured]
+        usages = [entry.get("usage") for entry in involved]
         counted = [field(usage, "tokens") for usage in usages]
-        if all(isinstance(count, dict) for count in counted):
-            totals: dict[str, int] = {}
+        # A total only when every agent of the stage finished inside it and reported
+        # complete usage: a partial sum would look like a measurement.
+        if len(finished) == len(involved) and all(isinstance(c, dict) for c in counted):
+            totals = dict.fromkeys(TOKEN_KEYS, 0)
             for count in counted:
                 assert isinstance(count, dict)
-                for key, value in count.items():
-                    totals[key] = totals.get(key, 0) + int(value)
+                for key in TOKEN_KEYS:
+                    totals[key] += int(count.get(key, 0))
             stage["tokens"] = totals
             models = {model for usage in usages for model in field(usage, "models") or []}  # type: ignore[attr-defined]
             stage["models_reported"] = sorted(models)
         notes = {str(field(usage, "note")) for usage in usages if field(usage, "note")}
+        if len(finished) != len(involved):
+            notes.add(
+                "An agent of this stage did not start and stop inside it, so no total is given."
+            )
         stage["tokens_note"] = " ".join(sorted(notes)) or "The hook recorded no usage."
     else:
         stage["started_at"] = str(active.get("stage_started_at"))
@@ -534,20 +642,17 @@ def cmd_end(args: argparse.Namespace) -> None:
             "count is available."
         )
     if args.stage in ("verify", "approve"):
-        messages = [
-            text
-            for entry in captured
-            if isinstance(text := entry.get("last_message"), str) and text.strip()
-        ]
-        if len(captured) == 1 and len(messages) == 1:
+        message = finished[0].get("last_message") if len(finished) == 1 else None
+        if len(involved) == 1 and isinstance(message, str) and message.strip():
             work = state.run_work(run)
             work.mkdir(parents=True, exist_ok=True)
-            (work / f"{stage_id}.message").write_text(messages[0], encoding="utf-8")
+            (work / f"{stage_id}.message").write_text(message, encoding="utf-8")
             stage["result"] = "captured by the SubagentStop hook"
-        elif captured:
+            stage["result_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
+        elif involved:
             stage["result"] = (
-                f"{len(captured)} agent(s) ran in this stage without leaving exactly one "
-                "final message, so none is taken as its result"
+                f"{len(involved)} agent(s) touched this stage, and not exactly one started "
+                "and stopped inside it with a final message, so none is taken as its result"
             )
         else:
             stage["result"] = "no hook record of this stage"
@@ -615,10 +720,10 @@ def cmd_check_spec(args: argparse.Namespace) -> None:
 
 
 def cmd_commit(args: argparse.Namespace) -> None:
-    active, rules = marker(), policy()
+    _, rules, run, _, _ = opened()
     if not _SUBJECT.fullmatch(args.subject):
         fail("the subject must be 3 to 72 plain characters")
-    commit_records(rules, str(active["run"]), args.subject)
+    commit_records(rules, run, args.subject)
 
 
 def cmd_gates(args: argparse.Namespace) -> None:
@@ -706,8 +811,10 @@ def cmd_record_verify(args: argparse.Namespace) -> None:
     if not path.exists():
         path.write_text(
             f"# Verification of run {run}\n\n"
-            "The verifier's final message for each round, word for word. It starts from "
-            "the spec and the diff only.\n",
+            "The verifier's final message for each round, word for word, except that "
+            "anything shaped like a contact detail or a credential is replaced with "
+            "[removed] and a message is cut at 20,000 characters. The verifier starts "
+            "from the spec and the diff only.\n",
             encoding="utf-8",
         )
     with path.open("a", encoding="utf-8") as handle:
@@ -725,6 +832,7 @@ def cmd_record_verify(args: argparse.Namespace) -> None:
             "source": source,
             "eligible": eligible,
             "stage_id": stage.get("stage_id"),
+            "result_sha256": stage.get("result_sha256") if eligible else None,
             "impl": impl,
             "diff_sha256": diff_sha,
         }
@@ -740,14 +848,27 @@ def cmd_publish(args: argparse.Namespace) -> None:
     del args
     active, rules, run, round_number, data = opened()
     between_stages(active)
+    if latest(data, "verify", round_number) is None:
+        fail("record the verifier's verdict first ('record-verify'); the run is published after it")
     branch, slug = str(data["branch"]), repository_slug()
     if git("rev-parse", "--abbrev-ref", "HEAD") != branch:
         fail(f"the current branch is not {branch}")
+    # Whatever the checks said before, they were about another publication.
+    entries(data, "checks").append(
+        {"round": round_number, "at": state.now(), "passed": False, "error": "published again"}
+    )
+    save(rules, run, data)
     settle(rules, run, f"record round {round_number}")
     head = git("rev-parse", "HEAD")
     git("push", "--quiet", "-u", "origin", f"{branch}:refs/heads/{branch}")
-    if remote_head(branch) != head:
+    try:
+        arrived = remote_head(branch)
+    except RemoteUnreadableError:
+        arrived = None
+    if arrived != head:
         fail("the push did not arrive: origin's branch is not at the local commit")
+    data["published"] = {"branch": branch, "head": head, "at": state.now()}
+    save(rules, run, data)
     known = field(data.get("pull_request"), "number")
     if known is not None:
         found = gh_api(f"repos/{slug}/pulls/{known}")
@@ -791,19 +912,74 @@ def pull_request_body(rules: Policy, run: str, data: dict[str, object]) -> str:
 
 
 def check_runs(slug: str, commit: str) -> tuple[list[dict[str, object]], bool]:
-    """Every check run GitHub lists for a commit, and whether the list is complete."""
-    runs: list[dict[str, object]] = []
+    """Every check run GitHub lists for a commit, once each, and whether the list is
+    complete: as many different runs as GitHub says there are."""
+    runs: dict[object, dict[str, object]] = {}
     total: object = None
     for page in range(1, _MAX_CHECK_PAGES + 1):
         listed = gh_api(f"repos/{slug}/commits/{commit}/check-runs?per_page=100&page={page}")
         batch = field(listed, "check_runs")
         if not isinstance(batch, list):
             fail("the check runs could not be read")
-        runs += [item for item in batch if isinstance(item, dict)]
+        for item in batch:
+            if isinstance(item, dict) and item.get("id") is not None:
+                runs[item["id"]] = item
         total = field(listed, "total_count")
         if len(batch) < 100:
             break
-    return runs, isinstance(total, int) and not isinstance(total, bool) and total == len(runs)
+    complete = isinstance(total, int) and not isinstance(total, bool) and total == len(runs)
+    return list(runs.values()), complete
+
+
+def _number(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def find_job(slug: str, check: str, head: str) -> dict[str, object] | None:
+    """The job a required check names (`<workflow file>/<job>`), in the latest run of
+    that workflow for the commit `head`, or None when there is none yet.
+
+    A `pull_request` workflow runs for the pull request's head. A `pull_request_target`
+    workflow runs for the base branch's commit; it names the head it judged at the end
+    of its run name, so that is how its runs are found.
+    """
+    workflow, job = check.split("/", 1)
+    path = f".github/workflows/{workflow}"
+    listed = gh_api(f"repos/{slug}/actions/workflows/{workflow}/runs?head_sha={head}&per_page=100")
+    runs = [item for item in dicts(listed, "workflow_runs") if item.get("head_sha") == head]
+    if not runs:
+        listed = gh_api(
+            f"repos/{slug}/actions/workflows/{workflow}/runs?event=pull_request_target&per_page=100"
+        )
+        runs = [
+            item
+            for item in dicts(listed, "workflow_runs")
+            if str(item.get("display_title") or "").split()[-1:] == [head]
+        ]
+    runs = [item for item in runs if str(item.get("path") or "").split("@")[0] == path]
+    if not runs:
+        return None
+    newest = max(
+        runs,
+        key=lambda item: (
+            _number(item.get("run_number")),
+            _number(item.get("run_attempt")),
+            _number(item.get("id")),
+        ),
+    )
+    jobs = gh_api(f"repos/{slug}/actions/runs/{newest.get('id')}/jobs?per_page=100")
+    matched = [item for item in dicts(jobs, "jobs") if item.get("name") == job]
+    if not matched:
+        return None
+    if len(matched) > 1:
+        return {"status": "completed", "conclusion": "ambiguous"}
+    return {
+        "status": matched[0].get("status"),
+        "conclusion": matched[0].get("conclusion"),
+        "run": newest.get("id"),
+        "attempt": newest.get("run_attempt"),
+        "event": newest.get("event"),
+    }
 
 
 def cmd_checks(args: argparse.Namespace) -> None:
@@ -815,6 +991,15 @@ def cmd_checks(args: argparse.Namespace) -> None:
     if git("status", "--porcelain", "--", ".", f":(exclude){rules.records}{run}"):
         fail("the working tree holds uncommitted work; the checks judge commits")
     slug, branch, head = repository_slug(), str(data["branch"]), git("rev-parse", "HEAD")
+
+    def refuse(reason: str) -> NoReturn:
+        # An explicit failure, so that an earlier green poll cannot stand in for this one.
+        entries(data, "checks").append(
+            {"round": round_number, "at": state.now(), "passed": False, "error": reason}
+        )
+        save(rules, run, data)
+        fail(reason)
+
     deadline = time.monotonic() + max(args.wait, 0) * 60
     while True:
         problem = pull_request_problem(
@@ -822,22 +1007,23 @@ def cmd_checks(args: argparse.Namespace) -> None:
             slug=slug, branch=branch, base=rules.protected_branch, head=head,
         )  # fmt: skip
         if problem is not None:
-            fail(f"the pull request is not at the local commit ({problem}); run 'publish' again")
+            refuse(f"the pull request is not at the local commit ({problem}); run 'publish' again")
         runs, complete = check_runs(slug, head)
-        judged = judge_checks(
-            runs, gh_api(f"repos/{slug}/commits/{head}/status?per_page=100"),
-            rules.required_checks, complete=complete,
-        )  # fmt: skip
+        jobs = {check: find_job(slug, check, head) for check in rules.required_checks}
+        statuses = gh_api(f"repos/{slug}/commits/{head}/status?per_page=100")
+        judged = judge_checks(rules.required_checks, jobs, runs, statuses, complete=complete)
         if judged["finished"] or time.monotonic() >= deadline:
             break
         time.sleep(max(args.interval, 1))
+    if git("rev-parse", "HEAD") != head:
+        refuse("a commit was made while the checks were read; read them again")
     entries(data, "checks").append(
         {
             "round": round_number,
             "at": state.now(),
             "pull_request": number,
             "head_commit": head,
-            "impl": implementation(rules, run),
+            "impl": implementation(rules, run, head),
             **judged,
         }
     )
@@ -882,7 +1068,7 @@ def write_decision_input(
                 lines.append(f"  - {label}: {checks.get(label)}")
     else:
         lines.append("- No checks were recorded.")
-    merge = merge_blockers(data, round_number, impl)
+    merge = merge_blockers(data, round_number, impl, rules.required_checks)
     back = return_blockers(data, round_number, rules.max_returns)
     lines += [
         "",
@@ -935,6 +1121,7 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
         impl=impl,
         max_returns=rules.max_returns,
         proposal_eligible=eligible,
+        required=rules.required_checks,
     )
     body = [
         f"Recorded at {state.now()} for commit {head}.",
@@ -955,6 +1142,7 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
             "source": source,
             "proposal_eligible": eligible,
             "stage_id": stage.get("stage_id"),
+            "result_sha256": stage.get("result_sha256") if eligible else None,
             "head_commit": head,
             "impl": impl,
         }
@@ -962,17 +1150,47 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
     if recorded == "return":
         returns = data.get("returns")
         data["returns"] = (returns if isinstance(returns, int) else 0) + 1
-        active["round"] = round_number + 1
+        write_return_notes(run, round_number, message, latest(data, "checks", round_number))
+        # The record first, the marker second: if the tool stops in between, the next
+        # command finds the return in the record and moves the marker on (`opened`).
+        save(rules, run, data)
+        active.update({"round": round_number + 1})
         state.write_active(active)
     else:
         data["outcome"] = "accepted" if recorded == "merge" else "escalated"
         if recorded == "merge":
             data["reviewed"] = {"commit": head, "impl": impl, "note": REVIEWED_NOTE}
-    save(rules, run, data)
+        save(rules, run, data)
     print(
         f"decision recorded: {recorded}"
         + (f" (proposed: {proposed})" if proposed != recorded else "")
     )
+
+
+def write_return_notes(
+    run: str, round_number: int, message: str, checks: dict[str, object] | None
+) -> None:
+    """What the next builder is pointed at besides the verifier's findings: why the
+    approver returned the change, and which checks of the pull request failed."""
+    lines = [
+        f"# Why round {round_number} was returned",
+        "",
+        "## The approver's message",
+        "",
+        public.redact(message.strip())[:_MAX_MESSAGE],
+        "",
+        "## Checks of the pull request that did not succeed",
+        "",
+    ]
+    failing = [
+        f"- {item.get('name')}: {item.get('result')}"
+        for item in dicts(checks, "results")
+        if item.get("result") not in ("success", "skipped", "neutral")
+    ]
+    lines += failing or ["- none recorded"]
+    work = state.run_work(run)
+    work.mkdir(parents=True, exist_ok=True)
+    (work / f"round-{round_number}-return.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def record_escalation(
@@ -1024,36 +1242,58 @@ def cmd_escalate(args: argparse.Namespace) -> None:
 
 def close(*, stopped: bool) -> None:
     active = state.active_run()
-    if active is None or not isinstance(active.get("run"), str):
+    if active is None:
         fail("no run is active")
+    if not isinstance(active.get("run"), str):
+        if stopped:
+            # A marker nobody can read would keep every run from starting.
+            state.clear_active()
+            print("the marker of the active run could not be read; it was removed")
+            print("no run folder was changed; look at factory/runs/ for one left unfinished")
+            return
+        fail("the marker of the active run cannot be read; 'abort' removes it")
     rules, run = policy(), str(active["run"])
     data = load(rules, run)
     branch = str(data.get("branch"))
+    decisions = dicts(data, "decisions")
     if stopped:
+        if data.get("outcome") == "accepted" and decisions:
+            decisions[-1]["withdrawn_at"] = state.now()
+            data["reviewed"] = None
         data["outcome"] = "stopped"
     elif data.get("outcome") not in OUTCOMES:
         fail("the run has no outcome yet; record a decision first")
     elif data["outcome"] == "accepted":
         # The acceptance is checked once more against what is committed now.
-        accepted = dicts(data, "decisions")[-1:]
+        accepted = decisions[-1:]
         round_number = accepted[0].get("round") if accepted else None
         impl = implementation(rules, run)
-        dirty = git("status", "--porcelain", "--", ".", f":(exclude){rules.records}{run}")
-        blockers = merge_blockers(data, round_number, impl)
-        if dirty:
+        blockers = merge_blockers(data, round_number, impl, rules.required_checks)
+        if git("status", "--porcelain", "--", ".", f":(exclude){rules.records}{run}"):
             blockers.append("The working tree holds work that is not committed.")
         if not accepted or accepted[0].get("impl") != impl:
-            blockers.append("The work changed after the decision was recorded.")
+            blockers.append("The work or its spec changed after the decision was recorded.")
+        gates = latest(data, "gates", round_number)
+        gated = field(gates, "head_commit")
+        if not isinstance(gated, str) or git_try("cat-file", "-e", f"{gated}^{{commit}}")[0]:
+            blockers.append("The commit the gates judged is not in the history.")
+        elif touched := touched_since(rules, run, gated):
+            blockers.append(
+                "Commits after the gates ran changed more than the tool's own record files: "
+                + ", ".join(touched[:10])
+            )
         if blockers:
             # The recorded merge stays in the record, marked as withdrawn.
             for entry in accepted:
                 entry["withdrawn_at"] = state.now()
             record_escalation(rules, run, round_number, data, [EVIDENCE_CHANGED, *blockers])
             data["reviewed"] = None
+    if git("rev-parse", "--abbrev-ref", "HEAD") != branch:
+        fail(f"the current branch is not {branch}; switch to it and run this again")
     if data.get("ended_at") is None:
         data["ended_at"] = state.now()
     save(rules, run, data)
-    if problems := validate_run(data):
+    if problems := validate_run(data, rules.required_checks):
         fail("the record is not well-formed: " + "; ".join(problems))
     if state.stopped():
         # The stop file freezes everything, the tool's own commits included.
@@ -1063,16 +1303,32 @@ def close(*, stopped: bool) -> None:
         return
     # The marker stays until the record is committed and, where the run was published,
     # pushed: a failure here leaves a run that 'finish' can close again.
-    commit_records(rules, run, "stop the run" if stopped else "record the decision")
-    if git("rev-parse", "--abbrev-ref", "HEAD") != branch:
-        fail(f"the current branch is not {branch}; the record was committed here and not pushed")
-    published = remote_head(branch) is not None or data.get("pull_request") is not None
+    try:
+        commit_records(rules, run, "stop the run" if stopped else "record the decision")
+    except SystemExit:
+        if not stopped:
+            raise
+        state.clear_active()
+        print(
+            f"run {run} was stopped; its record was not committed because of the problem "
+            "above. Correct or remove that file and commit the folder by hand."
+        )
+        raise
+    try:
+        on_origin = remote_head(branch)
+    except RemoteUnreadableError:
+        fail("origin could not be asked whether the run was published; run this again")
+    published = on_origin is not None or bool(data.get("published") or data.get("pull_request"))
     if published:
         code, _, err = git_try("push", "--quiet", "origin", f"{branch}:refs/heads/{branch}")
-        if code != 0 or remote_head(branch) != git("rev-parse", "HEAD"):
+        try:
+            arrived = remote_head(branch)
+        except RemoteUnreadableError:
+            arrived = None
+        if code != 0 or arrived != git("rev-parse", "HEAD"):
             fail(
                 "the final record is committed but did not reach origin "
-                f"({err[:200] or 'the remote branch is elsewhere'}); run 'finish' again"
+                f"({err[:200] or 'the remote branch is elsewhere'}); run this again"
             )
     state.clear_active()
     print(f"run {run} closed: {data['outcome']}")
@@ -1118,7 +1374,13 @@ def cmd_validate(args: argparse.Namespace) -> None:
         except ValueError:
             problems.append(f"{folder.name}: {RUN_FILE} is not JSON")
             continue
-        problems += [f"{folder.name}: {problem}" for problem in validate_run(data)]
+        problems += [
+            f"{folder.name}: {problem}" for problem in validate_run(data, rules.required_checks)
+        ]
+        if field(data, "outcome") == "accepted":
+            for name in (SPEC_FILE, "verify.md", "decision.md"):
+                if not (folder / name).is_file():
+                    problems.append(f"{folder.name}: an accepted run has its {name}")
         if field(data, "run") != folder.name:
             problems.append(f"{folder.name}: the record names another run")
         for path in sorted(folder.iterdir()):
