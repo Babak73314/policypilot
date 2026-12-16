@@ -7,12 +7,14 @@ tests, so editing the golden file cannot hide a change from it.
 
 The gate fails, whatever the label says, when
 
-- either side cannot be priced, completely and without a single error;
-- the head ran a project file that the risk policy does not protect, because then the
-  result would rest on code nobody had to review;
+- either side cannot be priced, completely and without a single error: every case of
+  the grid for every product, each with a well-formed outcome;
+- the head opened or imported a file of the tree that the risk policy does not protect,
+  because then the result would rest on code nobody had to review;
+- a rate table changed under a version that both sides publish (the repository's rule
+  is that a published rate table is immutable: a change comes as a new version);
 - a product prices differently although neither its rate-table version nor the engine
-  version changed (the repository's rule is that a published rate table is immutable and
-  the engine version changes with the logic).
+  version changed (the engine version changes with the logic).
 
 Any other difference fails unless the run's spec declares `price_change: true` and the
 approval label is in force.
@@ -27,6 +29,7 @@ code written to hide one.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
@@ -45,6 +48,81 @@ _TIMEOUT_SECONDS = 300
 
 class SnapshotError(RuntimeError):
     """One side of the change could not be priced."""
+
+
+def _values(spec: object) -> list[object]:
+    if isinstance(spec, dict):
+        return list(range(int(spec["from"]), int(spec["to"]) + 1))
+    assert isinstance(spec, list)
+    return list(spec)
+
+
+def expected_cases(line: str) -> list[str]:
+    """The case keys the grid asks for, for one product line, as the snapshot writes
+    them after the product code."""
+    grid = json.loads(INPUTS.read_text(encoding="utf-8"))
+    fields = grid.get(line)
+    if not isinstance(fields, dict):
+        raise SnapshotError(f"the grid has no inputs for the line {line!r}")
+    names = list(fields)
+    return [
+        json.dumps(
+            dict(zip(names, combination, strict=True)), sort_keys=True, separators=(",", ":")
+        )
+        for combination in itertools.product(*(_values(fields[name]) for name in names))
+    ]
+
+
+def _whole(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def outcome_problem(outcome: object) -> str | None:
+    """What is wrong with one priced outcome, or None when it is well-formed."""
+    if not isinstance(outcome, dict) or "error" in outcome:
+        return "holds no priced outcome"
+    eligible = outcome.get("eligible")
+    if eligible is False:
+        reasons = outcome.get("reasons")
+        if (
+            set(outcome) != {"eligible", "reasons"}
+            or not isinstance(reasons, list)
+            or not (reasons and all(isinstance(reason, str) and reason for reason in reasons))
+        ):
+            return "is ineligible without its reasons"
+        return None
+    if eligible is not True:
+        return "does not say whether it is eligible"
+    expected = {
+        "eligible", "premium_minor", "monthly_equivalent_minor", "billing_period",
+        "currency", "variants", "breakdown",
+    }  # fmt: skip
+    if set(outcome) != expected:
+        return "does not hold exactly the fields of a quote"
+    variants, breakdown = outcome["variants"], outcome["breakdown"]
+    if not (
+        _whole(outcome["premium_minor"])
+        and _whole(outcome["monthly_equivalent_minor"])
+        and outcome["billing_period"] in ("monthly", "annual")
+        and isinstance(outcome["currency"], str)
+        and len(outcome["currency"]) == 3
+        and outcome["currency"].isupper()
+        and isinstance(variants, dict)
+        and all(isinstance(key, str) and _whole(value) for key, value in variants.items())
+        and isinstance(breakdown, list)
+        and all(
+            isinstance(line, list)
+            and len(line) == 2
+            and isinstance(line[0], int)
+            and not isinstance(line[0], bool)
+            and (line[1] is None or isinstance(line[1], str))
+            for line in breakdown
+        )
+    ):
+        return (
+            "has a premium, a currency, a period, a variant or a breakdown line that is not usable"
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -95,11 +173,28 @@ def checked(result: object) -> dict[str, object]:
         raise SnapshotError("the snapshot has no product")
     if not isinstance(loaded, list) or not all(isinstance(path, str) for path in loaded):
         raise SnapshotError("the snapshot does not say which project files it loaded")
-    if not isinstance(result.get("engine_version"), str):
+    if not isinstance(result.get("engine_version"), str) or not result["engine_version"]:
         raise SnapshotError("the snapshot has no engine version")
+    expected: set[str] = set()
+    for code, product in products.items():
+        if not (
+            isinstance(code, str)
+            and isinstance(product, dict)
+            and isinstance(product.get("line"), str)
+            and isinstance(product.get("rate_table_version"), str)
+            and isinstance(product.get("rate_table_sha256"), str)
+        ):
+            raise SnapshotError(f"the product {str(code)[:60]} is not described completely")
+        expected.update(f"{code} {case}" for case in expected_cases(product["line"]))
+    if set(cases) != expected:
+        missing, extra = len(expected - set(cases)), len(set(cases) - expected)
+        raise SnapshotError(
+            f"the snapshot does not hold exactly the grid's cases for its products "
+            f"({missing} missing, {extra} not asked for)"
+        )
     for case, outcome in cases.items():
-        if not isinstance(outcome, dict) or "error" in outcome or "eligible" not in outcome:
-            raise SnapshotError(f"the case {case[:120]} holds no priced outcome")
+        if (problem := outcome_problem(outcome)) is not None:
+            raise SnapshotError(f"the case {case[:120]} {problem}")
     return result
 
 
@@ -114,6 +209,19 @@ def compare(base: dict[str, object], head: dict[str, object]) -> list[Difference
         for case in sorted(set(before) | set(after))
         if before.get(case, missing) != after.get(case, missing)
     ]
+
+
+def republished(base: dict[str, object], head: dict[str, object]) -> list[str]:
+    """Products whose rate table changed under a version that both sides publish."""
+    before, after = base["products"], head["products"]
+    assert isinstance(before, dict)
+    assert isinstance(after, dict)
+    return sorted(
+        code
+        for code in set(before) & set(after)
+        if before[code].get("rate_table_version") == after[code].get("rate_table_version")
+        and before[code].get("rate_table_sha256") != after[code].get("rate_table_sha256")
+    )
 
 
 def same_version(base: dict[str, object], head: dict[str, object], product: str) -> bool:
@@ -179,6 +287,16 @@ def price_gate(
             "its result rests on code nobody has to review. Add them to factory/policy.yaml."
         )
         return GateResult(GATE, "fail", summary, tuple(unprotected), data)
+
+    changed_tables = republished(before, after)
+    data["republished"] = changed_tables
+    if changed_tables:
+        summary = (
+            f"{len(changed_tables)} rate table(s) changed under a version that is already "
+            "published. A published table is never changed: a change comes as a new "
+            "version, and the label does not change that."
+        )
+        return GateResult(GATE, "fail", summary, tuple(changed_tables), data)
 
     differences = compare(before, after)
     data["differences"] = len(differences)

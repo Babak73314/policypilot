@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from conftest import FIXTURES, REPO, git
+from factory.gates import price
 from factory.gates.policy import parse_policy
 from factory.gates.price import SnapshotError, checked, compare, price_gate, take_snapshot
 
@@ -26,22 +28,54 @@ QUOTE = {
     "variants": {"non_smoker": 7500, "smoker": 17300},
     "breakdown": [[7000, "0.14"], [500, None]],
 }
+AGES = range(30)
+
+
+@pytest.fixture(autouse=True)
+def small_grid(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tests with made-up snapshots check them against a small grid: thirty ages of
+    one line. The tests that price a real tree keep the real grid."""
+    if "tree" in request.fixturenames:
+        return
+    grid = tmp_path / "grid.json"
+    grid.write_text(json.dumps({"schema": 1, "life": {"age": {"from": 0, "to": 29}}}))
+    monkeypatch.setattr(price, "INPUTS", grid)
+
+
+def key(product: str, age: int) -> str:
+    return f'{product} {{"age":{age}}}'
 
 
 def snapshot(
-    cases: dict[str, object],
+    outcomes: dict[str, object],
     *,
+    at: dict[tuple[str, int], object] | None = None,
     engine: str = "1",
     table: str = "2026.1",
+    digest: str | None = None,
     loaded: object = (ENGINE,),
 ) -> dict[str, object]:
-    """A snapshot of the shape `price_snapshot.py` writes; case keys start with the product."""
-    products = {key.split(" ", 1)[0]: {"rate_table_version": table} for key in cases}
+    """A snapshot of the shape `price_snapshot.py` writes: every product of `outcomes`
+    priced at every age of the grid with its outcome, except where `at` says otherwise."""
+    products = {
+        code: {
+            "line": "life",
+            "currency": "USD",
+            "rate_table_version": table,
+            "rate_table_sha256": digest or f"contents of {table}",
+        }
+        for code in outcomes
+    }
+    cases = {key(code, age): outcome for code, outcome in outcomes.items() for age in AGES}
+    for (code, age), outcome in (at or {}).items():
+        cases[key(code, age)] = outcome
     return {
-        "schema": 2,
+        "schema": 3,
         "engine_version": engine,
         "products": products,
-        "cases": dict(cases),
+        "cases": cases,
         "loaded": list(loaded),  # type: ignore[call-overload]
     }
 
@@ -58,9 +92,10 @@ def gate(base: object, head: object, *, declared: bool = False, approved: bool =
 
 
 def test_equal_snapshots_pass() -> None:
-    result = gate(snapshot({"P a": QUOTE}), snapshot({"P a": dict(QUOTE)}))
+    result = gate(snapshot({"P": QUOTE}), snapshot({"P": dict(QUOTE)}))
     assert result.status == "pass"
     assert result.data["differences"] == 0
+    assert result.data["cases"] == 30
 
 
 @pytest.mark.parametrize(
@@ -76,7 +111,8 @@ def test_equal_snapshots_pass() -> None:
     ],
 )
 def test_any_difference_fails_unless_declared_and_approved(changed: dict[str, object]) -> None:
-    base, head = snapshot({"P a": QUOTE}), snapshot({"P a": changed}, table="2026.2")
+    base = snapshot({"P": QUOTE})
+    head = snapshot({"P": QUOTE}, at={("P", 7): changed}, table="2026.2")
     for declared, approved in ((False, False), (True, False), (False, True)):
         result = gate(base, head, declared=declared, approved=approved)
         assert result.status == "fail"
@@ -87,25 +123,55 @@ def test_any_difference_fails_unless_declared_and_approved(changed: dict[str, ob
 
 
 def test_a_price_change_without_a_new_version_fails_even_when_declared_and_approved() -> None:
-    """A published rate table is immutable and the engine version changes with the logic,
-    so a different price under the same two versions is never acceptable."""
-    base = snapshot({"P a": QUOTE, "Q a": QUOTE})
-    changed = {"P a": {**QUOTE, "premium_minor": 7600}, "Q a": QUOTE}
-    same = gate(base, snapshot(changed), declared=True, approved=True)
+    """The engine version changes with the logic and a rate table with its version, so a
+    different price under the same two versions is never acceptable."""
+    base = snapshot({"P": QUOTE, "Q": QUOTE})
+    changed = {("P", 3): {**QUOTE, "premium_minor": 7600}}
+    same = gate(base, snapshot({"P": QUOTE, "Q": QUOTE}, at=changed), declared=True, approved=True)
     assert same.status == "fail"
     assert same.data["unversioned"] == ["P"]
     assert "unchanged rate-table version and engine version" in same.summary
-    for head in (snapshot(changed, table="2026.2"), snapshot(changed, engine="2")):
-        assert gate(base, head, declared=True, approved=True).status == "pass"
-        assert gate(base, head).status == "fail"
+    # The engine's logic changed, and its version with it: a declared, approved change.
+    logic = snapshot({"P": QUOTE, "Q": QUOTE}, at=changed, engine="2")
+    assert gate(base, logic, declared=True, approved=True).status == "pass"
+    assert gate(base, logic).status == "fail"
+
+
+def test_a_published_rate_table_never_changes_under_its_version() -> None:
+    """The review's case: a rate (or only an effective date) changed under the version
+    already published, with a new engine version beside it, declared and approved."""
+    base = snapshot({"P": QUOTE, "Q": QUOTE})
+    rate = snapshot(
+        {"P": QUOTE, "Q": QUOTE},
+        at={("P", 3): {**QUOTE, "premium_minor": 7600}},
+        engine="2",
+        digest="contents of 2026.1 with another rate",
+    )
+    date_only = snapshot({"P": QUOTE, "Q": QUOTE}, digest="contents of 2026.1, effective later")
+    for head in (rate, date_only):
+        result = gate(base, head, declared=True, approved=True)
+        assert result.status == "fail"
+        assert result.data["republished"] == ["P", "Q"]
+        assert "never changed" in result.summary
+    renamed = snapshot({"P": QUOTE, "Q": QUOTE}, table="2026.2", digest="contents of 2026.2")
+    assert gate(base, renamed).status == "pass", "a new version with the same prices"
 
 
 def test_a_product_added_or_removed_is_a_difference() -> None:
-    one, two = snapshot({"P a": QUOTE}), snapshot({"P a": QUOTE, "Q a": QUOTE})
-    assert [item.case for item in compare(one, two)] == ["Q a"]
-    assert [item.case for item in compare(two, one)] == ["Q a"]
+    one, two = snapshot({"P": QUOTE}), snapshot({"P": QUOTE, "Q": QUOTE})
+    assert {item.case for item in compare(one, two)} == {key("Q", age) for age in AGES}
+    assert len(compare(two, one)) == 30
     assert gate(one, two).status == "fail"
     assert gate(one, two, declared=True, approved=True).status == "pass"
+
+
+def without(taken: dict[str, object], case: str) -> dict[str, object]:
+    cases = dict(taken["cases"])  # type: ignore[call-overload]
+    del cases[case]
+    return {**taken, "cases": cases}
+
+
+GOOD = snapshot({"P": QUOTE})
 
 
 @pytest.mark.parametrize(
@@ -113,18 +179,34 @@ def test_a_product_added_or_removed_is_a_difference() -> None:
     [
         SnapshotError("ImportError"),
         snapshot({}),
-        snapshot({"P a": {"error": "ValueError"}}),
-        snapshot({"P a": "7500"}),
-        snapshot({"P a": {"premium_minor": 7500}}),
-        {"schema": 2, "cases": {"P a": QUOTE}},
-        {**snapshot({"P a": QUOTE}), "loaded": None},
-        {**snapshot({"P a": QUOTE}), "engine_version": None},
+        snapshot({"P": {"error": "ValueError"}}),
+        snapshot({"P": "7500"}),
+        snapshot({"P": {"premium_minor": 7500}}),
+        # The review's case: eligible, and nothing a customer could be charged.
+        snapshot({"P": {"eligible": True}}),
+        snapshot({"P": {**QUOTE, "premium_minor": None}}),
+        snapshot({"P": QUOTE}, at={("P", 4): {**QUOTE, "premium_minor": -1}}),
+        snapshot({"P": QUOTE}, at={("P", 4): {**QUOTE, "premium_minor": True}}),
+        snapshot({"P": QUOTE}, at={("P", 4): {**QUOTE, "currency": "usd"}}),
+        snapshot({"P": QUOTE}, at={("P", 4): {**QUOTE, "billing_period": "weekly"}}),
+        snapshot({"P": QUOTE}, at={("P", 4): {**QUOTE, "variants": {"smoker": "x"}}}),
+        snapshot({"P": QUOTE}, at={("P", 4): {**QUOTE, "breakdown": [[1]]}}),
+        snapshot({"P": QUOTE}, at={("P", 4): {**QUOTE, "extra": 1}}),
+        snapshot({"P": QUOTE}, at={("P", 4): {"eligible": False, "reasons": []}}),
+        snapshot({"P": QUOTE}, at={("P", 4): {"eligible": "yes"}}),
+        # Cases the grid asks for and did not get, or got and did not ask for.
+        without(GOOD, key("P", 9)),
+        {**GOOD, "cases": {**GOOD["cases"], key("P", 99): QUOTE}},  # type: ignore[dict-item]
+        {**GOOD, "products": {"P": {"line": "life", "rate_table_version": "2026.1"}}},
+        {"schema": 3, "cases": {key("P", 0): QUOTE}},
+        {**GOOD, "loaded": None},
+        {**GOOD, "engine_version": None},
+        {**GOOD, "engine_version": ""},
         [],
     ],
 )
 def test_a_side_that_is_not_priced_completely_fails_whatever_the_label(broken: object) -> None:
-    good = snapshot({"P a": QUOTE})
-    for base, head in ((broken, good), (good, broken), (broken, broken)):
+    for base, head in ((broken, GOOD), (GOOD, broken), (broken, broken)):
         result = gate(base, head, declared=True, approved=True)
         assert result.status == "fail"
         assert "does not pass on an error" in result.summary
@@ -132,29 +214,30 @@ def test_a_side_that_is_not_priced_completely_fails_whatever_the_label(broken: o
 
 
 def test_two_snapshots_that_failed_the_same_way_do_not_pass() -> None:
-    failed = snapshot({"P a": {"error": "ValueError"}, "P b": {"error": "ValueError"}})
+    failed = snapshot({"P": {"error": "ValueError"}})
     assert gate(failed, dict(failed)).status == "fail"
     with pytest.raises(SnapshotError, match="no priced outcome"):
         checked(failed)
+    eligible_only = snapshot({"P": {"eligible": True}})
+    with pytest.raises(SnapshotError, match="fields of a quote"):
+        checked(eligible_only)
 
 
 def test_the_head_may_only_run_files_the_policy_protects() -> None:
-    base = snapshot({"P a": QUOTE})
+    base = snapshot({"P": QUOTE})
     extra = "apps/api/src/policypilot/services/pricing_helper.py"
     result = gate(
-        base, snapshot({"P a": QUOTE}, loaded=(ENGINE, extra)), declared=True, approved=True
+        base, snapshot({"P": QUOTE}, loaded=(ENGINE, extra)), declared=True, approved=True
     )
     assert result.status == "fail"
     assert result.details == (extra,)
     assert "does not protect" in result.summary
-    assert gate(base, snapshot({"P a": QUOTE}, loaded=(ENGINE, LOADER))).status == "pass"
+    assert gate(base, snapshot({"P": QUOTE}, loaded=(ENGINE, LOADER))).status == "pass"
 
 
 def test_long_difference_lists_are_cut() -> None:
-    base = snapshot({f"P case{index}": QUOTE for index in range(30)})
-    head = snapshot(
-        {f"P case{index}": {**QUOTE, "premium_minor": 1} for index in range(30)}, table="2026.2"
-    )
+    base = snapshot({"P": QUOTE})
+    head = snapshot({"P": {**QUOTE, "premium_minor": 1}}, table="2026.2")
     result = gate(base, head)
     assert result.data["differences"] == 30
     assert result.details[-1] == "... and 10 more"
@@ -340,4 +423,42 @@ def test_a_rate_changed_under_the_published_version_is_refused(tree: Path) -> No
     edit(tree, "data/seed/products.yaml", 'non_smoker: "0.140"', 'non_smoker: "0.150"')
     result = gate(before, take_snapshot(tree, sys.executable), declared=True, approved=True)
     assert result.status == "fail"
-    assert result.data["unversioned"] == ["KESTREL-TERM-20"]
+    assert result.data["republished"] == ["KESTREL-TERM-20"]
+    # The review's case: a new engine version beside it does not make it acceptable.
+    edit(tree, ENGINE, 'ENGINE_VERSION = "', 'ENGINE_VERSION = "9.')
+    result = gate(before, take_snapshot(tree, sys.executable), declared=True, approved=True)
+    assert result.status == "fail"
+    assert result.data["republished"] == ["KESTREL-TERM-20"]
+
+
+def test_an_effective_date_changed_under_the_published_version_is_refused(tree: Path) -> None:
+    """No premium of the grid changes, and the table is still not the one published."""
+    before = take_snapshot(tree, sys.executable)
+    text = (tree / "data/seed/products.yaml").read_text(encoding="utf-8")
+    first = text.index('effective_from: "2026-01-01"')
+    changed = text[:first] + 'effective_from: "2027-01-01"' + text[first + 28 :]
+    (tree / "data/seed/products.yaml").write_text(changed, encoding="utf-8")
+    after = take_snapshot(tree, sys.executable)
+    assert compare(before, after) == []
+    result = gate(before, after)
+    assert result.status == "fail"
+    assert len(result.data["republished"]) == 1
+
+
+def test_a_file_the_engine_runs_without_importing_it_is_listed(tree: Path) -> None:
+    """The review's case: a helper read with runpy, not imported, that sets a premium."""
+    helper = "apps/api/src/policypilot/adjustment.py"
+    (tree / helper).write_text("ADJUSTMENT = 0\n", encoding="utf-8")
+    edit(
+        tree,
+        ENGINE,
+        "def rate(\n",
+        "import pathlib as _p\nimport runpy as _r\n\n"
+        "_ADJUSTMENT = _r.run_path(str(_p.Path(__file__).parents[2] / 'adjustment.py'))\n\n\n"
+        "def rate(\n",
+    )
+    after = take_snapshot(tree, sys.executable)
+    assert helper in after["loaded"]  # type: ignore[operator]
+    result = gate(after, after)
+    assert result.status == "fail"
+    assert result.details == (helper,)

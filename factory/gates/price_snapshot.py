@@ -18,8 +18,15 @@ It refuses to produce a snapshot, and exits with an error, when
 - the catalog has no product, or any single case raises instead of returning a quote
   or an ineligibility. A pricing failure is never recorded as an outcome.
 
-The snapshot also lists every project file the run loaded, so the gate can check that
-each of them is a path the risk policy protects.
+The snapshot also lists every file of the tree the run opened or imported, so the gate
+can check that each of them is a path the risk policy protects. An audit hook, which
+code that runs later cannot remove, sees each file the interpreter opens, so a file read
+with `runpy`, `open` or `importlib` is listed as well as an ordinary import. It does not
+see what is read without the interpreter, through a native library for example.
+
+For each product it records the rate-table version and a digest of that table's
+contents (the version, the effective date and every factor), so the gate can tell a
+table that changed under its published version.
 
 It is a regression detector, not a sandbox: it runs the tree's code and reports what that
 code returns. Code that behaves differently when it is observed is out of its reach; the
@@ -29,6 +36,7 @@ risk gate covers that by path.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import os
@@ -36,7 +44,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-SCHEMA = 2
+SCHEMA = 3
 PACKAGE = "policypilot"
 EXPECTED = {
     "policypilot.domain.rating.engine": "apps/api/src/policypilot/domain/rating/engine.py",
@@ -75,30 +83,69 @@ def _canonical(outcome: Any) -> dict[str, Any]:
     }
 
 
+_OPENED: set[str] = set()
+
+
+def _watch_opened_files() -> None:
+    """Note every file the interpreter opens from here on. An audit hook cannot be
+    removed, so code of the tree that runs later cannot switch it off."""
+
+    def hook(event: str, args: tuple[Any, ...]) -> None:
+        if event == "open" and args and isinstance(args[0], str | bytes):
+            raw = args[0]
+            _OPENED.add(os.fsdecode(raw) if isinstance(raw, bytes) else raw)
+
+    sys.addaudithook(hook)
+
+
+def _source_of(path: Path) -> Path:
+    """A compiled file stands for its source: `pkg/__pycache__/mod.cpython-312.pyc` (or
+    a temporary file of that name with a suffix) is `pkg/mod.py`."""
+    if path.parent.name == "__pycache__":
+        return path.parent.parent / (path.name.split(".", 1)[0] + ".py")
+    return path
+
+
 def _loaded_project_files(root: Path) -> list[str]:
-    """Repository-relative paths of the files of the tree that this run loaded as code.
+    """Repository-relative paths of the files of the tree that this run opened or
+    imported.
 
     The interpreter's own environment (its installed dependencies) and this script are
     left out: the first comes from the dependency lock, the second from the gate. Raises
     when a module of the project's package came from anywhere but the tree."""
     environment = Path(sys.prefix).resolve()
     this_file = Path(__file__).resolve()
-    files: list[str] = []
+    candidates: set[Path] = set()
     for name, module in sorted(sys.modules.items()):
         origin = getattr(module, "__file__", None)
         if origin is None:
             continue
         path = Path(origin).resolve()
-        if path == this_file or path.is_relative_to(environment):
-            continue
-        if path.is_relative_to(root):
-            files.append(path.relative_to(root).as_posix())
-        elif name == PACKAGE or name.startswith(PACKAGE + "."):
+        if not path.is_relative_to(root) and (name == PACKAGE or name.startswith(PACKAGE + ".")):
             raise SnapshotRefusedError(f"{name} was loaded from outside the tree under test")
-    return files
+        candidates.add(path)
+    candidates.update(Path(opened).resolve() for opened in _OPENED)
+    files: set[str] = set()
+    for path in candidates:
+        path = _source_of(path)
+        if path == this_file or path.is_relative_to(environment) or not path.is_relative_to(root):
+            continue
+        if path.is_dir():
+            continue
+        files.add(path.relative_to(root).as_posix())
+    return sorted(files)
+
+
+def _table_digest(table: Any) -> str:
+    """A digest of a rate table's contents: version, effective date and factors."""
+    contents = table.model_dump(mode="json")
+    text = json.dumps(contents, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def snapshot(root: Path, grid: dict[str, Any]) -> dict[str, Any]:
+    _watch_opened_files()
+    sys.dont_write_bytecode = True
     source = root / "apps" / "api" / "src"
     seed = root / "data" / "seed"
     sys.path.insert(0, str(source))
@@ -125,6 +172,7 @@ def snapshot(root: Path, grid: dict[str, Any]) -> dict[str, Any]:
             "line": product.line,
             "currency": product.currency,
             "rate_table_version": product.rate_table.version,
+            "rate_table_sha256": _table_digest(product.rate_table),
         }
         fields = grid[product.line]
         names = list(fields)
