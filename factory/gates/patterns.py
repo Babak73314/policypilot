@@ -84,20 +84,30 @@ def may_overlap(pattern: str, other: str) -> bool:
 def reaches(allowed: str, high: str, existing: Iterable[str] = ()) -> bool:
     """Whether a spec that allows `allowed` reaches into what `high` protects.
 
-    Where the protected pattern is tied to a place (`data/seed/`, `apps/api/uv.lock`,
-    `apps/api/evals/**/*.yaml`), any overlap of the literal prefixes counts, which errs
-    on the side of yes. A pattern that protects a file name wherever it lies
-    (`**/conftest.py`) cannot be compared that way: every directory could hold one. It
-    is reached when the allowed pattern names such a file outright, or covers one of
-    the `existing` files. A file of that name that does not exist yet is judged when it
-    is written, by the local guard and by the risk gate, which both see real paths.
+    Three ways, any of which counts:
+
+    - the allowed pattern, read without wildcards, names a protected path itself, as a
+      file (`CLAUDE.md`, `CLAUDE.md/`, `docs/conftest.py`) or as a directory whose
+      files are protected (`docs/sitecustomize/`);
+    - an existing file matches both patterns, by the same matching the gates use;
+    - where the protected pattern is tied to a place (`data/seed/`, `apps/api/uv.lock`,
+      `apps/api/evals/**/*.yaml`), the literal prefixes overlap, which errs on the side
+      of yes.
+
+    A pattern that protects a file name wherever it lies (`**/conftest.py`) is not
+    compared by prefix: every directory could hold one, and a spec for `docs/` would
+    always be refused. A new file of that name inside a wider allowed pattern is judged
+    when it is written, by the local guard and by the risk gate, which see real paths.
     """
-    if literal_prefix(high):
-        return may_overlap(allowed, high)
-    named = not allowed.endswith("/") and _WILDCARDS.search(allowed) is None
-    if named and matches(high, allowed, casefold=True):
-        return True
-    return any(
+    if _WILDCARDS.search(allowed) is None:
+        named = allowed.rstrip("/")
+        if matches(high, named, casefold=True):
+            return True
+        if allowed.endswith("/") and matches(high, named + "/__init__.py", casefold=True):
+            return True
+    if any(
         matches(allowed, path, casefold=True) and matches(high, path, casefold=True)
         for path in existing
-    )
+    ):
+        return True
+    return bool(literal_prefix(high)) and may_overlap(allowed, high)

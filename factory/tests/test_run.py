@@ -347,6 +347,14 @@ def test_output_in_actions_cannot_issue_workflow_commands(
 RUN = "20261201-0900-add-note"
 
 
+def tree(files: list[dict[str, str]], side: str) -> dict[str, object]:
+    """A commit tree that holds the paths the file list puts on that side."""
+    skip = "removed" if side == "head" else "added"
+    paths = sorted(entry["filename"] for entry in files if entry["status"] != skip)
+    entries = [{"path": path, "mode": "100644", "type": "blob"} for path in paths]
+    return {"tree": entries, "truncated": False}
+
+
 def pull_request(
     files: list[dict[str, str]], *, labels: list[str], spec: str | None
 ) -> dict[str, object]:
@@ -368,7 +376,9 @@ def pull_request(
         ],
         f"repos/owner/name/commits/{first}": {"files": run_files},
         f"repos/owner/name/commits/{head}": {"files": other},
-        f"repos/owner/name/git/trees/{head}": {"tree": [], "truncated": False},
+        f"repos/owner/name/git/trees/{head}": tree(files, "head"),
+        f"repos/owner/name/git/trees/{base}": tree(files, "base"),
+        f"repos/owner/name/compare/{base}...{head}": {"merge_base_commit": {"sha": base}},
         f"repos/owner/name/contents/factory/runs/{RUN}/spec.md": spec,
     }
 

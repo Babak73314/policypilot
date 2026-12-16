@@ -106,6 +106,13 @@ EXISTING = [
         ("apps/**/*.py", "**/conftest.py", True),
         ("**/*.py", "**/conftest.py", True),
         ("apps/api/tests/unit/", "**/conftest.py", False),
+        # The review's cases: an exact path written as a directory, or without its slash.
+        ("CLAUDE.md/", "CLAUDE.md", True),
+        ("docs/conftest.py/", "**/conftest.py", True),
+        ("factory", "factory/", True),
+        ("Factory", "factory/", True),
+        ("docs/sitecustomize/", "**/sitecustomize/**", True),
+        ("docs/sitecustomize.py/", "**/sitecustomize.py", True),
     ],
 )
 def test_a_spec_reaches_a_protected_name_only_by_naming_it_or_covering_one(

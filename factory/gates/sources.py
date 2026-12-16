@@ -255,14 +255,40 @@ _STATUSES: dict[str, Op] = {
 }
 
 
-def _file_changes(files: object, modes: Mapping[str, Kind] | None = None) -> list[Change]:
+Tree = Mapping[str, str]  # path -> git mode, for every file of a commit
+
+
+def _kind(mode: str | None) -> Kind:
+    return _SPECIAL_MODES.get(mode or "", "file")
+
+
+def _file_changes(
+    files: object, head: Tree | None = None, base: Tree | None = None
+) -> list[Change]:
     """Turn the API's file entries into changes (a rename is a removal and an addition).
 
-    An entry the gates cannot read with certainty is an error, never a guess."""
+    With the two trees, every path is checked against the side it must exist on (the
+    head for what is added or kept, the base for what is removed or was there before),
+    and its kind is taken from both sides: a path that is or was a symbolic link or a
+    submodule is one. An entry the gates cannot read with certainty is an error, never a
+    guess, and so is a path listed twice."""
     if not isinstance(files, list):
         raise SourceError("the API returned an unexpected file list")
-    kinds = modes or {}
     changes: list[Change] = []
+    seen: set[str] = set()
+
+    def change(path: str, op: Op) -> Change:
+        if path in seen:
+            raise SourceError("the API listed the same path twice")
+        seen.add(path)
+        if head is None or base is None:
+            return Change(path, op)
+        after, before = head.get(path), base.get(path)
+        if (op != "removed" and after is None) or (op != "added" and before is None):
+            raise SourceError("the API listed a path that the commit trees do not hold")
+        special = [_kind(mode) for mode in (after, before) if _kind(mode) != "file"]
+        return Change(path, op, special[0] if special else "file")
+
     for entry in files:
         if not isinstance(entry, dict) or not isinstance(entry.get("filename"), str):
             raise SourceError("the API returned an unexpected file entry")
@@ -271,13 +297,12 @@ def _file_changes(files: object, modes: Mapping[str, Kind] | None = None) -> lis
             entry["filename"],
             entry.get("previous_filename"),
         )
-        kind = kinds.get(name, "file")
         if status == "renamed":
             if not isinstance(previous, str) or not previous:
                 raise SourceError("the API reported a rename without the old path")
-            changes += [Change(previous, "removed"), Change(name, "added", kind)]
+            changes += [change(previous, "removed"), change(name, "added")]
         elif isinstance(status, str) and status in _STATUSES:
-            changes.append(Change(name, _STATUSES[status], kind))
+            changes.append(change(name, _STATUSES[status]))
         else:
             raise SourceError("the API reported a file status the gates do not know")
     return changes
@@ -341,24 +366,37 @@ class ApiSource:
             or base.get("sha") != self.base_sha
         )
 
-    def _special_paths(self) -> dict[str, Kind]:
-        """Paths of the head tree that are symbolic links or submodule links."""
-        tree = self.transport.json(
-            f"repos/{self.repository}/git/trees/{self.head_sha}", {"recursive": 1}
-        )
+    def _tree(self, sha: str, side: str) -> dict[str, str]:
+        """Every file of a commit with its mode (directories left out)."""
+        tree = self.transport.json(f"repos/{self.repository}/git/trees/{sha}", {"recursive": 1})
         if not isinstance(tree, dict) or tree.get("truncated") is not False:
-            raise SourceError("the tree of the head commit could not be read completely")
+            raise SourceError(f"the tree of the {side} commit could not be read completely")
         entries = tree.get("tree")
         if not isinstance(entries, list):
-            raise SourceError("the tree of the head commit has no entries")
-        special: dict[str, Kind] = {}
+            raise SourceError(f"the tree of the {side} commit has no entries")
+        files: dict[str, str] = {}
         for entry in entries:
-            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
-                raise SourceError("the tree of the head commit holds an unexpected entry")
-            mode = entry.get("mode")
-            if isinstance(mode, str) and mode in _SPECIAL_MODES:
-                special[entry["path"]] = _SPECIAL_MODES[mode]
-        return special
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("path"), str)
+                or not isinstance(entry.get("mode"), str)
+            ):
+                raise SourceError(f"the tree of the {side} commit holds an unexpected entry")
+            if entry.get("type") != "tree":
+                files[entry["path"]] = entry["mode"]
+        return files
+
+    def merge_base(self) -> str:
+        """The commit the pull request's history starts from, as GitHub compares it."""
+        compared = self.transport.json(
+            f"repos/{self.repository}/compare/{self.base_sha}...{self.head_sha}"
+        )
+        sha = None
+        if isinstance(compared, dict) and isinstance(compared.get("merge_base_commit"), dict):
+            sha = compared["merge_base_commit"].get("sha")
+        if not isinstance(sha, str) or not sha:
+            raise SourceError("the merge base of the pull request could not be read")
+        return sha
 
     def changes(self) -> tuple[Change, ...]:
         files = self.pages(f"repos/{self.repository}/pulls/{self.number}/files", MAX_API_FILES)
@@ -367,7 +405,10 @@ class ApiSource:
                 f"the API listed {len(files)} files, but the pull request reports "
                 f"{self.expected_files}"
             )
-        return tuple(_file_changes(files, self._special_paths()))
+        # GitHub lists a pull request's files against the merge base, so that is the
+        # side a removed or modified path must exist on.
+        before = self._tree(self.merge_base(), "base")
+        return tuple(_file_changes(files, self._tree(self.head_sha, "head"), before))
 
     def base_runs(self, records: str) -> frozenset[str]:
         listing = self.transport.json(
@@ -398,7 +439,7 @@ class ApiSource:
                 f"{self.expected_commits}"
             )
         commits: list[Commit] = []
-        previous: str | None = None
+        previous: str | None = self.merge_base() if listed else None
         for entry in listed:
             if not isinstance(entry, dict) or not isinstance(entry.get("sha"), str):
                 raise SourceError("the API returned an unexpected commit entry")
@@ -407,8 +448,10 @@ class ApiSource:
             if not isinstance(parents, list) or len(parents) != 1:
                 return History((), "it contains a merge commit; rebase the branch instead")
             parent = parents[0].get("sha") if isinstance(parents[0], dict) else None
-            if previous is not None and parent != previous:
-                raise SourceError("the commits the API listed are not one unbroken line")
+            if parent != previous:
+                raise SourceError(
+                    "the commits the API listed are not one unbroken line from the merge base"
+                )
             commits.append(Commit(sha, tuple(self._commit_files(sha))))
             previous = sha
         if previous is not None and previous != self.head_sha:

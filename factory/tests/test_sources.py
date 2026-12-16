@@ -144,11 +144,35 @@ class Canned:
 HEAD, BASE = "a" * 40, "b" * 40
 PULL = "repos/owner/name/pulls/7"
 TREE = f"repos/owner/name/git/trees/{HEAD}"
-NO_SPECIAL: dict[str, object] = {"tree": [], "truncated": False}
+BASE_TREE = f"repos/owner/name/git/trees/{BASE}"
+COMPARE = f"repos/owner/name/compare/{BASE}...{HEAD}"
+
+
+def tree_of(files: object, side: str) -> dict[str, object]:
+    """A tree that holds every path the file list says is on that side, as plain files."""
+    paths: set[str] = set()
+    for entry in files if isinstance(files, list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("filename"), str):
+            continue
+        status = entry.get("status")
+        if side == "head" and status != "removed":
+            paths.add(entry["filename"])
+        if side == "base" and status not in ("added", "copied", "renamed"):
+            paths.add(entry["filename"])
+        if side == "base" and isinstance(entry.get("previous_filename"), str):
+            paths.add(entry["previous_filename"])
+    entries = [{"path": path, "mode": "100644", "type": "blob"} for path in sorted(paths)]
+    return {"tree": entries, "truncated": False}
 
 
 def api(answers: dict[str, object], **expected: int) -> ApiSource:
-    return ApiSource(Canned({TREE: NO_SPECIAL} | answers), "owner/name", 7, BASE, HEAD, **expected)
+    files = answers.get(f"{PULL}/files")
+    defaults = {
+        TREE: tree_of(files, "head"),
+        BASE_TREE: tree_of(files, "base"),
+        COMPARE: {"merge_base_commit": {"sha": BASE}},
+    }
+    return ApiSource(Canned(defaults | answers), "owner/name", 7, BASE, HEAD, **expected)
 
 
 def test_api_changes_cover_every_status() -> None:
@@ -178,8 +202,9 @@ def test_api_changes_cover_every_status() -> None:
 
 def test_api_changes_are_read_page_by_page() -> None:
     full = [{"filename": f"f{index}.md", "status": "added"} for index in range(100)]
+    last = [{"filename": "last.md", "status": "added"}]
     source = api(
-        {f"{PULL}/files#1": full, f"{PULL}/files#2": [{"filename": "last.md", "status": "added"}]},
+        {f"{PULL}/files#1": full, f"{PULL}/files#2": last, TREE: tree_of(full + last, "head")},
         files=101,
     )
     assert len(source.changes()) == 101
@@ -212,6 +237,28 @@ def test_api_refuses_a_file_list_shorter_than_the_pull_request_reports() -> None
 def test_api_refuses_a_file_entry_it_cannot_read_with_certainty(entry: object) -> None:
     with pytest.raises(SourceError):
         api({f"{PULL}/files": [entry]}).changes()
+
+
+def test_api_refuses_a_path_listed_twice_or_missing_from_its_tree() -> None:
+    """The review's case: the same path twice, of the length the pull request reports."""
+    twice = [{"filename": "a.md", "status": "modified"}] * 2
+    with pytest.raises(SourceError, match="same path twice"):
+        api({f"{PULL}/files": twice}, files=2).changes()
+    for status, side in (("added", TREE), ("modified", TREE), ("removed", BASE_TREE)):
+        files = [{"filename": "a.md", "status": status}]
+        empty = {"tree": [], "truncated": False}
+        with pytest.raises(SourceError, match="trees do not hold"):
+            api({f"{PULL}/files": files, side: empty}).changes()
+
+
+def test_api_takes_a_paths_kind_from_both_sides() -> None:
+    """A symbolic link that becomes a file, or is removed, is still a link changing."""
+    link = {"truncated": False, "tree": [{"path": "docs/a.md", "mode": "120000", "type": "blob"}]}
+    for status in ("modified", "removed"):
+        files = [{"filename": "docs/a.md", "status": status}]
+        assert api({f"{PULL}/files": files, BASE_TREE: link}).changes() == (
+            Change("docs/a.md", status, "symlink"),  # type: ignore[arg-type]
+        )
 
 
 def test_api_marks_symlinks_and_submodules_from_the_head_tree() -> None:
@@ -287,6 +334,19 @@ def test_api_history_reports_merges_and_long_pull_requests() -> None:
         | {f"repos/owner/name/commits/{index:040x}": {"files": []} for index in range(100)}
     )
     assert "250 commits or more" in str(long.history().problem)
+
+
+def test_api_history_must_start_at_the_merge_base() -> None:
+    first = "1" * 40
+    commits = [
+        {"sha": first, "parents": [{"sha": "9" * 40}]},
+        {"sha": HEAD, "parents": [{"sha": first}]},
+    ]
+    files = {f"repos/owner/name/commits/{sha}": {"files": []} for sha in (first, HEAD)}
+    with pytest.raises(SourceError, match="from the merge base"):
+        api(files | {f"{PULL}/commits": commits}).history()
+    with pytest.raises(SourceError, match="merge base of the pull request"):
+        api(files | {f"{PULL}/commits": commits, COMPARE: {}}).history()
 
 
 def test_api_history_must_be_one_line_that_ends_at_the_head_and_matches_the_count() -> None:
