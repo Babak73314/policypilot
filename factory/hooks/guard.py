@@ -7,17 +7,19 @@ with code 2, which also blocks the call: the guard fails closed.
 
 Rules, in this order:
 
-1. No tool reads a `.env` file, under that name or through a link (`.env.example` is
-   fine).
+1. No tool reads a `.env` file, in any letter case, under that name, through a
+   symbolic link or as a hard link to one (`.env.example` is fine).
 2. While `factory/STOP` exists, no edit, command or subagent runs.
 3. A factory agent is started only for the stage the record tool has begun, and only
    with the prompt the tool printed for it, word for word.
-4. During a build, no edit to a high-risk path (`factory/policy.yaml`), and none to a
-   file that has a second name (a hard link). "During a build" means the caller is a
-   factory agent, or a run is active.
+4. During a build, no edit to a high-risk path (`factory/policy.yaml`), judged by the
+   name given and by the file it resolves to, and none to a file that has a second
+   name (a hard link). "During a build" means the caller is a factory agent, or a run
+   is active. The spec-writer writes its run's spec, during the spec stage, only.
 5. No command adds a label, pushes to the protected branch or merges a pull request.
-   A factory agent pushes nothing, does not use `gh` and does not run the record tool;
-   only the builder runs commands at all.
+   A factory agent pushes nothing, does not use `gh`, does not run the record tool and
+   does not rewrite or move the run's history; only the builder runs commands at all.
+   During a build no check or gate run writes its output to a high-risk path.
 
 The rules for file tools resolve links before they judge a path. The rules for shell
 commands read the command text and are a best effort, not a security boundary: a
@@ -44,7 +46,7 @@ READ_TOOLS = {"Read", "Grep", "Glob"}
 EDIT_TOOLS = {"Edit", "Write", "NotebookEdit", "MultiEdit"}
 AGENT_TOOLS = {"Agent", "Task"}
 FACTORY_AGENTS = set(state.ROLES)
-_ENV_FILE = re.compile(r"\.env(?:$|[.*?\[])")
+_ENV_FILE = re.compile(r"\.env(?:$|[.*?\[])", re.IGNORECASE)
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 _HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 _PYTHON = re.compile(r"python[0-9.]*")
@@ -73,6 +75,29 @@ _GIT_HARMLESS = {
 }  # fmt: skip
 _GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
 _GH_VALUE_OPTIONS = {"-R", "--repo", "--hostname"}
+# Options with which a program that otherwise only reads or checks writes a file.
+_OUTPUT_OPTIONS = {
+    "pytest": ("--junitxml", "--junit-xml", "--report-log", "--resultlog", "--basetemp", "-o"),
+    "mypy": (
+        "--junit-xml", "--cache-dir", "--html-report", "--txt-report", "--xml-report",
+        "--linecount-report", "--linecoverage-report", "--lineprecision-report",
+        "--cobertura-xml-report", "--any-exprs-report",
+    ),
+    "ruff": ("--output-file", "-o", "--cache-dir"),
+    "factory.gates": ("--json",),
+}  # fmt: skip
+# The record tool, however it is started.
+_RECORD_TOOL_MODULES = ("factory.bin.run_record", "factory.records", "factory.bin")
+# Git commands that rewrite or move the history a factory agent is building on.
+_GIT_REWRITES = {
+    "rebase",
+    "reset",
+    "update-ref",
+    "filter-branch",
+    "filter-repo",
+    "replace",
+    "switch",
+}
 _MERGE = "merging is a person's decision; the factory only records its recommendation."
 _PUSH_VALUE_OPTIONS = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 _GH_WRITE_FLAGS = {"-f", "-F", "--field", "--raw-field", "--input"}
@@ -84,13 +109,59 @@ _LABEL_FLAGS = ("--add-label", "--label", "-l")
 
 def is_env_file(path: str) -> bool:
     name = os.path.basename(path.strip("`'\"").rstrip("/"))
-    return bool(_ENV_FILE.match(name)) and name != ".env.example"
+    return bool(_ENV_FILE.match(name)) and name.casefold() != ".env.example"
+
+
+_SKIPPED_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".pytest_cache",
+    "dist",
+}
+
+
+def _env_identities() -> set[tuple[int, int]]:
+    """The file identities (device, inode) of the .env files of the repository."""
+    found: set[tuple[int, int]] = set()
+    for folder, directories, files in os.walk(state.ROOT):
+        directories[:] = [name for name in directories if name not in _SKIPPED_DIRS]
+        for name in files:
+            if is_env_file(name):
+                try:
+                    info = os.stat(os.path.join(folder, name))
+                except OSError:
+                    continue
+                found.add((info.st_dev, info.st_ino))
+    return found
 
 
 def names_env_file(raw: str, cwd: Path) -> bool:
-    """Whether a path is a .env file, by its own name or by the name it resolves to."""
-    resolved = os.path.realpath(os.path.join(cwd, os.path.expanduser(raw.strip("`'\""))))
-    return is_env_file(raw) or is_env_file(resolved)
+    """Whether a path is a .env file: by its own name, by the name it resolves to, or,
+    for a file with more than one name (a hard link), by being the same file as one."""
+    joined = os.path.join(cwd, os.path.expanduser(raw.strip("`'\"")))
+    if is_env_file(raw) or is_env_file(os.path.realpath(joined)):
+        return True
+    try:
+        info = os.stat(joined)
+    except OSError:
+        return False
+    return info.st_nlink > 1 and (info.st_dev, info.st_ino) in _env_identities()
+
+
+def lexical_path(raw: str, cwd: Path) -> str | None:
+    """`raw` as a repository-relative path by the name it is given: its folder resolved,
+    its last part kept, so a link named `conftest.py` is judged by that name too."""
+    joined = os.path.join(cwd, os.path.expanduser(raw))
+    folder, name = os.path.split(os.path.normpath(joined))
+    absolute = os.path.join(os.path.realpath(folder), name)
+    root = os.path.realpath(state.ROOT)
+    if not absolute.startswith(root + os.sep):
+        return None
+    return Path(absolute[len(root) + 1 :]).as_posix()
 
 
 def has_second_name(raw: str, cwd: Path) -> bool:
@@ -168,15 +239,28 @@ def edit_rule(
         return None
     if role == "spec-writer":
         run = active.get("run") if active else None
-        if isinstance(run, str) and relative == f"{policy.records}{run}/spec.md":
+        own = f"{policy.records}{run}/spec.md"
+        in_stage = active is not None and active.get("stage") == "spec"
+        if (
+            isinstance(run, str)
+            and in_stage
+            and relative == own
+            and lexical_path(raw, cwd) == own
+            and not has_second_name(raw, cwd)
+        ):
             return None
-        return "the spec-writer writes the spec.md of the active run and nothing else."
-    guarded = role == "builder" or active is not None
-    if guarded and (rule := high_risk(policy, relative)) is not None:
         return (
-            f"{relative} is a high-risk path ({rule.reason}) and is not edited during a "
-            "build. If the spec needs it, stop and say so: a person makes that change."
+            "the spec-writer writes the spec.md of the active run, during the spec stage, "
+            "and nothing else."
         )
+    guarded = role == "builder" or active is not None
+    named = lexical_path(raw, cwd)
+    for path in (relative, named):
+        if guarded and path is not None and (rule := high_risk(policy, path)) is not None:
+            return (
+                f"{path} is a high-risk path ({rule.reason}) and is not edited during a "
+                "build. If the spec needs it, stop and say so: a person makes that change."
+            )
     if guarded and has_second_name(raw, cwd):
         return (
             f"{relative} has a second name (a hard link), so an edit here would also change "
@@ -224,11 +308,18 @@ def mcp_rule(tool: str, tool_input: dict[str, object], policy: Policy) -> str | 
 
 def _one_line_per_command(text: str) -> str:
     """Replace each newline outside quotes with `;`, so commands on separate lines stay
-    separate while a quoted message may span lines."""
+    separate while a quoted message may span lines. A comment ends at the end of its
+    line, so it is dropped here: it cannot hide the commands on the lines after it."""
     out: list[str] = []
     quote = ""
     escaped = False
+    comment = False
     for ch in text:
+        if comment:
+            if ch == "\n":
+                comment = False
+                out.append(" ; ")
+            continue
         if escaped:
             out.append(" " if ch == "\n" else ch)
             escaped = False
@@ -241,6 +332,8 @@ def _one_line_per_command(text: str) -> str:
         elif ch in "'\"":
             out.append(ch)
             quote = ch
+        elif ch == "#" and (not out or out[-1][-1:] in (" ", "\t", ";", "&", "|", "(", ")")):
+            comment = True
         else:
             out.append(" ; " if ch == "\n" else ch)
     return "".join(out)
@@ -249,6 +342,7 @@ def _one_line_per_command(text: str) -> str:
 def _tokens(text: str) -> list[str] | None:
     lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
+    lexer.commenters = ""  # comments were dropped line by line before
     try:
         return list(lexer)
     except ValueError:
@@ -360,9 +454,53 @@ def argument_values(arguments: list[str]) -> list[str]:
 def is_factory_tool(name: str, cwd: Path) -> bool:
     if name == "factory.gates":
         return True
+    return is_record_tool(name, cwd)
+
+
+def is_record_tool(name: str, cwd: Path) -> bool:
+    """The record tool, run as a script or as a module."""
+    if name in _RECORD_TOOL_MODULES:
+        return True
     if name.startswith("python:"):
         return project_path(name[len("python:") :], cwd) == "factory/bin/run_record.py"
     return False
+
+
+def output_targets(name: str, arguments: list[str]) -> list[str]:
+    """The files a check or a gate run is told to write to (`--junitxml=x`, `-o x`)."""
+    options = _OUTPUT_OPTIONS.get(name, ())
+    targets: list[str] = []
+    for position, argument in enumerate(arguments):
+        for option in options:
+            if argument == option and position + 1 < len(arguments):
+                targets.append(arguments[position + 1])
+            elif argument.startswith(option + "="):
+                targets.append(argument.partition("=")[2])
+            elif len(option) == 2 and argument.startswith(option) and len(argument) > 2:
+                targets.append(argument[2:])
+    # `pytest -o cache_dir=x` sets an option; its value is the file.
+    return [target.partition("=")[2] if "=" in target else target for target in targets]
+
+
+def history_rule(arguments: list[str]) -> str | None:
+    """A factory agent builds on its branch; it does not rewrite or move it."""
+    sub, rest = git_subcommand(arguments)
+    reason = (
+        f"'git {sub}' rewrites or moves the run's history; a factory agent adds commits "
+        "and nothing else."
+    )
+    if sub in _GIT_REWRITES:
+        return reason
+    if sub == "commit" and any(arg == "--amend" or arg.startswith("--amend") for arg in rest):
+        return reason
+    if sub == "checkout" and "--" not in rest:
+        return reason
+    if sub == "branch" and any(
+        arg in ("-f", "-d", "-D", "-m", "-M", "-c", "-C", "--force", "--delete", "--move", "--copy")
+        for arg in rest
+    ):
+        return reason
+    return None
 
 
 def git_subcommand(arguments: list[str]) -> tuple[str, list[str]]:
@@ -514,7 +652,9 @@ def gh_rule(arguments: list[str]) -> str | None:
     if words[:1] == ["label"]:
         return labels
     labelled = any(
-        a == flag or a.startswith(flag + "=") for a in arguments for flag in _LABEL_FLAGS
+        a == flag or a.startswith(flag + "=") or (flag == "-l" and a.startswith("-l"))
+        for a in arguments
+        for flag in _LABEL_FLAGS
     )
     if (
         len(words) > 1
@@ -536,9 +676,19 @@ def gh_rule(arguments: list[str]) -> str | None:
             elif argument.startswith("-X") and len(argument) > 2:
                 method = argument[2:].upper()
         fields = any(
-            a in _GH_WRITE_FLAGS or a.startswith(("--field=", "--raw-field=", "--input="))
+            a in _GH_WRITE_FLAGS
+            or a.startswith(("--field=", "--raw-field=", "--input=", "-f", "-F"))
             for a in arguments
         )
+        if words[1:2] == ["graphql"]:
+            # Every GraphQL call is a POST; only a mutation changes anything.
+            if not re.search(r"\bmutation\b", text, re.IGNORECASE):
+                return None
+            if re.search(r"label", text, re.IGNORECASE):
+                return labels
+            if re.search(r"merge", text, re.IGNORECASE):
+                return _MERGE
+            return None
         writes = method not in ("", "GET") or (fields and not method)
         if "labels" in text and writes:
             return labels
@@ -580,8 +730,24 @@ def command_rule(
             return "a factory agent does not use gh; the record tool talks to GitHub."
         if name == "gh" and (reason := gh_rule(arguments)) is not None:
             return reason
-        if role in FACTORY_AGENTS and name.startswith("python:") and is_factory_tool(name, cwd):
+        if role in FACTORY_AGENTS and is_record_tool(name, cwd):
             return "only the orchestrator runs the record tool, never a factory agent."
+        if role in FACTORY_AGENTS and name == "git" and (reason := history_rule(arguments)):
+            return reason
+        if guarded and (
+            rule := next(
+                (
+                    found
+                    for target in output_targets(name, arguments)
+                    if (found := mentioned_high_risk([target], cwd, policy)) is not None
+                ),
+                None,
+            )
+        ):
+            return (
+                f"this command writes its output to a high-risk path ({rule.path}: "
+                f"{rule.reason}). High-risk paths are not changed during a build."
+            )
         if not guarded or writes_nothing(name, arguments, tokens, cwd):
             continue
         if (rule := mentioned_high_risk(tokens, cwd, policy)) is not None:

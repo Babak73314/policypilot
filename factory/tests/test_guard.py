@@ -249,7 +249,11 @@ def test_the_spec_writer_writes_the_spec_of_the_active_run_only(project: Path) -
     assert (
         edit(project, f"factory/runs/{RUN}/spec.md", agent="spec-writer", tool="Write") is not None
     )
-    start_run(project)
+    start_run(project, "build")
+    assert (
+        edit(project, f"factory/runs/{RUN}/spec.md", agent="spec-writer", tool="Write") is not None
+    ), "only during the spec stage"
+    start_run(project, "spec")
     assert edit(project, f"factory/runs/{RUN}/spec.md", agent="spec-writer", tool="Write") is None
     for path in (
         f"factory/runs/{RUN}/intent.md",
@@ -257,6 +261,42 @@ def test_the_spec_writer_writes_the_spec_of_the_active_run_only(project: Path) -
         "factory/runs/20261101-0900-old/spec.md",
     ):
         assert edit(project, path, agent="spec-writer", tool="Write") is not None
+
+
+def test_the_spec_writer_cannot_write_through_a_second_name(project: Path) -> None:
+    """The review's case: the active spec is a hard link to the policy file."""
+    start_run(project, "spec")
+    folder = project / f"factory/runs/{RUN}"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "spec.md").hardlink_to(project / "factory/policy.yaml")
+    assert (
+        edit(project, f"factory/runs/{RUN}/spec.md", agent="spec-writer", tool="Write") is not None
+    )
+
+
+def test_a_hard_link_to_an_env_file_is_an_env_file(project: Path) -> None:
+    """The review's case: an ordinary name that is the same file as a .env file."""
+    (project / ".env").write_text("TOKEN=dummy\n")
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/notes.txt").hardlink_to(project / ".env")
+    (project / "docs/plain.txt").write_text("plain\n")
+    assert call(project, "Read", {"file_path": str(project / "docs/notes.txt")}) is not None
+    assert edit(project, "docs/notes.txt") is not None
+    assert call(project, "Read", {"file_path": str(project / "docs/plain.txt")}) is None
+    for name in (".ENV", ".Env.local"):
+        assert call(project, "Read", {"file_path": str(project / name)}) is not None
+    assert call(project, "Read", {"file_path": str(project / ".ENV.example")}) is None
+
+
+def test_a_protected_name_is_judged_by_the_name_given(project: Path) -> None:
+    """The review's case: `docs/conftest.py`, a link to an ordinary file, was editable
+    because only the file it resolves to was judged."""
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/plain.py").write_text("x = 1\n")
+    (project / "docs/conftest.py").symlink_to(project / "docs/plain.py")
+    reason = edit(project, "docs/conftest.py", agent="builder")
+    assert reason is not None
+    assert "conftest.py" in reason
 
 
 def test_factory_agents_stay_inside_the_repository(project: Path, tmp_path: Path) -> None:
@@ -619,3 +659,90 @@ def test_the_hook_fails_closed(payload: str) -> None:
     done = run_hook(payload)
     assert done.returncode == 2
     assert "blocking" in done.stderr
+
+
+# --------------------------------------------------------------------------- the second review
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 -m factory.bin.run_record publish",
+        "cd apps/api && uv run python -m factory.bin.run_record finish",
+        "git commit --amend -m 'docs: one'",
+        "git commit --amend --no-edit",
+        "git rebase -i main",
+        "git reset --hard HEAD~1",
+        "git switch main",
+        "git checkout main",
+        "git branch -f factory/x HEAD~1",
+        "git update-ref refs/heads/factory/x HEAD~1",
+    ],
+)
+def test_a_factory_agent_does_not_run_the_record_tool_or_rewrite_history(
+    project: Path, command: str
+) -> None:
+    start_run(project)
+    assert bash(project, command, agent="builder") is not None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd apps/api && uv run pytest --junitxml=../../data/seed/products.yaml",
+        "cd apps/api && uv run pytest --junit-xml ../../factory/policy.yaml",
+        "cd apps/api && uv run ruff check src --output-file ../../CLAUDE.md",
+        "cd apps/api && uv run ruff check src -o ../../CLAUDE.md",
+        "cd apps/api && uv run mypy --cache-dir ../../factory/x",
+        "python3 -m factory.gates local --json factory/policy.yaml",
+        "python3 -m factory.gates local --json=.github/x.json",
+    ],
+)
+def test_a_check_cannot_write_its_output_to_a_high_risk_path(project: Path, command: str) -> None:
+    reason = bash(project, command, agent="builder")
+    assert reason is not None, command
+    assert "high-risk path" in reason
+
+
+def test_a_comment_does_not_hide_the_command_on_the_next_line(project: Path) -> None:
+    """The review's case: the lexer read everything after a comment as part of it."""
+    command = "ls # look first\nsed -i s/a/b/ data/seed/products.yaml"
+    assert bash(project, command, agent="builder") is not None
+    assert bash(project, "echo 'a # not a comment' > docs/x.md", agent="builder") is None
+    assert bash(project, "git log --format='%h #%s' -1", agent="builder") is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr edit 3 -lhuman-approved",
+        "gh api repos/o/r/issues/1/labels -flabels[]=human-approved",
+        "gh api graphql -f query='mutation { addLabelsToLabelable(input: {}) { x } }'",
+        "gh api graphql -f query='mutation { mergePullRequest(input: {}) { x } }'",
+    ],
+)
+def test_gh_is_read_in_its_short_and_graphql_forms(project: Path, command: str) -> None:
+    assert bash(project, command) is not None, command
+
+
+def test_reading_through_graphql_is_fine(project: Path) -> None:
+    query = "gh api graphql -f query='query { repository { labels(first: 5) { nodes { name } } } }'"
+    assert bash(project, query) is None
+
+
+def documented_checks() -> list[str]:
+    """Every command in the bash blocks of CLAUDE.md."""
+    text = (REPO / "CLAUDE.md").read_text(encoding="utf-8")
+    blocks = text.split("```bash\n")[1:]
+    lines = [line for block in blocks for line in block.split("```", 1)[0].splitlines()]
+    return [line for line in lines if line.strip()]
+
+
+@pytest.mark.parametrize("command", documented_checks())
+def test_every_check_claude_md_documents_is_allowed_to_the_builder(
+    project: Path, command: str
+) -> None:
+    start_run(project)
+    cwd = "apps/api" if command.startswith("uv run") else ""
+    cwd = "apps/web" if command.startswith("npm run") else cwd
+    assert bash(project, command, agent="builder", cwd=cwd) is None, command
