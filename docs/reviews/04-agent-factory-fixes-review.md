@@ -376,7 +376,7 @@ policy the owner set for `factory-anchor.yml` is right.
 
 | Problem | Severity given | Status |
 |---|---|---|
-| A green poll of the checks stood in for a later one that GitHub could not answer | High | fixed (`8cafd66`): a poll records "being read" before it asks anything |
+| A green poll of the checks stood in for a later one that GitHub could not answer | High | fixed (`8cafd66`, `2a21b21`): a poll records "being read" before anything else, so a poll that is refused or cannot finish leaves a failure |
 | A green `factory-anchor` run of another pull request at the same commit counted | High | fixed (`8cafd66`): `pull_request` runs must list this pull request; the anchor's run name carries its number |
 | With several push URLs, git pushed to a second place as well | High | fixed (`8cafd66`): exactly one fetch URL and one push URL, the same |
 | A failed check was hidden by a newer check of the same name | Medium | fixed (`8cafd66`): grouped by name and check suite |
