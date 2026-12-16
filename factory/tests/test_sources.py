@@ -75,6 +75,43 @@ def test_git_history_of_a_merge_ref_follows_the_pull_request_side(
     assert {change.path for change in source.changes()} == {"a.md", "b.md"}
 
 
+def test_git_reports_symlinks_and_submodules_whatever_the_configuration_says(
+    small: Callable[[], Path],
+) -> None:
+    """A .gitmodules file can tell `git diff` to ignore a submodule. The gates must not."""
+    repo = small()
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "docs").mkdir()
+    (repo / "docs/alias.md").symlink_to("../README.md")
+    write(
+        repo,
+        ".gitmodules",
+        '[submodule "vendor/lib"]\n\tpath = vendor/lib\n\turl = ./x\n\tignore = all\n',
+    )
+    (repo / "vendor/lib").mkdir(parents=True)  # an unpopulated submodule is an empty folder
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},vendor/lib")
+    first = commit(repo, "add a link and a submodule")
+    kinds = {change.path: change.kind for change in GitSource(repo, base, first).changes()}
+    assert kinds == {".gitmodules": "file", "docs/alias.md": "symlink", "vendor/lib": "submodule"}
+
+    write(repo, "other.md", "x\n")
+    other = commit(repo, "another commit")
+    git(repo, "update-index", "--cacheinfo", f"160000,{other},vendor/lib")
+    git(repo, "commit", "--quiet", "-m", "move the submodule")
+    moved = GitSource(repo, other, "HEAD")
+    assert moved.changes() == (Change("vendor/lib", "modified", "submodule"),)
+    assert moved.history().commits[0].changes == (Change("vendor/lib", "modified", "submodule"),)
+
+
+def test_git_reports_a_file_that_becomes_a_symlink(small: Callable[[], Path]) -> None:
+    repo = small()
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "README.md").unlink()
+    (repo / "README.md").symlink_to("factory/policy.yaml")
+    commit(repo, "swap a file for a link")
+    assert GitSource(repo, base, "HEAD").changes() == (Change("README.md", "modified", "symlink"),)
+
+
 def test_an_unknown_revision_is_an_error(small: Callable[[], Path]) -> None:
     with pytest.raises(SourceError):
         GitSource(small(), "no-such-revision", "HEAD")
@@ -101,14 +138,20 @@ class Canned:
         return answer if isinstance(answer, str) else None
 
 
-def api(answers: dict[str, object]) -> ApiSource:
-    return ApiSource(Canned(answers), "owner/name", 7, "b" * 40, "a" * 40)
+HEAD, BASE = "a" * 40, "b" * 40
+PULL = "repos/owner/name/pulls/7"
+TREE = f"repos/owner/name/git/trees/{HEAD}"
+NO_SPECIAL: dict[str, object] = {"tree": [], "truncated": False}
+
+
+def api(answers: dict[str, object], **expected: int) -> ApiSource:
+    return ApiSource(Canned({TREE: NO_SPECIAL} | answers), "owner/name", 7, BASE, HEAD, **expected)
 
 
 def test_api_changes_cover_every_status() -> None:
     source = api(
         {
-            "repos/owner/name/pulls/7/files": [
+            f"{PULL}/files": [
                 {"filename": "a.md", "status": "added"},
                 {"filename": "b.md", "status": "removed"},
                 {"filename": "c.md", "status": "modified"},
@@ -116,7 +159,8 @@ def test_api_changes_cover_every_status() -> None:
                 {"filename": "copy.md", "status": "copied", "previous_filename": "a.md"},
                 {"filename": "d.md", "status": "changed"},
             ]
-        }
+        },
+        files=6,
     )
     assert source.changes() == (
         Change("a.md", "added"),
@@ -132,41 +176,90 @@ def test_api_changes_cover_every_status() -> None:
 def test_api_changes_are_read_page_by_page() -> None:
     full = [{"filename": f"f{index}.md", "status": "added"} for index in range(100)]
     source = api(
-        {
-            "repos/owner/name/pulls/7/files#1": full,
-            "repos/owner/name/pulls/7/files#2": [{"filename": "last.md", "status": "added"}],
-        }
+        {f"{PULL}/files#1": full, f"{PULL}/files#2": [{"filename": "last.md", "status": "added"}]},
+        files=101,
     )
     assert len(source.changes()) == 101
 
 
 def test_api_refuses_what_it_cannot_list_completely() -> None:
     full = [{"filename": f"f{index}.md", "status": "added"} for index in range(100)]
-    source = api({"repos/owner/name/pulls/7/files": full})
     with pytest.raises(SourceError, match="too many"):
-        source.changes()
+        api({f"{PULL}/files": full}).changes()
+
+
+def test_api_refuses_a_file_list_shorter_than_the_pull_request_reports() -> None:
+    """A push during paging, or a truncated answer, shows up as a wrong count."""
+    files = [{"filename": "a.md", "status": "added"}]
+    with pytest.raises(SourceError, match="listed 1 files, but the pull request reports 2"):
+        api({f"{PULL}/files": files}, files=2).changes()
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"filename": "new.md", "status": "renamed"},
+        {"filename": "new.md", "status": "renamed", "previous_filename": ""},
+        {"filename": "x.md", "status": "something-new"},
+        {"filename": "x.md"},
+        {"status": "added"},
+        "x.md",
+    ],
+)
+def test_api_refuses_a_file_entry_it_cannot_read_with_certainty(entry: object) -> None:
+    with pytest.raises(SourceError):
+        api({f"{PULL}/files": [entry]}).changes()
+
+
+def test_api_marks_symlinks_and_submodules_from_the_head_tree() -> None:
+    tree = {
+        "truncated": False,
+        "tree": [
+            {"path": "docs/alias.md", "mode": "120000", "type": "blob"},
+            {"path": "vendor/lib", "mode": "160000", "type": "commit"},
+            {"path": "README.md", "mode": "100644", "type": "blob"},
+        ],
+    }
+    files = [
+        {"filename": "docs/alias.md", "status": "added"},
+        {"filename": "vendor/lib", "status": "modified"},
+        {"filename": "README.md", "status": "modified"},
+    ]
+    assert api({f"{PULL}/files": files, TREE: tree}).changes() == (
+        Change("docs/alias.md", "added", "symlink"),
+        Change("vendor/lib", "modified", "submodule"),
+        Change("README.md", "modified"),
+    )
+
+
+@pytest.mark.parametrize("tree", [None, {"tree": [], "truncated": True}, {"truncated": False}, []])
+def test_api_refuses_a_tree_it_cannot_read_completely(tree: object) -> None:
+    files = [{"filename": "a.md", "status": "added"}]
+    with pytest.raises(SourceError, match="tree of the head commit"):
+        api({f"{PULL}/files": files, TREE: tree}).changes()
 
 
 def test_api_base_runs_history_and_files() -> None:
-    first, second = "1" * 40, "2" * 40
+    first = "1" * 40
     source = api(
         {
             "repos/owner/name/contents/factory/runs": [
                 {"name": "20261101-0900-earlier", "type": "dir"},
                 {"name": ".gitkeep", "type": "file"},
             ],
-            "repos/owner/name/pulls/7/commits": [
-                {"sha": first, "parents": [{"sha": "b" * 40}]},
-                {"sha": second, "parents": [{"sha": first}]},
+            f"{PULL}/commits": [
+                {"sha": first, "parents": [{"sha": BASE}]},
+                {"sha": HEAD, "parents": [{"sha": first}]},
             ],
             f"repos/owner/name/commits/{first}": {
                 "files": [{"filename": "s.md", "status": "added"}]
             },
-            f"repos/owner/name/commits/{second}": {
+            f"repos/owner/name/commits/{HEAD}": {
                 "files": [{"filename": "w.md", "status": "modified"}]
             },
             "repos/owner/name/contents/factory/runs/x y/spec.md": "the spec",
-        }
+        },
+        commits=2,
     )
     assert source.base_runs("factory/runs/") == {"20261101-0900-earlier"}
     history = source.history()
@@ -181,26 +274,51 @@ def test_api_base_runs_history_and_files() -> None:
 
 
 def test_api_history_reports_merges_and_long_pull_requests() -> None:
-    merge = api(
-        {
-            "repos/owner/name/pulls/7/commits": [
-                {"sha": "1" * 40, "parents": [{"sha": "x"}, {"sha": "y"}]}
-            ]
-        }
-    )
+    merge = api({f"{PULL}/commits": [{"sha": HEAD, "parents": [{"sha": "x"}, {"sha": "y"}]}]})
     assert "merge commit" in str(merge.history().problem)
-    many = [{"sha": f"{index:040x}", "parents": [{"sha": "p"}]} for index in range(100)]
+    many = [
+        {"sha": f"{index:040x}", "parents": [{"sha": f"{index - 1:040x}"}]} for index in range(100)
+    ]
     long = api(
-        {f"repos/owner/name/pulls/7/commits#{page}": many for page in (1, 2, 3)}
+        {f"{PULL}/commits#{page}": many for page in (1, 2, 3)}
         | {f"repos/owner/name/commits/{index:040x}": {"files": []} for index in range(100)}
     )
     assert "250 commits or more" in str(long.history().problem)
 
 
+def test_api_history_must_be_one_line_that_ends_at_the_head_and_matches_the_count() -> None:
+    first, stray = "1" * 40, "2" * 40
+    files = {f"repos/owner/name/commits/{sha}": {"files": []} for sha in (first, stray, HEAD)}
+    broken = [
+        {"sha": first, "parents": [{"sha": BASE}]},
+        {"sha": HEAD, "parents": [{"sha": stray}]},
+    ]
+    with pytest.raises(SourceError, match="not one unbroken line"):
+        api(files | {f"{PULL}/commits": broken}).history()
+    elsewhere = [{"sha": first, "parents": [{"sha": BASE}]}]
+    with pytest.raises(SourceError, match="do not end at the head"):
+        api(files | {f"{PULL}/commits": elsewhere}).history()
+    with pytest.raises(SourceError, match="listed 1 commits, but the pull request reports 3"):
+        api(files | {f"{PULL}/commits": elsewhere}, commits=3).history()
+
+
+def test_api_refuses_a_commit_without_its_file_list() -> None:
+    commits = [{"sha": HEAD, "parents": [{"sha": BASE}]}]
+    for answer in ({}, {"files": None}, None):
+        with pytest.raises(SourceError, match="could not be read with its files"):
+            api({f"{PULL}/commits": commits, f"repos/owner/name/commits/{HEAD}": answer}).history()
+
+
+def test_api_notices_a_pull_request_that_moved() -> None:
+    same = {PULL: {"head": {"sha": HEAD}, "base": {"sha": BASE}}}
+    assert api(same).moved() is False
+    assert api({PULL: {"head": {"sha": "c" * 40}, "base": {"sha": BASE}}}).moved() is True
+    assert api({PULL: {"head": {"sha": HEAD}, "base": {"sha": "c" * 40}}}).moved() is True
+    assert api({PULL: {}}).moved() is True
+
+
 def test_unexpected_api_answers_are_errors() -> None:
     with pytest.raises(SourceError):
-        api({"repos/owner/name/pulls/7/files": {"message": "Not Found"}}).changes()
-    with pytest.raises(SourceError):
-        api({"repos/owner/name/pulls/7/files": [{"status": "added"}]}).changes()
+        api({f"{PULL}/files": {"message": "Not Found"}}).changes()
     with pytest.raises(SourceError):
         api({}).pull_request()

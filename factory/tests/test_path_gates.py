@@ -334,6 +334,31 @@ def test_deleting_a_high_risk_file_is_high_risk_too() -> None:
     assert risk([Change("apps/api/tests/unit/rating/golden.yaml", "removed")]).status == "fail"
 
 
+def test_a_symlink_or_a_submodule_needs_the_label_wherever_it_is() -> None:
+    for change in (
+        Change("docs/alias.md", "added", "symlink"),
+        Change("README.md", "modified", "symlink"),
+        Change("vendor/lib", "added", "submodule"),
+        Change("vendor/lib", "modified", "submodule"),
+    ):
+        refused = risk([change])
+        assert refused.status == "fail", change
+        assert "needs a person" in refused.details[0]
+        assert risk([change], approved=True).status == "pass"
+
+
+def test_a_new_run_folder_holds_the_five_record_files_and_nothing_else() -> None:
+    ordinary = [
+        Change(f"factory/runs/{RUN}/{name}", "added")
+        for name in ("intent.md", "spec.md", "verify.md", "decision.md", "run.json")
+    ]
+    assert risk(ordinary).status == "pass"
+    for extra in ("helper.py", "conftest.py", "notes/more.md", "spec.md/x", "SPEC.md"):
+        result = risk([*ordinary, Change(f"factory/runs/{RUN}/{extra}", "added")])
+        assert result.status == "fail", extra
+        assert "A run folder holds only" in result.details[0]
+
+
 def test_run_records_are_append_only() -> None:
     old = "20261101-0900-earlier"
     for change in (

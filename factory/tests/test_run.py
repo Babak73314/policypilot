@@ -254,12 +254,23 @@ def test_output_in_actions_cannot_issue_workflow_commands(
 RUN = "20261201-0900-add-note"
 
 
+class Then:
+    """An answer that changes: the first value once, the second from then on."""
+
+    def __init__(self, first: object, later: object) -> None:
+        self.values = [first, later]
+
+    def next(self) -> object:
+        return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
+
 class Canned:
     def __init__(self, answers: dict[str, object]) -> None:
         self.answers = answers
 
     def json(self, path: str, query: Mapping[str, str | int] | None = None) -> object:
-        return self.answers.get(path)
+        answer = self.answers.get(path)
+        return answer.next() if isinstance(answer, Then) else answer
 
     def text(self, path: str, query: Mapping[str, str | int] | None = None) -> str | None:
         answer = self.answers.get(path)
@@ -269,7 +280,7 @@ class Canned:
 def pull_request(
     files: list[dict[str, str]], *, labels: list[str], spec: str | None
 ) -> dict[str, object]:
-    head, base, first, second = "a" * 40, "b" * 40, "1" * 40, "2" * 40
+    head, base, first = "a" * 40, "b" * 40, "1" * 40
     run_files = [f for f in files if f["filename"].startswith("factory/runs/")]
     other = [f for f in files if not f["filename"].startswith("factory/runs/")]
     return {
@@ -277,14 +288,17 @@ def pull_request(
             "head": {"sha": head},
             "base": {"sha": base},
             "labels": [{"name": name} for name in labels],
+            "changed_files": len(files),
+            "commits": 2,
         },
         "repos/owner/name/pulls/7/files": files,
         "repos/owner/name/pulls/7/commits": [
             {"sha": first, "parents": [{"sha": base}]},
-            {"sha": second, "parents": [{"sha": first}]},
+            {"sha": head, "parents": [{"sha": first}]},
         ],
         f"repos/owner/name/commits/{first}": {"files": run_files},
-        f"repos/owner/name/commits/{second}": {"files": other},
+        f"repos/owner/name/commits/{head}": {"files": other},
+        f"repos/owner/name/git/trees/{head}": {"tree": [], "truncated": False},
         f"repos/owner/name/contents/factory/runs/{RUN}/spec.md": spec,
     }
 
@@ -379,3 +393,34 @@ def test_the_anchor_fails_a_stale_run_and_a_malformed_policy(
     code, _ = anchor(answers, small, tmp_path, monkeypatch, "labeled")
     assert code == 1
     assert "could not run" in capsys.readouterr().out
+
+
+def test_the_anchor_fails_when_what_it_read_may_be_incomplete_or_mixed(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    files = [{"filename": "docs/x.md", "status": "added"}]
+    short = pull_request(files, labels=[], spec=None)
+    short["repos/owner/name/pulls/7"]["changed_files"] = 2  # type: ignore[index]
+    code, _ = anchor(short, small, tmp_path, monkeypatch, "synchronize")
+    assert code == 1
+    assert "listed 1 files, but the pull request reports 2" in capsys.readouterr().out
+
+    moving = pull_request(files, labels=[], spec=None)
+    before = moving["repos/owner/name/pulls/7"]
+    after = {**before, "head": {"sha": "c" * 40}}  # type: ignore[dict-item]
+    moving["repos/owner/name/pulls/7"] = Then(before, after)
+    code, _ = anchor(moving, small, tmp_path, monkeypatch, "synchronize")
+    assert code == 1
+    assert "changed while it was being read" in capsys.readouterr().out
+
+    link = pull_request([{"filename": "docs/alias.md", "status": "added"}], labels=[], spec=None)
+    link[f"repos/owner/name/git/trees/{'a' * 40}"] = {
+        "truncated": False,
+        "tree": [{"path": "docs/alias.md", "mode": "120000", "type": "blob"}],
+    }
+    code, record = anchor(link, small, tmp_path, monkeypatch, "synchronize")
+    assert code == 1
+    assert record["gates"]["risk"]["data"]["paths"] == ["docs/alias.md"]  # type: ignore[index]

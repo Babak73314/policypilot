@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol
 
-from factory.gates.model import Change, Commit, History, Op
+from factory.gates.model import Change, Commit, History, Kind, Op
 
 MAX_API_FILES = 3000
 MAX_API_COMMITS = 250
@@ -58,15 +58,28 @@ def _git(repo: Path, *args: str) -> bytes:
     return done.stdout
 
 
-def _name_status(raw: bytes) -> tuple[Change, ...]:
-    """Parse `--name-status -z --no-renames` output: status, NUL, path, NUL, ..."""
+_SPECIAL_MODES: dict[str, Kind] = {"120000": "symlink", "160000": "submodule"}
+# Never let repository configuration (.gitmodules, diff.ignoreSubmodules) hide a change.
+_DIFF = ("--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none", "-z")
+
+
+def _raw_changes(raw: bytes) -> tuple[Change, ...]:
+    """Parse `--raw -z` output: ':oldmode newmode oldsha newsha status', NUL, path, NUL, ..."""
     fields = raw.decode("utf-8", errors="surrogateescape").split("\0")
-    ops: dict[str, Op] = {"A": "added", "D": "removed"}
-    changes = [
-        Change(path, ops.get(status[:1], "modified"))
-        for status, path in zip(fields[0::2], fields[1::2], strict=False)
-        if status
-    ]
+    changes: list[Change] = []
+    for meta, path in zip(fields[0::2], fields[1::2], strict=False):
+        if not meta:
+            continue
+        parts = meta.lstrip(":").split(" ")
+        if len(parts) != 5 or not path:
+            raise SourceError("git returned a change line the gates do not understand")
+        old_mode, new_mode, _, _, status = parts
+        op: Op = {"A": "added", "D": "removed"}.get(status[:1], "modified")  # type: ignore[assignment]
+        kind: Kind = next(
+            (_SPECIAL_MODES[mode] for mode in (new_mode, old_mode) if mode in _SPECIAL_MODES),
+            "file",
+        )
+        changes.append(Change(path, op, kind))
     return tuple(changes)
 
 
@@ -87,8 +100,7 @@ class GitSource:
         return _git(self.repo, "rev-parse", "--verify", f"{revision}^{{commit}}").decode().strip()
 
     def changes(self) -> tuple[Change, ...]:
-        raw = _git(self.repo, "diff", "--name-status", "--no-renames", "-z", self.base, self.head)
-        return _name_status(raw)
+        return _raw_changes(_git(self.repo, "diff", *_DIFF, self.base, self.head))
 
     def base_runs(self, records: str) -> frozenset[str]:
         raw = _git(self.repo, "ls-tree", "-d", "-z", "--name-only", self.base, records)
@@ -102,11 +114,8 @@ class GitSource:
         shas = _git(self.repo, "rev-list", "--reverse", "--topo-order", span).decode().split()
         commits = []
         for sha in shas:
-            raw = _git(
-                self.repo, "diff-tree", "--root", "-r", "--no-commit-id",
-                "--name-status", "--no-renames", "-z", sha,
-            )  # fmt: skip
-            commits.append(Commit(sha, _name_status(raw)))
+            raw = _git(self.repo, "diff-tree", "--root", "-r", "--no-commit-id", *_DIFF, sha)
+            commits.append(Commit(sha, _raw_changes(raw)))
         return History(tuple(commits))
 
     def _text(self, commit: str, path: str) -> str | None:
@@ -211,10 +220,22 @@ class GhCliTransport:
         return None if body is None else body.decode("utf-8", errors="replace")
 
 
-def _file_changes(files: object) -> list[Change]:
-    """Turn the API's file entries into changes (a rename is a removal and an addition)."""
+_STATUSES: dict[str, Op] = {
+    "added": "added",
+    "copied": "added",
+    "removed": "removed",
+    "modified": "modified",
+    "changed": "modified",
+}
+
+
+def _file_changes(files: object, modes: Mapping[str, Kind] | None = None) -> list[Change]:
+    """Turn the API's file entries into changes (a rename is a removal and an addition).
+
+    An entry the gates cannot read with certainty is an error, never a guess."""
     if not isinstance(files, list):
         raise SourceError("the API returned an unexpected file list")
+    kinds = modes or {}
     changes: list[Change] = []
     for entry in files:
         if not isinstance(entry, dict) or not isinstance(entry.get("filename"), str):
@@ -224,28 +245,44 @@ def _file_changes(files: object) -> list[Change]:
             entry["filename"],
             entry.get("previous_filename"),
         )
-        if status == "renamed" and isinstance(previous, str):
-            changes += [Change(previous, "removed"), Change(name, "added")]
-        elif status in ("added", "copied"):
-            changes.append(Change(name, "added"))
-        elif status == "removed":
-            changes.append(Change(name, "removed"))
+        kind = kinds.get(name, "file")
+        if status == "renamed":
+            if not isinstance(previous, str) or not previous:
+                raise SourceError("the API reported a rename without the old path")
+            changes += [Change(previous, "removed"), Change(name, "added", kind)]
+        elif isinstance(status, str) and status in _STATUSES:
+            changes.append(Change(name, _STATUSES[status], kind))
         else:
-            changes.append(Change(name, "modified"))
+            raise SourceError("the API reported a file status the gates do not know")
     return changes
 
 
 class ApiSource:
-    """A pull request read through the GitHub REST API."""
+    """A pull request read through the GitHub REST API.
+
+    The files and commits endpoints are addressed by pull request number, not by commit,
+    so what they return is checked against the pull request itself: the number of files
+    and commits it reports, an unbroken line of commits that ends at the head under
+    review, and (see `moved`) a head and base that are still the same afterwards."""
 
     def __init__(
-        self, transport: Transport, repository: str, number: int, base_sha: str, head_sha: str
+        self,
+        transport: Transport,
+        repository: str,
+        number: int,
+        base_sha: str,
+        head_sha: str,
+        *,
+        files: int | None = None,
+        commits: int | None = None,
     ) -> None:
         self.transport = transport
         self.repository = repository
         self.number = number
         self.base_sha = base_sha
         self.head_sha = head_sha
+        self.expected_files = files
+        self.expected_commits = commits
 
     def _pages(self, path: str, limit: int) -> list[object]:
         items: list[object] = []
@@ -267,9 +304,44 @@ class ApiSource:
             raise SourceError("the pull request could not be read")
         return data
 
+    def moved(self) -> bool:
+        """Whether the pull request's head or base changed since this source was made."""
+        now = self.pull_request()
+        head, base = now.get("head"), now.get("base")
+        return (
+            not isinstance(head, dict)
+            or not isinstance(base, dict)
+            or head.get("sha") != self.head_sha
+            or base.get("sha") != self.base_sha
+        )
+
+    def _special_paths(self) -> dict[str, Kind]:
+        """Paths of the head tree that are symbolic links or submodule links."""
+        tree = self.transport.json(
+            f"repos/{self.repository}/git/trees/{self.head_sha}", {"recursive": 1}
+        )
+        if not isinstance(tree, dict) or tree.get("truncated") is not False:
+            raise SourceError("the tree of the head commit could not be read completely")
+        entries = tree.get("tree")
+        if not isinstance(entries, list):
+            raise SourceError("the tree of the head commit has no entries")
+        special: dict[str, Kind] = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                raise SourceError("the tree of the head commit holds an unexpected entry")
+            mode = entry.get("mode")
+            if isinstance(mode, str) and mode in _SPECIAL_MODES:
+                special[entry["path"]] = _SPECIAL_MODES[mode]
+        return special
+
     def changes(self) -> tuple[Change, ...]:
         files = self._pages(f"repos/{self.repository}/pulls/{self.number}/files", MAX_API_FILES)
-        return tuple(_file_changes(files))
+        if self.expected_files is not None and len(files) != self.expected_files:
+            raise SourceError(
+                f"the API listed {len(files)} files, but the pull request reports "
+                f"{self.expected_files}"
+            )
+        return tuple(_file_changes(files, self._special_paths()))
 
     def base_runs(self, records: str) -> frozenset[str]:
         listing = self.transport.json(
@@ -294,7 +366,13 @@ class ApiSource:
             )
         except TooManyError:
             return History((), f"it has {MAX_API_COMMITS} commits or more")
+        if self.expected_commits is not None and len(listed) != self.expected_commits:
+            raise SourceError(
+                f"the API listed {len(listed)} commits, but the pull request reports "
+                f"{self.expected_commits}"
+            )
         commits: list[Commit] = []
+        previous: str | None = None
         for entry in listed:
             if not isinstance(entry, dict) or not isinstance(entry.get("sha"), str):
                 raise SourceError("the API returned an unexpected commit entry")
@@ -302,7 +380,13 @@ class ApiSource:
             parents = entry.get("parents")
             if not isinstance(parents, list) or len(parents) != 1:
                 return History((), "it contains a merge commit; rebase the branch instead")
+            parent = parents[0].get("sha") if isinstance(parents[0], dict) else None
+            if previous is not None and parent != previous:
+                raise SourceError("the commits the API listed are not one unbroken line")
             commits.append(Commit(sha, tuple(self._commit_files(sha))))
+            previous = sha
+        if previous is not None and previous != self.head_sha:
+            raise SourceError("the commits the API listed do not end at the head under review")
         return History(tuple(commits))
 
     def _commit_files(self, sha: str) -> list[Change]:
@@ -312,13 +396,13 @@ class ApiSource:
             data = self.transport.json(
                 f"repos/{self.repository}/commits/{sha}", {"per_page": _PAGE, "page": page}
             )
-            if not isinstance(data, dict):
-                raise SourceError("a commit could not be read")
-            batch = data.get("files") or []
+            if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+                raise SourceError("a commit could not be read with its files")
+            batch = data["files"]
             changes += _file_changes(batch)
             if len(changes) >= MAX_API_FILES:
                 raise SourceError("a commit changes too many files to check")
-            if not isinstance(batch, list) or len(batch) < _PAGE:
+            if len(batch) < _PAGE:
                 return changes
             page += 1
 

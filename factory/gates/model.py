@@ -6,15 +6,20 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 Op = Literal["added", "modified", "removed"]
+Kind = Literal["file", "symlink", "submodule"]
 Status = Literal["pass", "fail", "skipped"]
 
 
 @dataclass(frozen=True)
 class Change:
-    """One changed file. A rename is two changes: the old path removed, the new one added."""
+    """One changed file. A rename is two changes: the old path removed, the new one added.
+
+    `kind` is what the path is in git: an ordinary file, a symbolic link or a submodule
+    link. The gates read ordinary files; the other two need a person."""
 
     path: str
     op: Op
+    kind: Kind = "file"
 
 
 @dataclass(frozen=True)

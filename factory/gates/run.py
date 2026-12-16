@@ -275,7 +275,18 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
             "this run is stale: the pull request has moved on since the event that started it"
         )
 
-    source = ApiSource(transport, repository, number, base_sha, head_sha)
+    counts = {key: current.get(key) for key in ("changed_files", "commits")}
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in counts.values()):
+        raise GateRunError("the pull request does not report how many files and commits it has")
+    source = ApiSource(
+        transport,
+        repository,
+        number,
+        base_sha,
+        head_sha,
+        files=counts["changed_files"],  # type: ignore[arg-type]
+        commits=counts["commits"],  # type: ignore[arg-type]
+    )
     base_policy = _load(Path(args.base_root).resolve())
     if base_policy is None:
         raise GateRunError(f"the base branch has no {POLICY_PATH}")
@@ -289,6 +300,11 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
         "The price gate runs in the pull request's own job.",
     ]
     results = evaluate(source, policy, approved=approved, pricer=None)
+    if source.moved():
+        raise GateRunError(
+            "the pull request changed while it was being read, so what was read may mix "
+            "two versions of it; the run for the new version judges it"
+        )
     return report.as_record("anchor", base_sha, head_sha, results, notes), results, notes
 
 
