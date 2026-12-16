@@ -218,6 +218,22 @@ def test_the_snapshot_prices_the_tree_it_is_given_and_no_other(tree: Path, tmp_p
         take_snapshot(empty, sys.executable)
 
 
+def test_the_engine_being_priced_inherits_nothing_from_the_gates_environment(
+    tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pull request job holds a read-only token while it prices the pull request's
+    engine. The engine's process is given PATH and LANG, not the job's environment."""
+    monkeypatch.setenv("GITHUB_TOKEN", "not-a-real-token")
+    engine = tree / "apps/api/src/policypilot/domain/rating/engine.py"
+    engine.write_text(
+        engine.read_text()
+        + "\nimport os\n"
+        + "if sorted(os.environ) != ['LANG', 'PATH', 'SEED_DIR']:\n"
+        + "    raise SystemExit('unexpected environment: ' + ', '.join(sorted(os.environ)))\n"
+    )
+    assert take_snapshot(tree, sys.executable)["cases"]
+
+
 def test_a_broken_engine_is_an_error_not_a_pass(tree: Path) -> None:
     (tree / ENGINE).write_text("def broken(:\n", encoding="utf-8")
     with pytest.raises(SnapshotError, match="SyntaxError"):

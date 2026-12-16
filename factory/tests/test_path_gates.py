@@ -248,6 +248,11 @@ def test_a_change_can_add_rules_but_not_remove_them() -> None:
         policy_text(checks=""),
         policy_text(checks="required_checks: api\n"),
         policy_text(checks="required_checks:\n  - api\n  - api\n"),
+        policy_text(label="approved/../../pulls"),
+        policy_text(label="needs review"),
+        policy_text(label="-x"),
+        policy_text(branch="main..other"),
+        policy_text(branch="--all"),
     ],
 )
 def test_a_malformed_policy_is_an_error(text: str) -> None:

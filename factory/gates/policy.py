@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,6 +10,9 @@ from factory.gates import patterns
 from factory.gates.subset_yaml import SubsetYamlError, parse
 
 POLICY_PATH = "factory/policy.yaml"
+# The label is put into an API address and the branch into a git revision.
+_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,49}")
+_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
 _KEYS = {
     "version",
     "approval_label",
@@ -80,6 +84,11 @@ def parse_policy(text: str) -> Policy:
     if isinstance(max_returns, bool) or not isinstance(max_returns, int):
         raise PolicyError("'max_returns' must be a whole number")
     records = _text(document, "records")
+    label, branch = _text(document, "approval_label"), _text(document, "protected_branch")
+    if not _LABEL.fullmatch(label):
+        raise PolicyError("'approval_label' may hold letters, digits, '.', '_' and '-' only")
+    if not _BRANCH.fullmatch(branch) or ".." in branch:
+        raise PolicyError("'protected_branch' is not a plain branch name")
     checks = document.get("required_checks")
     if (
         not isinstance(checks, list)
@@ -106,8 +115,8 @@ def parse_policy(text: str) -> Policy:
     except patterns.PatternError as error:
         raise PolicyError(str(error)) from error
     return Policy(
-        approval_label=_text(document, "approval_label"),
-        protected_branch=_text(document, "protected_branch"),
+        approval_label=label,
+        protected_branch=branch,
         max_returns=max_returns,
         required_checks=tuple(str(name) for name in checks),
         records=records,

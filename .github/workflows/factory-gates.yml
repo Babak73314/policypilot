@@ -1,4 +1,5 @@
-# The agent factory's own checks. No job here uses a secret or calls a model.
+# The agent factory's own checks. No job here uses a configured secret or calls a model.
+# The gates job reads the pull request's labels with its own read-only token.
 #
 #   factory-tests   lint, types and unit tests of the gates, the hooks and the record tool
 #   factory-gates   the three deterministic gates on a pull request's merge commit:
@@ -58,6 +59,9 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Check out the merge commit
         uses: actions/checkout@v7
@@ -78,6 +82,12 @@ jobs:
           (cd base/apps/api && uv sync --frozen)
           (cd head/apps/api && uv sync --frozen)
       - name: Scope, risk and price-difference gates
+        env:
+          # Read-only, and for this step only: the approval label counts only while it
+          # is still on the pull request, which this step asks the API. The pull
+          # request's engine runs in a child process that is given PATH and LANG and
+          # nothing else. The token can write nothing, and what it can read is public.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           # The gate code and the fixed price inputs come from the base branch. Only a pull
           # request that introduces the factory is judged by its own copy.

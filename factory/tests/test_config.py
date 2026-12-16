@@ -190,24 +190,36 @@ def test_the_anchor_never_touches_the_pull_requests_code_or_text() -> None:
     interpolated = set(re.findall(r"\$\{\{\s*(.*?)\s*\}\}", body))
     assert interpolated == {
         "github.token",
-        "github.event.pull_request.number",
         "!cancelled() && needs.factory-approval-reset.result != 'failure'",
     }
     for job in workflow["jobs"].values():
         for step in job["steps"]:
             assert "${{" not in step.get("run", ""), "no expression inside a shell command"
+            if "uses" in step:
+                # The only checkout is the default one: the base branch, without its token.
+                assert step["uses"].startswith("actions/checkout@")
+                assert step["with"] == {"persist-credentials": False}
 
 
-def test_only_the_label_reset_can_write_and_it_has_no_checkout() -> None:
+def test_only_the_approval_reset_can_write_and_only_to_pull_requests() -> None:
     jobs = yaml.safe_load(ANCHOR)["jobs"]
-    assert jobs["factory-approval-reset"]["permissions"] == {"pull-requests": "write"}
-    assert not any("uses" in step for step in jobs["factory-approval-reset"]["steps"])
-    assert jobs["factory-anchor"]["permissions"] == {"contents": "read", "pull-requests": "read"}
-    (checkout, gates) = jobs["factory-anchor"]["steps"]
-    assert checkout["uses"].startswith("actions/checkout@")
-    assert checkout["with"] == {"persist-credentials": False}
-    assert gates["run"] == "python3 -m factory.gates anchor"
-    assert f'/labels/{POLICY.approval_label}"' in ANCHOR
+    assert set(jobs) == {"factory-approval-reset", "factory-anchor"}
+    reset, anchor = jobs["factory-approval-reset"], jobs["factory-anchor"]
+    assert reset["permissions"] == {"contents": "read", "pull-requests": "write"}
+    assert anchor["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert [step.get("run") for step in reset["steps"]] == [
+        None,
+        "python3 -m factory.gates reset-approval",
+    ]
+    assert [step.get("run") for step in anchor["steps"]] == [
+        None,
+        "python3 -m factory.gates anchor",
+    ]
+    # The reset runs when the head commit changes, and the anchor waits for it.
+    assert "labeled" in reset["if"]
+    assert anchor["needs"] == "factory-approval-reset"
+    # The label's name comes from the base branch's policy, not from the workflow.
+    assert POLICY.approval_label not in uncommented(ANCHOR)
 
 
 def test_the_gates_workflow_needs_no_secret_and_reads_no_pull_request_text() -> None:
@@ -215,11 +227,20 @@ def test_the_gates_workflow_needs_no_secret_and_reads_no_pull_request_text() -> 
     assert workflow["permissions"] == {"contents": "read"}
     assert set(workflow["jobs"]) == {"factory-tests", "factory-gates"}
     body = uncommented(GATES)
-    for forbidden in ("secrets.", "github.token", "head_ref", "pull_request.title", "API_KEY"):
+    for forbidden in ("secrets.", "head_ref", "pull_request.title", "API_KEY", "write"):
         assert forbidden not in body, forbidden
     for job in workflow["jobs"].values():
         for step in job["steps"]:
             assert "${{" not in step.get("run", "")
+    # The job's own read-only token reaches one step: the one that asks whether the
+    # approval label is still on the pull request.
+    gates = workflow["jobs"]["factory-gates"]
+    assert gates["permissions"] == {"contents": "read", "pull-requests": "read"}
+    with_token = [step for step in gates["steps"] if "github.token" in str(step)]
+    assert len(with_token) == 1
+    assert with_token[0]["env"] == {"GITHUB_TOKEN": "${{ github.token }}"}
+    assert "factory.gates ci" in with_token[0]["run"]
+    assert "github.token" not in str(workflow["jobs"]["factory-tests"])
     label_events = {"labeled", "unlabeled"}
     for text in (ANCHOR, GATES):
         types = set(

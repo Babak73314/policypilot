@@ -11,7 +11,6 @@ import pytest
 
 from conftest import REPO, apply_fixture, commit, git, spec_text, write
 from factory.gates import run
-from factory.gates.run import approval_in_force
 
 LABEL = "human-approved"
 
@@ -129,26 +128,43 @@ def test_an_error_is_a_failure(
     assert "could not run" in capsys.readouterr().out
 
 
-# --------------------------------------------------------------------------- approval
+class Then:
+    """An answer that changes: the first value once, the second from then on."""
+
+    def __init__(self, first: object, later: object) -> None:
+        self.values = [first, later]
+
+    def next(self) -> object:
+        return self.values.pop(0) if len(self.values) > 1 else self.values[0]
 
 
-@pytest.mark.parametrize(
-    ("action", "labels", "expected"),
-    [
-        ("labeled", [LABEL], True),
-        ("unlabeled", [LABEL, "documentation"], True),
-        ("labeled", ["documentation"], False),
-        ("synchronize", [LABEL], False),
-        ("opened", [LABEL], False),
-        ("reopened", [LABEL], False),
-        (None, [LABEL], False),
-        ("edited", [LABEL], False),
-    ],
-)
-def test_the_label_counts_only_in_a_run_started_by_a_label_event(
-    action: str | None, labels: list[str], expected: bool
-) -> None:
-    assert approval_in_force(action, labels, LABEL) is expected
+class Canned:
+    """Stands in for the API: fixed answers by path, and a note of what was deleted."""
+
+    def __init__(self, answers: dict[str, object]) -> None:
+        self.answers = answers
+        self.deleted: list[str] = []
+
+    def json(self, path: str, query: Mapping[str, str | int] | None = None) -> object:
+        answer = self.answers.get(path)
+        return answer.next() if isinstance(answer, Then) else answer
+
+    def text(self, path: str, query: Mapping[str, str | int] | None = None) -> str | None:
+        answer = self.answers.get(path)
+        return answer if isinstance(answer, str) else None
+
+    def delete(self, path: str) -> bool:
+        self.deleted.append(path)
+        return True
+
+
+def api(monkeypatch: pytest.MonkeyPatch, answers: dict[str, object]) -> Canned:
+    """Let the gates read `answers` where they would call the GitHub API."""
+    canned = Canned(answers)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/name")
+    monkeypatch.setenv("GITHUB_TOKEN", "not-a-real-token")
+    monkeypatch.setattr(run, "UrllibTransport", lambda *_: canned)
+    return canned
 
 
 # --------------------------------------------------------------------------- pull request job
@@ -169,18 +185,35 @@ def merge_ref(tree: Path, fixture: str, tmp_path: Path) -> tuple[Path, Path]:
     return base_root, tree
 
 
-def event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str, labels: list[str]) -> None:
-    path = tmp_path / "event.json"
-    payload = {
+def event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    *,
+    head: str,
+    label: str | None = None,
+    now: tuple[list[str], str] | None = None,
+) -> None:
+    """The event that starts a pull request job: its action, the head commit it names and
+    the label it is about. `now` is the pull request as the API shows it during the run,
+    its labels and its head; without it the API has no answer."""
+    payload: dict[str, object] = {
         "action": action,
-        "pull_request": {
-            "number": 7,
-            "labels": [{"name": name} for name in labels],
-            "head": {"sha": "a" * 40},
-        },
+        "pull_request": {"number": 7, "head": {"sha": head}},
     }
+    if label is not None:
+        payload["label"] = {"name": label}
+    path = tmp_path / "event.json"
     path.write_text(json.dumps(payload))
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(path))
+    answers: dict[str, object] = {}
+    if now is not None:
+        labels, live_head = now
+        answers["repos/owner/name/pulls/7"] = {
+            "head": {"sha": live_head},
+            "labels": [{"name": name} for name in labels],
+        }
+    api(monkeypatch, answers)
 
 
 def ci(
@@ -193,28 +226,77 @@ def ci(
     return code, json.loads(output.read_text())["gates"]
 
 
+def tip_of(head_root: Path) -> str:
+    """The pull request's head commit: the second parent of the merge commit."""
+    return git(head_root, "rev-parse", "HEAD^2")
+
+
 def test_the_pull_request_job_judges_the_merge_commit(
     tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     base_root, head_root = merge_ref(tree, "declared-price-change", tmp_path)
+    tip = tip_of(head_root)
 
-    event(tmp_path, monkeypatch, "synchronize", [LABEL])
+    event(tmp_path, monkeypatch, "synchronize", head=tip, now=([LABEL], tip))
     code, gates = ci(base_root, head_root, tmp_path)
     assert code == 1
     assert statuses(gates) == {"scope": "pass", "risk": "fail", "price": "fail"}
 
-    event(tmp_path, monkeypatch, "labeled", [LABEL])
+    event(tmp_path, monkeypatch, "labeled", head=tip, label=LABEL, now=([LABEL], tip))
     code, gates = ci(base_root, head_root, tmp_path)
     assert code == 0
     assert statuses(gates) == {"scope": "pass", "risk": "pass", "price": "pass"}
     assert gates["price"]["data"]["differences"] > 0
 
 
+@pytest.mark.parametrize(
+    ("action", "label", "labels_now", "head_moved", "why"),
+    [
+        # A label left on the pull request, and an event about another label.
+        ("labeled", "documentation", [LABEL, "documentation"], False, "not started by"),
+        ("unlabeled", "documentation", [LABEL], False, "not started by"),
+        # The event that added the label, run again after the label was withdrawn.
+        ("labeled", LABEL, [], False, "no longer on"),
+        # The same, run again after a push.
+        ("labeled", LABEL, [LABEL], True, "new head commit"),
+        # The pull request cannot be read.
+        ("labeled", LABEL, None, False, "could not be read"),
+    ],
+)
+def test_the_pull_request_job_counts_the_label_only_for_the_commit_it_was_added_to(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    action: str,
+    label: str,
+    labels_now: list[str] | None,
+    head_moved: bool,
+    why: str,
+) -> None:
+    tree = small()
+    git(tree, "switch", "--quiet", "-c", "work")
+    write(tree, "factory/policy.yaml", (tree / "factory/policy.yaml").read_text() + "# edited\n")
+    commit(tree, "edit the policy")
+    git(tree, "switch", "--quiet", "--detach", "main")
+    git(tree, "merge", "--quiet", "--no-ff", "-m", "test merge", "work")
+    base_root = tmp_path / "base"
+    git(tree, "worktree", "add", "--quiet", "--detach", str(base_root), "HEAD^1")
+    tip = tip_of(tree)
+    now = None if labels_now is None else (labels_now, "c" * 40 if head_moved else tip)
+    event(tmp_path, monkeypatch, action, head=tip, label=label, now=now)
+    code, gates = ci(base_root, tree, tmp_path)
+    assert code == 1
+    assert gates["risk"]["status"] == "fail"
+    assert why in capsys.readouterr().out
+
+
 def test_the_label_does_not_excuse_an_undeclared_price_change(
     tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     base_root, head_root = merge_ref(tree, "silent-price-change", tmp_path)
-    event(tmp_path, monkeypatch, "labeled", [LABEL])
+    tip = tip_of(head_root)
+    event(tmp_path, monkeypatch, "labeled", head=tip, label=LABEL, now=([LABEL], tip))
     code, gates = ci(base_root, head_root, tmp_path)
     assert code == 1
     assert statuses(gates) == {"scope": "pass", "risk": "pass", "price": "fail"}
@@ -223,10 +305,20 @@ def test_the_label_does_not_excuse_an_undeclared_price_change(
 def test_the_pull_request_job_refuses_a_commit_that_is_not_a_merge(
     tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    event(tmp_path, monkeypatch, "opened", [])
+    event(tmp_path, monkeypatch, "opened", head="a" * 40)
     code = run.main(["ci", "--base-root", str(tree), "--head-root", str(tree)])
     assert code == 1
     assert "not the pull request's merge commit" in capsys.readouterr().out
+
+
+def test_the_pull_request_job_refuses_a_merge_of_another_head(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base_root, head_root = merge_ref(tree, "in-scope", tmp_path)
+    event(tmp_path, monkeypatch, "labeled", head="c" * 40, label=LABEL, now=([LABEL], "c" * 40))
+    code = run.main(["ci", "--base-root", str(base_root), "--head-root", str(head_root)])
+    assert code == 1
+    assert "not built from the event's head" in capsys.readouterr().out
 
 
 def test_output_in_actions_cannot_issue_workflow_commands(
@@ -253,29 +345,6 @@ def test_output_in_actions_cannot_issue_workflow_commands(
 # --------------------------------------------------------------------------- base-anchored job
 
 RUN = "20261201-0900-add-note"
-
-
-class Then:
-    """An answer that changes: the first value once, the second from then on."""
-
-    def __init__(self, first: object, later: object) -> None:
-        self.values = [first, later]
-
-    def next(self) -> object:
-        return self.values.pop(0) if len(self.values) > 1 else self.values[0]
-
-
-class Canned:
-    def __init__(self, answers: dict[str, object]) -> None:
-        self.answers = answers
-
-    def json(self, path: str, query: Mapping[str, str | int] | None = None) -> object:
-        answer = self.answers.get(path)
-        return answer.next() if isinstance(answer, Then) else answer
-
-    def text(self, path: str, query: Mapping[str, str | int] | None = None) -> str | None:
-        answer = self.answers.get(path)
-        return answer if isinstance(answer, str) else None
 
 
 def pull_request(
@@ -311,17 +380,20 @@ def anchor(
     monkeypatch: pytest.MonkeyPatch,
     action: str,
     *,
+    label: str | None = None,
     event_head: str = "a" * 40,
 ) -> tuple[int, dict[str, object]]:
     base_root = small()
+    payload: dict[str, object] = {
+        "action": action,
+        "pull_request": {"number": 7, "head": {"sha": event_head}},
+    }
+    if label is not None:
+        payload["label"] = {"name": label}
     path = tmp_path / "event.json"
-    path.write_text(
-        json.dumps({"action": action, "pull_request": {"number": 7, "head": {"sha": event_head}}})
-    )
+    path.write_text(json.dumps(payload))
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(path))
-    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/name")
-    monkeypatch.setenv("GITHUB_TOKEN", "not-a-real-token")
-    monkeypatch.setattr(run, "UrllibTransport", lambda *_: Canned(answers))
+    api(monkeypatch, answers)
     output = tmp_path / "anchor.json"
     code = run.main(["anchor", "--base-root", str(base_root), "--json", str(output)])
     return code, json.loads(output.read_text())
@@ -344,20 +416,33 @@ def test_the_anchor_passes_a_low_risk_run(
     assert record["where"] == "anchor"
 
 
-def test_the_anchor_holds_a_workflow_edit_until_a_label_event(
-    small: Callable[[], Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_the_anchor_holds_a_workflow_edit_until_the_label_is_added_to_that_commit(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     files = [{"filename": ".github/workflows/factory-gates.yml", "status": "modified"}]
-    answers = pull_request(files, labels=[LABEL], spec=None)
+    answers = pull_request(files, labels=[LABEL, "documentation"], spec=None)
     code, record = anchor(answers, small, tmp_path, monkeypatch, "synchronize")
     assert code == 1
     assert statuses(record["gates"]) == {"scope": "skipped", "risk": "fail"}  # type: ignore[arg-type]
-    code, record = anchor(answers, small, tmp_path, monkeypatch, "labeled")
+
+    # The label is on the pull request, but these events are about another label.
+    for action in ("labeled", "unlabeled"):
+        code, _ = anchor(answers, small, tmp_path, monkeypatch, action, label="documentation")
+        assert code == 1
+        assert "not started by adding" in capsys.readouterr().out
+
+    code, record = anchor(answers, small, tmp_path, monkeypatch, "labeled", label=LABEL)
     assert code == 0
-    code, _ = anchor(
-        pull_request(files, labels=[], spec=None), small, tmp_path, monkeypatch, "labeled"
-    )
+    assert "still on it" in capsys.readouterr().out
+
+    # The same event run again after the label was withdrawn.
+    withdrawn = pull_request(files, labels=[], spec=None)
+    code, _ = anchor(withdrawn, small, tmp_path, monkeypatch, "labeled", label=LABEL)
     assert code == 1
+    assert "no longer on the pull request" in capsys.readouterr().out
 
 
 def test_the_anchor_judges_by_the_base_policy_even_if_the_change_empties_it(
@@ -388,11 +473,13 @@ def test_the_anchor_fails_a_stale_run_and_a_malformed_policy(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     answers = pull_request([{"filename": "docs/x.md", "status": "added"}], labels=[], spec=None)
-    code, _ = anchor(answers, small, tmp_path, monkeypatch, "labeled", event_head="c" * 40)
+    code, _ = anchor(
+        answers, small, tmp_path, monkeypatch, "labeled", label=LABEL, event_head="c" * 40
+    )
     assert code == 1
     assert "stale" in capsys.readouterr().out
     answers["repos/owner/name/contents/factory/policy.yaml"] = "high: [broken"
-    code, _ = anchor(answers, small, tmp_path, monkeypatch, "labeled")
+    code, _ = anchor(answers, small, tmp_path, monkeypatch, "labeled", label=LABEL)
     assert code == 1
     assert "could not run" in capsys.readouterr().out
 
@@ -426,6 +513,119 @@ def test_the_anchor_fails_when_what_it_read_may_be_incomplete_or_mixed(
     code, record = anchor(link, small, tmp_path, monkeypatch, "synchronize")
     assert code == 1
     assert record["gates"]["risk"]["data"]["paths"] == ["docs/alias.md"]  # type: ignore[index]
+
+
+# --------------------------------------------------------------------------- approval reset
+
+PUSHED = "2026-12-16T10:00:00Z"
+LABEL_PATH = f"repos/owner/name/issues/7/labels/{LABEL}"
+
+
+def reset(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    *,
+    labels: list[str],
+    added_at: list[str],
+    events: object = None,
+) -> tuple[int, Canned]:
+    """Run the reset for an event whose head changed at PUSHED, on a pull request that
+    carries `labels` now and had the approval label added at each of `added_at`."""
+    path = tmp_path / "event.json"
+    path.write_text(
+        json.dumps({"action": action, "pull_request": {"number": 7, "updated_at": PUSHED}})
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(path))
+    listed = [{"event": "labeled", "label": {"name": LABEL}, "created_at": at} for at in added_at]
+    canned = api(
+        monkeypatch,
+        {
+            "repos/owner/name/pulls/7": {"labels": [{"name": name} for name in labels]},
+            "repos/owner/name/issues/7/events": listed if events is None else events,
+        },
+    )
+    return run.main(["reset-approval", "--base-root", str(small())]), canned
+
+
+@pytest.mark.parametrize("action", ["opened", "reopened", "synchronize"])
+def test_a_new_head_commit_withdraws_an_older_approval(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    action: str,
+) -> None:
+    code, canned = reset(
+        small, tmp_path, monkeypatch, action, labels=[LABEL], added_at=["2026-12-16T09:00:00Z"]
+    )
+    assert code == 0
+    assert canned.deleted == [LABEL_PATH]
+    assert "was withdrawn" in capsys.readouterr().out
+
+
+def test_an_approval_added_after_the_push_survives_a_late_or_repeated_reset(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[LABEL],
+        added_at=["2026-12-16T09:00:00Z", "2026-12-16T10:03:00Z"],
+    )
+    assert code == 0
+    assert canned.deleted == []
+    assert "it stays" in capsys.readouterr().out
+
+
+def test_the_reset_leaves_other_labels_and_other_events_alone(
+    small: Callable[[], Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, canned = reset(
+        small, tmp_path, monkeypatch, "synchronize", labels=["documentation"], added_at=[]
+    )
+    assert (code, canned.deleted) == (0, [])
+    for action in ("labeled", "unlabeled", "edited"):
+        code, canned = reset(
+            small, tmp_path, monkeypatch, action, labels=[LABEL], added_at=["2026-12-16T09:00:00Z"]
+        )
+        assert (code, canned.deleted) == (0, [])
+
+
+def test_the_reset_withdraws_when_it_cannot_tell_and_fails_when_it_cannot_read(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # No record of the label being added: withdrawn.
+    code, canned = reset(small, tmp_path, monkeypatch, "synchronize", labels=[LABEL], added_at=[])
+    assert (code, canned.deleted) == (0, [LABEL_PATH])
+    # More events than the reset reads: withdrawn.
+    monkeypatch.setattr(run, "MAX_EVENTS", 1)
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[LABEL],
+        added_at=["2026-12-16T10:03:00Z"],
+    )
+    assert (code, canned.deleted) == (0, [LABEL_PATH])
+    monkeypatch.undo()
+    # The list of events cannot be read: the job fails, and the anchor does not run.
+    capsys.readouterr()
+    code, canned = reset(
+        small, tmp_path, monkeypatch, "synchronize", labels=[LABEL], added_at=[], events="broken"
+    )
+    assert (code, canned.deleted) == (1, [])
+    assert "could not run" in capsys.readouterr().out
 
 
 def test_a_local_run_does_not_compare_prices_across_a_changed_dependency_lock(

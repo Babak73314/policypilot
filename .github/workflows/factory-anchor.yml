@@ -6,7 +6,8 @@
 # by code from the base branch. No text from the pull request (title, branch name, file
 # name) is put into a shell command. No secret is used and no model is called.
 #
-#   factory-approval-reset   a new head commit withdraws the approval label
+#   factory-approval-reset   when the head commit changes, withdraws an approval label
+#                            that is older than that change
 #   factory-anchor           the scope and risk gates, judged from the base branch
 #
 # The price gate has to run the pull request's code, so it is in factory-gates.yml.
@@ -20,34 +21,24 @@ permissions: {}
 
 jobs:
   factory-approval-reset:
-    # A person approves the commit they reviewed, not what is pushed after it. This job
-    # has no checkout and makes one fixed API call. It is the only job in the repository
-    # whose token can write, and it can write to pull requests only.
+    # A person approves the commit they reviewed, not what is pushed after it. This is
+    # the only job in the repository whose token can write, and it can write to pull
+    # requests only. The code it runs comes from the base branch.
     if: github.event.action != 'labeled' && github.event.action != 'unlabeled'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      contents: read
       pull-requests: write
     steps:
-      - name: Remove the approval label
+      - name: Check out the base branch (never the pull request)
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Withdraw an approval that is older than the head commit
         env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          case "${PR_NUMBER}" in
-            ''|*[!0-9]*) echo "::error::Unexpected pull request number."; exit 1 ;;
-          esac
-          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
-            --request DELETE \
-            --header "Authorization: Bearer ${GH_TOKEN}" \
-            --header "Accept: application/vnd.github+json" \
-            --header "X-GitHub-Api-Version: 2022-11-28" \
-            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/human-approved")
-          case "${status}" in
-            200) echo "The approval label was removed: the head commit changed." ;;
-            404) echo "The pull request did not carry the approval label." ;;
-            *) echo "::error::Removing the approval label failed with HTTP ${status}."; exit 1 ;;
-          esac
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m factory.gates reset-approval
 
   factory-anchor:
     needs: factory-approval-reset

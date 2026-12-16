@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -9,7 +12,7 @@ import pytest
 
 from conftest import commit, git, write
 from factory.gates.model import Change
-from factory.gates.sources import ApiSource, GitSource, SourceError
+from factory.gates.sources import ApiSource, GitSource, SourceError, UrllibTransport
 
 RUN = "20261201-0900-add-note"
 
@@ -322,3 +325,39 @@ def test_unexpected_api_answers_are_errors() -> None:
         api({f"{PULL}/files": {"message": "Not Found"}}).changes()
     with pytest.raises(SourceError):
         api({}).pull_request()
+
+
+class Opener:
+    """Stands in for the network: records the request and answers with a status."""
+
+    def __init__(self, status: int | None) -> None:
+        self.status = status
+        self.requests: list[urllib.request.Request] = []
+
+    def open(self, request: urllib.request.Request, timeout: int) -> io.BytesIO:
+        self.requests.append(request)
+        if self.status is None:
+            raise urllib.error.URLError("unreachable")
+        if self.status >= 300:
+            raise urllib.error.HTTPError(request.full_url, self.status, "", {}, io.BytesIO())  # type: ignore[arg-type]
+        return io.BytesIO(b"[]")
+
+
+def test_the_transport_deletes_one_address_and_reports_what_happened() -> None:
+    transport = UrllibTransport("https://api.example.com/", "not-a-real-token")
+    path = "repos/owner/name/issues/7/labels/human-approved"
+
+    for status in (200, 204, 404):  # gone now, or already gone
+        transport.opener = Opener(status)  # type: ignore[assignment]
+        assert transport.delete(path) is True
+        (request,) = transport.opener.requests  # type: ignore[attr-defined]
+        assert request.get_method() == "DELETE"
+        assert request.full_url == f"https://api.example.com/{path}"
+
+    for status in (403, 500, None):  # refused, broken, unreachable
+        transport.opener = Opener(status)  # type: ignore[assignment]
+        with pytest.raises(SourceError):
+            transport.delete(path)
+
+    with pytest.raises(SourceError):
+        UrllibTransport("http://api.example.com", "not-a-real-token")

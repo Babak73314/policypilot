@@ -3,12 +3,15 @@
     python -m factory.gates local  [--base REV] [--head REV] [--json FILE]
     python -m factory.gates ci     --base-root DIR --head-root DIR [--json FILE]
     python -m factory.gates anchor [--json FILE]
+    python -m factory.gates reset-approval
 
 `local` compares two commits of this repository and treats the approval label as absent.
 `ci` runs in a `pull_request` job on the merge commit: it reads the changed files from
 git and prices both trees. `anchor` runs in a `pull_request_target` job that has only the
 base branch on disk: it reads the pull request through the GitHub API, never executes
-anything from it, and runs the scope and risk gates only.
+anything from it, and runs the scope and risk gates only. `reset-approval` runs in the
+same kind of job when the head commit changes, and removes an approval label that is
+older than that change.
 
 The exit code is 0 when no gate failed and 1 otherwise, including on any error.
 """
@@ -28,7 +31,7 @@ import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from factory.gates import report
+from factory.gates import approval, report
 from factory.gates.model import GateResult
 from factory.gates.policy import POLICY_PATH, Policy, combine, load_policy, parse_policy
 from factory.gates.price import SnapshotError, price_gate, take_snapshot
@@ -39,11 +42,13 @@ from factory.gates.sources import (
     GhCliTransport,
     GitSource,
     Source,
+    SourceError,
+    TooManyError,
     Transport,
     UrllibTransport,
 )
 
-LABEL_EVENTS = ("labeled", "unlabeled")
+MAX_EVENTS = 5000
 PRICED_PATHS = ("apps/api/src", "data/seed")
 ENVIRONMENT = ("apps/api/uv.lock", "apps/api/pyproject.toml")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -55,16 +60,6 @@ Pricer = Callable[[], tuple[Snapshot, Snapshot]]
 
 class GateRunError(RuntimeError):
     """The gates could not be run at all. Treated as a failure."""
-
-
-def approval_in_force(action: str | None, labels: Sequence[str], label: str) -> bool:
-    """Whether the approval label counts for the commit under review.
-
-    It counts only in a run that a label event started. A run started by a push, or by
-    opening or reopening the pull request, never counts it, so an approval given for
-    one commit does not carry over to the next.
-    """
-    return action in LABEL_EVENTS and label in labels
 
 
 def evaluate(
@@ -192,18 +187,32 @@ def _event() -> dict[str, object]:
     return data
 
 
-def _action(event: dict[str, object]) -> str | None:
-    action = event.get("action")
-    return action if isinstance(action, str) else None
+def _api(event: dict[str, object]) -> tuple[UrllibTransport, str, int]:
+    """The API transport, the repository and the pull request number of an event."""
+    pull_request = event["pull_request"]
+    assert isinstance(pull_request, dict)
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    number = pull_request.get("number")
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if not token:
+        raise GateRunError("GITHUB_TOKEN is not set")
+    if (
+        not _REPOSITORY.fullmatch(repository)
+        or isinstance(number, bool)
+        or not isinstance(number, int)
+    ):
+        raise GateRunError("the repository or the pull request number is malformed")
+    api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    return UrllibTransport(api_url, token), repository, number
 
 
-def _labels(pull_request: dict[str, object]) -> list[str]:
-    raw = pull_request.get("labels")
-    if not isinstance(raw, list):
-        return []
-    return [
-        item["name"] for item in raw if isinstance(item, dict) and isinstance(item.get("name"), str)
-    ]
+def _live(event: dict[str, object]) -> dict[str, object] | None:
+    """The pull request as it is now, or None when it cannot be read."""
+    try:
+        transport, repository, number = _api(event)
+        return ApiSource(transport, repository, number, "", "").pull_request()
+    except (GateRunError, SourceError):
+        return None
 
 
 def run_ci(args: argparse.Namespace) -> tuple[dict[str, object], list[GateResult], list[str]]:
@@ -211,7 +220,6 @@ def run_ci(args: argparse.Namespace) -> tuple[dict[str, object], list[GateResult
     event = _event()
     pull_request = event["pull_request"]
     assert isinstance(pull_request, dict)
-    action = _action(event)
     parents = _git(head_root, "rev-list", "--parents", "-n", "1", "HEAD").split()
     if len(parents) != 3:
         raise GateRunError("the checked-out commit is not the pull request's merge commit")
@@ -222,8 +230,13 @@ def run_ci(args: argparse.Namespace) -> tuple[dict[str, object], list[GateResult
     base_policy, head_policy = _load(base_root), _load(head_root)
     notes = [] if base_policy is not None else [_bootstrap_note()]
     policy = combine(base_policy, head_policy)
-    approved = approval_in_force(action, _labels(pull_request), policy.approval_label)
-    notes.append(_approval_note(action, approved, policy))
+    # The event names the head commit, the checkout is GitHub's test merge of it.
+    if approval.head_sha(pull_request) != tip:
+        raise GateRunError("the checked-out merge commit is not built from the event's head")
+    # The pull request's live state is asked for only when this run could count the label.
+    live = _live(event) if approval.started_by_label(event, policy.approval_label) else None
+    approved, reason = approval.in_force(event, live, policy.approval_label)
+    notes.append(f"Approval: {reason}.")
 
     def pricer() -> tuple[Snapshot, Snapshot]:
         return (
@@ -235,39 +248,20 @@ def run_ci(args: argparse.Namespace) -> tuple[dict[str, object], list[GateResult
     return report.as_record("ci", base, tip, results, notes), results, notes
 
 
-def _approval_note(action: str | None, approved: bool, policy: Policy) -> str:
-    state = "in force" if approved else "not in force"
-    return (
-        f"Event '{action}': the '{policy.approval_label}' label is {state}. It counts only "
-        "in a run started by a label event; a push withdraws it."
-    )
-
-
 def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateResult], list[str]]:
     transport: Transport
     number: object
-    action: str | None
-    event_head: object = None
+    event: dict[str, object]
     if args.transport == "gh":
+        # For trying the anchor by hand: the event is described on the command line.
         if not args.repository or not args.pr:
             raise GateRunError("--transport gh needs --repository and --pr")
-        repository, number, action = str(args.repository), int(args.pr), args.action
+        repository, number = str(args.repository), int(args.pr)
         transport = GhCliTransport()
+        event = {"action": args.action, "label": {"name": args.label}}
     else:
         event = _event()
-        pull_request = event["pull_request"]
-        assert isinstance(pull_request, dict)
-        repository = os.environ.get("GITHUB_REPOSITORY", "")
-        number = pull_request.get("number")
-        action = _action(event)
-        head = pull_request.get("head")
-        event_head = head.get("sha") if isinstance(head, dict) else None
-        token = os.environ.get("GITHUB_TOKEN", "")
-        if not token:
-            raise GateRunError("GITHUB_TOKEN is not set")
-        transport = UrllibTransport(
-            os.environ.get("GITHUB_API_URL", "https://api.github.com"), token
-        )
+        transport, repository, number = _api(event)
     if (
         not _REPOSITORY.fullmatch(repository)
         or isinstance(number, bool)
@@ -284,7 +278,9 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
         raise GateRunError("the pull request has no commits to compare")
     if not _SHA.fullmatch(head_sha) or not _SHA.fullmatch(base_sha):
         raise GateRunError("the pull request's commit ids are malformed")
-    if event_head is not None and event_head != head_sha:
+    if args.transport == "gh":
+        event["pull_request"] = {"head": {"sha": head_sha}}
+    elif approval.head_sha(event.get("pull_request")) != head_sha:
         raise GateRunError(
             "this run is stale: the pull request has moved on since the event that started it"
         )
@@ -307,9 +303,9 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
     head_text = source.head_text(POLICY_PATH)
     head_policy = parse_policy(head_text) if head_text is not None else None
     policy = combine(base_policy, head_policy)
-    approved = approval_in_force(action, _labels(current), policy.approval_label)
+    approved, reason = approval.in_force(event, current, policy.approval_label)
     notes = [
-        _approval_note(action, approved, policy),
+        f"Approval: {reason}.",
         "Read through the API from the base branch; no code of the pull request was run. "
         "The price gate runs in the pull request's own job.",
     ]
@@ -320,6 +316,38 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
             "two versions of it; the run for the new version judges it"
         )
     return report.as_record("anchor", base_sha, head_sha, results, notes), results, notes
+
+
+def run_reset(args: argparse.Namespace) -> tuple[dict[str, object], list[GateResult], list[str]]:
+    """Withdraw an approval label that is older than the change of the head commit."""
+    event = _event()
+    transport, repository, number = _api(event)
+    policy = _load(Path(args.base_root).resolve())
+    if policy is None:
+        raise GateRunError(f"the base branch has no {POLICY_PATH}")
+    label = policy.approval_label
+    pull = ApiSource(transport, repository, number, "", "")
+    pull_request = event["pull_request"]
+    assert isinstance(pull_request, dict)
+    if label not in approval.labels(pull.pull_request()):
+        summary = f"The pull request does not carry the '{label}' label; nothing to withdraw."
+    elif event.get("action") not in approval.HEAD_CHANGES:
+        summary = f"The head commit did not change; the '{label}' label stays."
+    else:
+        try:
+            events = pull.pages(f"repos/{repository}/issues/{number}/events", MAX_EVENTS)
+        except TooManyError:
+            events = []  # too many to read: withdrawing is the careful side
+        if approval.is_stale(events, label, pull_request.get("updated_at")):
+            transport.delete(f"repos/{repository}/issues/{number}/labels/{label}")
+            summary = (
+                f"The '{label}' label was withdrawn: the head commit changed after it was "
+                "added. A person adds it again after reviewing the new commit."
+            )
+        else:
+            summary = f"The '{label}' label was added after this change of the head; it stays."
+    result = GateResult("approval-reset", "pass", summary)
+    return report.as_record("reset", "", "", [result], []), [result], []
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -345,8 +373,12 @@ def _parser() -> argparse.ArgumentParser:
     anchor.add_argument("--repository", help="owner/name, with --transport gh")
     anchor.add_argument("--pr", help="pull request number, with --transport gh")
     anchor.add_argument("--action", help="event action to assume, with --transport gh")
+    anchor.add_argument("--label", help="label the event names, with --transport gh")
 
-    for mode in (local, ci, anchor):
+    reset = modes.add_parser("reset-approval", help="withdraw an approval older than the head")
+    reset.add_argument("--base-root", default=".")
+
+    for mode in (local, ci, anchor, reset):
         mode.add_argument("--json", dest="json_file", help="also write the results to this file")
     return parser
 
@@ -359,7 +391,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Nothing the gates print may be read as a workflow command.
         print(f"::stop-commands::{token}", flush=True)
     try:
-        runner = {"local": run_local, "ci": run_ci, "anchor": run_anchor}[args.mode]
+        runners = {
+            "local": run_local,
+            "ci": run_ci,
+            "anchor": run_anchor,
+            "reset-approval": run_reset,
+        }
+        runner = runners[args.mode]
         try:
             record, results, notes = runner(args)
         except Exception as error:  # any error at all is a failed gate

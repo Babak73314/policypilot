@@ -153,7 +153,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class UrllibTransport:
-    """Read-only calls to the GitHub REST API with a token (the workflow's GITHUB_TOKEN)."""
+    """Calls to the GitHub REST API with a token (the workflow's GITHUB_TOKEN).
+
+    Everything is a read except `delete`, which only the approval reset uses, to take
+    a label off a pull request.
+    """
 
     def __init__(self, api_url: str, token: str) -> None:
         if not api_url.startswith("https://"):
@@ -190,6 +194,28 @@ class UrllibTransport:
     def text(self, path: str, query: Mapping[str, str | int] | None = None) -> str | None:
         body = self._get(path, query, "application/vnd.github.raw+json")
         return None if body is None else body.decode("utf-8", errors="replace")
+
+    def delete(self, path: str) -> bool:
+        """Delete a resource. True when it is gone afterwards (deleted now, or not there)."""
+        request = urllib.request.Request(  # noqa: S310 (https only, checked above)
+            f"{self.api_url}/{_url(path, None)}",
+            method="DELETE",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self.token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "factory-gates",
+            },
+        )
+        try:
+            with self.opener.open(request, timeout=30):
+                return True
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return True
+            raise SourceError(f"the API answered {error.code} for a delete") from error
+        except (urllib.error.URLError, TimeoutError) as error:
+            raise SourceError("the API could not be reached") from error
 
 
 class GhCliTransport:
@@ -284,7 +310,7 @@ class ApiSource:
         self.expected_files = files
         self.expected_commits = commits
 
-    def _pages(self, path: str, limit: int) -> list[object]:
+    def pages(self, path: str, limit: int) -> list[object]:
         items: list[object] = []
         page = 1
         while True:
@@ -335,7 +361,7 @@ class ApiSource:
         return special
 
     def changes(self) -> tuple[Change, ...]:
-        files = self._pages(f"repos/{self.repository}/pulls/{self.number}/files", MAX_API_FILES)
+        files = self.pages(f"repos/{self.repository}/pulls/{self.number}/files", MAX_API_FILES)
         if self.expected_files is not None and len(files) != self.expected_files:
             raise SourceError(
                 f"the API listed {len(files)} files, but the pull request reports "
@@ -361,7 +387,7 @@ class ApiSource:
 
     def history(self) -> History:
         try:
-            listed = self._pages(
+            listed = self.pages(
                 f"repos/{self.repository}/pulls/{self.number}/commits", MAX_API_COMMITS
             )
         except TooManyError:
