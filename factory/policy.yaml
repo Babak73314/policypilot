@@ -71,6 +71,10 @@ high:
     reason: Pins every Python dependency the checks and the price gate run on.
   - path: apps/api/pip-audit-ignore.txt
     reason: Lists the security advisories the audit is told to accept.
+  - path: scripts/audit_exceptions.py
+    reason: Decides which accepted advisories reach the audit.
+  - path: apps/api/tests/unit/test_audit_exceptions.py
+    reason: Checks what the accepted advisories rest on.
   - path: "**/conftest.py"
     reason: Test setup that can skip or redirect tests.
   - path: "**/pytest.ini"

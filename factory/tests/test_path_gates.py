@@ -185,6 +185,8 @@ def test_the_policy_lists_the_paths_the_owner_named() -> None:
         # dependencies and the audit's exceptions
         "apps/api/uv.lock",
         "apps/api/pip-audit-ignore.txt",
+        "scripts/audit_exceptions.py",
+        "apps/api/tests/unit/test_audit_exceptions.py",
         "apps/web/package.json",
         "apps/web/package-lock.json",
         "scripts/smoke.py",
