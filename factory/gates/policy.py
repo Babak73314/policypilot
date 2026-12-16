@@ -64,8 +64,9 @@ def parse_policy(text: str) -> Policy:
         raise PolicyError(str(error)) from error
     if unknown := sorted(set(document) - _KEYS):
         raise PolicyError(f"unknown keys: {', '.join(unknown)}")
-    if document.get("version") != 1:
-        raise PolicyError("'version' must be 1")
+    version = document.get("version")
+    if isinstance(version, bool) or version != 1:
+        raise PolicyError("'version' must be the number 1")
     max_returns = document.get("max_returns")
     if isinstance(max_returns, bool) or not isinstance(max_returns, int):
         raise PolicyError("'max_returns' must be a whole number")

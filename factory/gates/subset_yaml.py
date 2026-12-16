@@ -162,6 +162,9 @@ def _sequence(rows: list[tuple[int, int, str]], start: int) -> tuple[Value, int]
 def parse(text: str) -> dict[str, Value]:
     """Parse a document of the subset into a dictionary. Raises SubsetYamlError otherwise."""
     rows = _lines(text)
+    if not rows:
+        # A full YAML parser reads an empty document as null, not as an empty mapping.
+        raise SubsetYamlError(1, "the document is empty")
     document: dict[str, Value] = {}
     index = 0
     while index < len(rows):

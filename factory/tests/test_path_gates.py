@@ -129,6 +129,8 @@ def test_a_change_can_add_rules_but_not_remove_them() -> None:
     "text",
     [
         "version: 2\n",
+        "version: true\napproval_label: x\nprotected_branch: main\nmax_returns: 2\nrecords: r/\n"
+        "high:\n  - path: a/\n    reason: b\n",
         "version: 1\napproval_label: x\nprotected_branch: main\nmax_returns: 2\nrecords: r/\n",
         "version: 1\napproval_label: x\nprotected_branch: main\nmax_returns: 2\nrecords: r\n"
         "high:\n  - path: a/\n    reason: b\n",

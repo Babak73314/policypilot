@@ -74,11 +74,21 @@ def test_the_documented_shapes() -> None:
         "key: value\n...",
         "<<: value",
         'key: "caf\u00e9"',
+        "",
+        "\n\n",
+        "# only a comment\n",
         'key: "line\u0085break"',
     ],
 )
 def test_everything_else_is_rejected(text: str) -> None:
     with pytest.raises(SubsetYamlError):
+        parse(text)
+
+
+@pytest.mark.parametrize("text", ["", "\n", "# only a comment\n"])
+def test_an_empty_document_is_refused_because_yaml_reads_it_as_null(text: str) -> None:
+    assert yaml.safe_load(text) is None
+    with pytest.raises(SubsetYamlError, match="empty"):
         parse(text)
 
 
@@ -121,7 +131,7 @@ _scalar = st.one_of(
 @st.composite
 def _documents(draw: st.DrawFn) -> str:
     lines: list[str] = []
-    for key in draw(st.lists(_key, min_size=1, max_size=4, unique=True)):
+    for key in draw(st.lists(_key, min_size=0, max_size=4, unique=True)):
         shape = draw(st.sampled_from(["scalar", "list", "maps", "map"]))
         if shape == "scalar":
             lines.append(f"{key}: {draw(_scalar)}")
@@ -139,6 +149,9 @@ def _documents(draw: st.DrawFn) -> str:
             lines.append(f"{key}:")
             for field in draw(st.lists(_key, min_size=1, max_size=3, unique=True)):
                 lines.append(f"  {field}: {draw(_scalar)}")
+    for _ in range(draw(st.integers(0, 2))):
+        filler = draw(st.sampled_from(["", "# a comment", "  # an indented comment"]))
+        lines.insert(draw(st.integers(0, len(lines))), filler)
     return "\n".join(lines) + "\n"
 
 
