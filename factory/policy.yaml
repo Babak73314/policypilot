@@ -59,13 +59,29 @@ high:
     reason: Displays premiums to the customer.
   - path: apps/web/src/lib/format.ts
     reason: Turns minor units into the amount the customer reads.
+  - path: apps/api/src/policypilot/agents/guardrails.py
+    reason: Writes every premium into an assistant reply and checks price statements.
+  - path: apps/api/src/policypilot/db/models.py
+    reason: Defines the columns a premium is stored in.
+  - path: apps/api/migrations/
+    reason: Changes the columns a premium is stored in.
+  - path: apps/api/src/policypilot/agents/__init__.py
+    reason: Runs before every module of a package that carries a premium.
+  - path: apps/api/src/policypilot/services/__init__.py
+    reason: Runs before every module of a package that carries a premium.
+  - path: apps/api/src/policypilot/i18n/__init__.py
+    reason: Runs before every module of a package that carries a premium.
+  - path: apps/api/src/policypilot/db/__init__.py
+    reason: Runs before every module of a package that carries a premium.
 
   # The checks and what configures them.
   - path: apps/api/tests/unit/rating/
     reason: The golden premiums and the tests that hold the engine to them.
+  - path: apps/api/tests/unit/test_quote_text.py
+    reason: Holds the text a customer reads for a quote to fixed amounts.
   - path: apps/api/evals/
     reason: The eval suite judges the assistant's behaviour.
-  - path: apps/api/pyproject.toml
+  - path: "**/pyproject.toml"
     reason: Configures the tests, the linter and the type checker.
   - path: apps/api/uv.lock
     reason: Pins every Python dependency the checks and the price gate run on.
@@ -79,10 +95,24 @@ high:
     reason: Test setup that can skip or redirect tests.
   - path: "**/pytest.ini"
     reason: A test configuration that would override the one in pyproject.toml.
+  - path: "**/.pytest.ini"
+    reason: A test configuration that would override the one in pyproject.toml.
+  - path: "**/pytest.toml"
+    reason: A test configuration that would override the one in pyproject.toml.
+  - path: "**/.pytest.toml"
+    reason: A test configuration that would override the one in pyproject.toml.
+  - path: "**/tox.ini"
+    reason: A test configuration pytest reads when pyproject.toml has none.
+  - path: "**/setup.cfg"
+    reason: A test configuration pytest reads when pyproject.toml has none.
   - path: "**/sitecustomize.py"
     reason: Runs at interpreter start, before any check.
+  - path: "**/sitecustomize/**"
+    reason: Runs at interpreter start, before any check (as a package).
   - path: "**/usercustomize.py"
     reason: Runs at interpreter start, before any check.
+  - path: "**/usercustomize/**"
+    reason: Runs at interpreter start, before any check (as a package).
   - path: apps/web/package.json
     reason: Defines the web lint, type and test commands.
   - path: apps/web/package-lock.json
@@ -91,6 +121,10 @@ high:
     reason: Configures the web linter.
   - path: apps/web/vite.config.ts
     reason: Configures the web build and tests.
+  - path: "apps/web/vitest.config.*"
+    reason: A test configuration that would take over from vite.config.ts.
+  - path: "apps/web/tsconfig*.json"
+    reason: Configures the web type check.
   - path: scripts/smoke.py
     reason: The end-to-end smoke test CI runs.
   - path: scripts/mcp_smoke.py
