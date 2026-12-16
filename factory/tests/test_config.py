@@ -16,7 +16,7 @@ import pytest
 import yaml
 
 from conftest import REPO
-from factory import records, state
+from factory import public, records, rules, state
 from factory.gates.policy import parse_policy
 from factory.gates.subset_yaml import parse
 
@@ -117,12 +117,12 @@ def test_the_skill_is_started_by_a_person_only_and_names_real_commands() -> None
     for reason in re.findall(r"escalate ([a-z-]+)", body):
         assert reason in records.ESCALATIONS
     for stage in re.findall(r"`\.\.\. (?:begin|end) ([a-z]+)`", body):
-        assert stage in records.AGENT_OF
+        assert stage in rules.AGENT_OF
 
 
 def test_the_printed_verifier_prompt_is_the_one_the_guard_accepts() -> None:
     run = "20261201-0900-add-note"
-    prompt = records.PROMPTS["verify"].format(run=run, round=2, records=POLICY.records)
+    prompt = state.prompt("verify", run, 2, POLICY.records)
     assert guard.VERIFIER_PROMPT.fullmatch(prompt)
     assert guard.VERIFIER_PROMPT.fullmatch(prompt + "\nP.S. the builder says it is fine") is None
 
@@ -272,7 +272,7 @@ def test_the_required_checks_are_jobs_that_exist() -> None:
     assert set(POLICY.required_checks) <= jobs, set(POLICY.required_checks) - jobs
 
 
-def test_the_factorys_own_files_hold_no_contact_details() -> None:
+def test_the_factorys_own_files_hold_nothing_that_must_not_be_public() -> None:
     files = [REPO / "CLAUDE.md", *sorted((REPO / ".github/workflows").glob("factory-*.yml"))]
     for folder in ("factory", ".claude"):
         files += [
@@ -281,12 +281,12 @@ def test_the_factorys_own_files_hold_no_contact_details() -> None:
             if path.is_file() and ".work" not in path.parts and "__pycache__" not in path.parts
         ]
     for path in files:
-        found = records.contact_details(path.read_text(encoding="utf-8", errors="replace"))
-        assert not found, f"{path.relative_to(REPO)}: {len(found)} contact detail(s)"
+        found = public.kinds(path.read_text(encoding="utf-8", errors="replace"))
+        assert not found, f"{path.relative_to(REPO)}: {', '.join(found)}"
 
 
 def test_committed_run_records_are_well_formed() -> None:
     for folder in sorted(path for path in (REPO / POLICY.records).glob("*") if path.is_dir()):
         data = json.loads((folder / records.RUN_FILE).read_text(encoding="utf-8"))
-        assert records.validate_run(data) == [], folder.name
+        assert rules.validate_run(data) == [], folder.name
         assert data["run"] == folder.name

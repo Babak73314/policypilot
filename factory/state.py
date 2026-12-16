@@ -22,6 +22,48 @@ ROLES = {
     "verifier": "verify",
     "approver": "approve",
 }
+# stage -> the agent that carries it out
+STAGES = {stage: agent for agent, stage in ROLES.items()}
+
+# The orchestrator starts each agent with exactly one of these. A fixed prompt carries no
+# account of what another agent said or did; the guard refuses any other wording.
+PROMPTS = {
+    "spec": (
+        "Write the spec for factory run {run}.\n"
+        "Intent: {records}{run}/intent.md\n"
+        "Template: factory/templates/spec.md\n"
+        "Write: {records}{run}/spec.md"
+    ),
+    "build": "Build factory run {run}, round {round}.\nSpec: {records}{run}/spec.md",
+    "verify": (
+        "Verify factory run {run}.\n"
+        "Spec: {records}{run}/spec.md\n"
+        "Diff: factory/.work/{run}/round-{round}.diff"
+    ),
+    "approve": (
+        "Decide factory run {run}.\n"
+        "Inputs: factory/.work/{run}/decision-input.md\n"
+        "Spec: {records}{run}/spec.md\n"
+        "Verification: {records}{run}/verify.md"
+    ),
+}
+BUILD_AGAIN = (
+    "\nFindings to address: {records}{run}/verify.md (round {previous}) and "
+    "factory/.work/{run}/round-{previous}-gates.txt"
+)
+SPEC_AGAIN = "\nThe record tool refused the first spec: factory/.work/{run}/spec-refused.txt"
+
+
+def prompt(stage: str, run: str, round_number: object, records: str, *, again: bool = False) -> str:
+    """The one prompt a stage's agent is started with. `again` marks a second attempt
+    at the spec, after the record tool refused the first."""
+    fields = {"run": run, "round": round_number, "records": records}
+    text = PROMPTS[stage].format(**fields)
+    if stage == "build" and isinstance(round_number, int) and round_number > 1:
+        text += BUILD_AGAIN.format(previous=round_number - 1, **fields)
+    if stage == "spec" and again:
+        text += SPEC_AGAIN.format(**fields)
+    return text
 
 
 def now() -> str:

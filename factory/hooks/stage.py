@@ -8,8 +8,12 @@ requests. `run_record.py` folds those files into the run record, so times and co
 a record come from the clock and from Claude Code, never from a model's own account.
 
 Token counts are read from the subagent's transcript, whose path the SubagentStop event
-carries. The layout of that file is not documented; if it cannot be read as expected the
-counts stay empty and the record says why. Nothing here estimates a number.
+carries. The layout of that file is not documented; if any part of it cannot be read as
+expected the counts stay empty and the record says why. Nothing here estimates a number,
+and a partial sum is not given.
+
+Each record names the stage the record tool had begun when the agent started and when it
+stopped. An agent that runs outside its stage is recorded, and its result is not used.
 
 This hook only records. It never blocks anything and always exits with code 0.
 """
@@ -40,35 +44,55 @@ def read_usage(transcript: Path) -> dict[str, object]:
 
     A request can span several lines of the transcript (one per content block), each
     repeating the same message id and usage, so requests are counted by message id.
+    A total is given only when every line can be read and every request carries all
+    four counters, the same on each of its lines. Otherwise there is no total, and
+    the note says what was missing: a partial sum would look like a measurement.
     """
     if not transcript.is_file():
         return {"tokens": None, "note": "The subagent transcript was not found."}
     if transcript.stat().st_size > _MAX_TRANSCRIPT_BYTES:
         return {"tokens": None, "note": "The subagent transcript is too large to read."}
     requests: dict[str, tuple[str, dict[str, int]]] = {}
+    unreadable = incomplete = 0
     with transcript.open(encoding="utf-8", errors="replace") as lines:
         for line in lines:
+            if not line.strip():
+                continue
             try:
                 entry = json.loads(line)
             except ValueError:
+                unreadable += 1
                 continue
             message = entry.get("message") if isinstance(entry, dict) else None
             if not isinstance(message, dict) or entry.get("type") != "assistant":
                 continue
             identity, usage, model = message.get("id"), message.get("usage"), message.get("model")
-            if not isinstance(identity, str) or not isinstance(usage, dict):
-                continue
             counts = {
                 name: value
                 for name in _COUNTERS
-                if isinstance(value := usage.get(name), int) and not isinstance(value, bool)
+                if isinstance(usage, dict)
+                and isinstance(value := usage.get(name), int)
+                and not isinstance(value, bool)
+                and value >= 0
             }
-            requests[identity] = (model if isinstance(model, str) else "", counts)
+            if not isinstance(identity, str) or len(counts) != len(_COUNTERS):
+                incomplete += 1
+                continue
+            seen = requests.setdefault(identity, (model if isinstance(model, str) else "", counts))
+            if seen[1] != counts:
+                incomplete += 1
+    if unreadable or incomplete:
+        return {
+            "tokens": None,
+            "note": (
+                f"The subagent transcript could not be read completely ({unreadable} "
+                f"unreadable line(s), {incomplete} request line(s) without complete or "
+                "consistent usage), so no total is given."
+            ),
+        }
     if not requests:
         return {"tokens": None, "note": "The subagent transcript held no usage entries."}
-    totals = {
-        name: sum(counts.get(name, 0) for _, counts in requests.values()) for name in _COUNTERS
-    }
+    totals = {name: sum(counts[name] for _, counts in requests.values()) for name in _COUNTERS}
     return {
         "tokens": {"requests": len(requests), **totals},
         "models": sorted({model for model, _ in requests.values() if model}),
@@ -94,11 +118,18 @@ def record(event: dict[str, object]) -> None:
     if path.is_file():
         loaded = json.loads(path.read_text(encoding="utf-8"))
         entry = loaded if isinstance(loaded, dict) else {}
+    # An agent belongs to a stage only if the record tool had begun that stage for its
+    # role. The stage's id is written at the start and again at the stop; the record
+    # tool takes a result only when both name the stage it is ending.
+    in_stage = active.get("stage") == state.ROLES[role] and isinstance(active.get("stage_id"), str)
+    stage_id = active.get("stage_id") if in_stage else None
     entry.update({"role": role, "agent_id": name, "round": active.get("round")})
     if event.get("hook_event_name") == "SubagentStart":
         entry["started_at"] = state.now()
+        entry["stage_id"] = stage_id
     elif event.get("hook_event_name") == "SubagentStop":
         entry["ended_at"] = state.now()
+        entry["stopped_in"] = stage_id
         message = event.get("last_assistant_message")
         entry["last_message"] = message[:_MAX_MESSAGE_CHARS] if isinstance(message, str) else None
         transcript = event.get("agent_transcript_path")
