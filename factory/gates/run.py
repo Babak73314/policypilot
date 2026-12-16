@@ -33,10 +33,11 @@ import sys
 import tarfile
 import tempfile
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 from factory.gates import approval, report
-from factory.gates.model import GateResult
+from factory.gates.model import GateResult, Status
 from factory.gates.policy import POLICY_PATH, Policy, combine, load_policy, parse_policy
 from factory.gates.price import HISTORY_FILE, SnapshotError, price_gate, take_snapshot
 from factory.gates.risk import risk_gate
@@ -246,12 +247,18 @@ def run_approval(
         raise GateRunError("the checked-out merge commit is not built from the event's head")
     live = _live(event) if approval.started_by_label(event, label) else None
     approved, reason = approval.in_force(event, live, label)
+    read_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     answer = f"approved:{tip}" if approved else "absent"
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with Path(output).open("a", encoding="utf-8") as handle:
             handle.write(f"approval={answer}\n")
-    result = GateResult("approval", "pass", f"Approval: {reason}.", data={"answer": answer})
+    result = GateResult(
+        "approval",
+        "pass",
+        f"Approval, as read at {read_at}: {reason}.",
+        data={"answer": answer, "read_at": read_at, "action": event.get("action")},
+    )
     return report.as_record("approval", "", tip, [result], []), [result], []
 
 
@@ -275,8 +282,10 @@ def run_ci(args: argparse.Namespace) -> tuple[dict[str, object], list[GateResult
     approved = os.environ.get(APPROVAL_ENV) == f"approved:{tip}"
     notes.append(
         f"Approval: the '{policy.approval_label}' label "
-        + ("counts for this head" if approved else "does not count for this head")
-        + ", as read before any code of the pull request ran."
+        + ("counted for this head" if approved else "did not count for this head")
+        + " when the approval step read it, before any code of the pull request ran. This "
+        "run does not see a withdrawal after that read; the run the withdrawal starts, and "
+        "the anchor, do."
     )
 
     def pricer() -> tuple[Snapshot, Snapshot]:
@@ -373,12 +382,43 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
     return report.as_record("anchor", base_sha, head_sha, results, notes), results, notes
 
 
-def _stale(pull: ApiSource, repository: str, number: int, label: str, changed: object) -> bool:
+def _events(pull: ApiSource, repository: str, number: int) -> list[object] | None:
+    """The pull request's issue events, or None when there are more than the gates read."""
     try:
-        events = pull.pages(f"repos/{repository}/issues/{number}/events", MAX_EVENTS)
+        return pull.pages(f"repos/{repository}/issues/{number}/events", MAX_EVENTS)
     except TooManyError:
-        events = []  # too many to read: withdrawing is the careful side
-    return approval.is_stale(events, label, changed)
+        return None
+
+
+def _stale(pull: ApiSource, repository: str, number: int, label: str, changed: object) -> bool:
+    # Too many events to read: withdrawing is the careful side.
+    return approval.is_stale(_events(pull, repository, number) or [], label, changed)
+
+
+def _after_removal(
+    pull: ApiSource, repository: str, number: int, label: str, looked: list[object] | None
+) -> tuple[Status, str]:
+    """Look at the events once more after removing the label. The API removes a label by
+    its name: a person who added it again between the last look and the removal lost that
+    addition too, and the job fails so that this shows."""
+    withdrawn = (
+        f"The '{label}' label was withdrawn: the head commit changed after it was added. "
+        "A person adds it again after reviewing the new commit."
+    )
+    later = _events(pull, repository, number)
+    if looked is None or later is None:
+        return "pass", (
+            f"{withdrawn} There were too many events to tell whether it was added again "
+            "while it was being removed."
+        )
+    added_meanwhile = approval.additions(later, label) > approval.additions(looked, label)
+    if added_meanwhile and label not in approval.labels(pull.pull_request()):
+        return "fail", (
+            f"The '{label}' label was added again while this run removed it, and the "
+            "removal, which goes by the label's name, took that addition too. A person "
+            "adds it again after checking the head commit."
+        )
+    return "pass", withdrawn
 
 
 def run_reset(args: argparse.Namespace) -> tuple[dict[str, object], list[GateResult], list[str]]:
@@ -392,6 +432,7 @@ def run_reset(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRes
     pull = ApiSource(transport, repository, number, "", "")
     pull_request = event["pull_request"]
     assert isinstance(pull_request, dict)
+    status: Status = "pass"
     if label not in approval.labels(pull.pull_request()):
         summary = f"The pull request does not carry the '{label}' label; nothing to withdraw."
     elif event.get("action") not in approval.HEAD_CHANGES:
@@ -401,22 +442,23 @@ def run_reset(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRes
             # Look once more just before removing it: a person may have added the label
             # again, to this head, in the meantime.
             now = pull.pull_request()
+            looked = _events(pull, repository, number)
             moved = approval.head_sha(now) != approval.head_sha(pull_request)
             if moved:
                 summary = "The head moved on again; the run for that change withdraws the label."
-            elif label in approval.labels(now) and _stale(
-                pull, repository, number, label, pull_request.get("updated_at")
+            elif label in approval.labels(now) and approval.is_stale(
+                looked or [], label, pull_request.get("updated_at")
             ):
+                # Between this last look and the removal a person could still add the
+                # label again, and the removal by name would take that addition too. The
+                # look after the removal makes that show (see approval.py).
                 transport.delete(f"repos/{repository}/issues/{number}/labels/{label}")
-                summary = (
-                    f"The '{label}' label was withdrawn: the head commit changed after it "
-                    "was added. A person adds it again after reviewing the new commit."
-                )
+                status, summary = _after_removal(pull, repository, number, label, looked)
             else:
                 summary = f"The '{label}' label was added again after this change; it stays."
         else:
             summary = f"The '{label}' label was added after this change of the head; it stays."
-    result = GateResult("approval-reset", "pass", summary)
+    result = GateResult("approval-reset", status, summary)
     return report.as_record("reset", "", "", [result], []), [result], []
 
 

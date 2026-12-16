@@ -11,6 +11,18 @@
 # are taken from the base branch, and factory-anchor.yml repeats the scope and risk
 # gates from the base branch's copy of everything, where a pull request cannot reach.
 # The price gate has to run the pull request's code, which is why it lives here.
+#
+# The approval label is read once, in the one step that holds the token, before anything
+# of the pull request is installed or run. Its answer is what the label was at that
+# moment, for that head; a withdrawal after it starts a run of its own, and the anchor
+# reads the label again at its end.
+#
+# Bootstrap: the one pull request that adds the factory finds no gate code and no policy
+# on the base branch. Then both steps below run the pull request's own copy, and the
+# anchor does not run at all (GitHub takes it from the base branch, which has none).
+# That pull request is judged only by itself and by the person who reviews it. Which
+# copy runs is decided by the base tree alone, which a pull request cannot change; the
+# token stays read-only and in the approval step only.
 name: Factory gates
 
 on:

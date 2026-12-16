@@ -4,6 +4,7 @@ base-anchored job."""
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -129,10 +130,10 @@ def test_an_error_is_a_failure(
 
 
 class Then:
-    """An answer that changes: the first value once, the second from then on."""
+    """An answer that changes: each value once, in order, and the last from then on."""
 
-    def __init__(self, first: object, later: object) -> None:
-        self.values = [first, later]
+    def __init__(self, *values: object) -> None:
+        self.values = list(values)
 
     def next(self) -> object:
         return self.values.pop(0) if len(self.values) > 1 else self.values[0]
@@ -788,3 +789,124 @@ def test_f09_a_historical_rate_table_conflict_blocks_with_the_label(
         "KESTREL-TERM-20 2026.1 differs from the table once published under that version"
     ]
     assert "the label does not change that" in str(gates["price"]["summary"])
+
+
+# --------------------------------------------------------------------------- F10: approval
+
+
+def test_f10_the_approval_step_answers_for_the_moment_it_read(
+    small: Callable[[], Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The labeled run's answer is what the label was when its approval step read it, and
+    the record says when. A withdrawal after that read is not seen by the same run's gates
+    step, which holds no token; the run the withdrawal starts never counts the label, and
+    neither does the labeled run run again."""
+    base_root, tree, tip = policy_edit(small, tmp_path)
+    roots = ["--base-root", str(base_root), "--head-root", str(tree)]
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs.txt"))
+    event(tmp_path, monkeypatch, "labeled", head=tip, label=LABEL, now=([LABEL], tip))
+    record = tmp_path / "approval.json"
+    assert run.main(["approval", *roots, "--json", str(record)]) == 0
+    read = json.loads(record.read_text())["gates"]["approval"]["data"]
+    assert (read["answer"], read["action"]) == (f"approved:{tip}", "labeled")
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", read["read_at"])
+    # The label is withdrawn now. The gates step of the same run asks nothing.
+    event(tmp_path, monkeypatch, "labeled", head=tip, label=LABEL, now=([], tip))
+    with monkeypatch.context() as step:
+        step.delenv("GITHUB_TOKEN")
+        step.setenv(run.APPROVAL_ENV, read["answer"])
+        step.setattr(run, "UrllibTransport", None)
+        output = tmp_path / "gates.json"
+        run.main(["ci", *roots, "--json", str(output)])
+    # (The tiny tree has no engine to price, so only the risk gate is looked at here.)
+    judged = json.loads(output.read_text())
+    assert judged["gates"]["risk"]["status"] == "pass"
+    assert any("does not see a withdrawal after that read" in note for note in judged["notes"])
+    for action in ("unlabeled", "labeled"):
+        event(tmp_path, monkeypatch, action, head=tip, label=LABEL, now=([], tip))
+        _, gates = ci(base_root, tree, tmp_path, monkeypatch)
+        assert gates["risk"]["status"] == "fail"
+
+
+def test_f10_a_base_without_the_factory_is_judged_by_the_policy_the_change_brings(
+    small: Callable[[], Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bootstrap: the base branch has no policy. The change is judged by the policy it
+    brings, the result says so, and its high-risk paths still need the label for its own
+    head."""
+    tree = small()
+    policy_text = (tree / "factory/policy.yaml").read_text()
+    git(tree, "rm", "--quiet", "factory/policy.yaml")
+    commit(tree, "a base branch without the factory")
+    git(tree, "switch", "--quiet", "-c", "work")
+    write(tree, "factory/policy.yaml", policy_text)
+    write(tree, ".github/workflows/new.yml", "name: new\n")
+    commit(tree, "add the factory")
+    git(tree, "switch", "--quiet", "--detach", "main")
+    git(tree, "merge", "--quiet", "--no-ff", "-m", "test merge", "work")
+    base_root = tmp_path / "base"
+    git(tree, "worktree", "add", "--quiet", "--detach", str(base_root), "HEAD^1")
+    tip = tip_of(tree)
+    for action, label, labels, risk in (
+        ("opened", None, [], "fail"),
+        ("labeled", "documentation", [LABEL, "documentation"], "fail"),
+        ("labeled", LABEL, [LABEL], "pass"),
+    ):
+        event(tmp_path, monkeypatch, action, head=tip, label=label, now=(labels, tip))
+        _, gates = ci(base_root, tree, tmp_path, monkeypatch)
+        assert gates["risk"]["status"] == risk
+        assert ".github/workflows/new.yml" in str(gates["risk"])
+        notes = json.loads((tmp_path / "ci.json").read_text())["notes"]
+        assert any(note.startswith("Bootstrap") for note in notes)
+
+
+def test_f10_an_approval_added_during_the_removal_does_not_vanish_silently(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The API removes a label by name. A person who adds it again between the reset's
+    last look and its removal loses that addition; the reset sees it afterwards and
+    fails, so that its workflow shows red."""
+    added = {"event": "labeled", "label": {"name": LABEL}}
+    old = [{**added, "created_at": "2026-12-16T09:00:00Z"}]
+    meanwhile = [
+        *old,
+        {**added, "created_at": "2026-12-16T10:04:00Z"},
+        {"event": "unlabeled", "label": {"name": LABEL}, "created_at": "2026-12-16T10:04:01Z"},
+    ]
+    on, off = {"labels": [{"name": LABEL}]}, {"labels": []}
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(old, old, meanwhile),
+        pull=Then(on, on, off),
+    )
+    assert (code, canned.deleted) == (1, [LABEL_PATH])
+    assert "took that addition too" in capsys.readouterr().out
+    # Added again after the removal: it is on the pull request, and stays.
+    again = [*meanwhile, {**added, "created_at": "2026-12-16T10:05:00Z"}]
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(old, old, again),
+        pull=Then(on, on, on),
+    )
+    assert (code, canned.deleted) == (0, [LABEL_PATH])
+    assert "was withdrawn" in capsys.readouterr().out
+    # Too many events to tell: withdrawn, and the result says it could not tell.
+    monkeypatch.setattr(run, "MAX_EVENTS", 1)
+    code, canned = reset(
+        small, tmp_path, monkeypatch, "synchronize", labels=[LABEL], added_at=[], events=old
+    )
+    assert (code, canned.deleted) == (0, [LABEL_PATH])
+    assert "too many events to tell" in capsys.readouterr().out

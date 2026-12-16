@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -277,6 +278,47 @@ def test_the_gates_workflow_needs_no_secret_and_reads_no_pull_request_text() -> 
             ]["types"]
         )
         assert label_events <= types
+
+
+@pytest.mark.parametrize(
+    ("base_has", "head_has", "runs_in"),
+    [(True, True, "base"), (True, False, "base"), (False, True, "head")],
+)
+def test_f10_which_gate_code_runs_is_decided_by_the_base_tree_alone(
+    tmp_path: Path, base_has: bool, head_has: bool, runs_in: str
+) -> None:
+    """Run the two gate steps' own shell text with a stand-in for python3 that tells
+    where it ran. The pull request's copy runs only when the base branch has no gate
+    code, the bootstrap, and only the approval step says so. (The token reaches the
+    approval step only: see the test above.)"""
+    steps = yaml.safe_load(GATES)["jobs"]["factory-gates"]["steps"]
+    scripts = {
+        step["name"]: step["run"] for step in steps if "factory.gates" in step.get("run", "")
+    }
+    assert len(scripts) == 2
+    workspace = tmp_path / "workspace"
+    for side, has in (("base", base_has), ("head", head_has)):
+        (workspace / side).mkdir(parents=True)
+        if has:
+            (workspace / side / "factory/gates").mkdir(parents=True)
+            (workspace / side / "factory/gates/run.py").write_text("")
+    stand_in = tmp_path / "bin"
+    stand_in.mkdir()
+    python = stand_in / "python3"
+    python.write_text('#!/bin/sh\necho "python3 in $(basename "$PWD")"\n')
+    python.chmod(0o755)
+    for name, script in scripts.items():
+        done = subprocess.run(
+            ["bash", "-e", "-c", script],
+            cwd=workspace,
+            env={"PATH": f"{stand_in}:/usr/bin:/bin", "GITHUB_WORKSPACE": str(workspace)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert f"python3 in {runs_in}" in done.stdout, name
+        says = "Bootstrap" in done.stdout
+        assert says == (runs_in == "head" and name.startswith("Approval")), name
 
 
 # --------------------------------------------------------------------------- policy and hygiene

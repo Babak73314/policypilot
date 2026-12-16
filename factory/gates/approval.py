@@ -10,6 +10,17 @@ that was, so two rules tie it to one:
 - When the head changes, the label is removed, unless it was added after that change.
 
 Both rules read the pull request's live state; the event that started a run can be old.
+A read is true at the moment it is made, not afterwards. The pull request job reads the
+label once, before anything of the pull request runs, and judges with that answer; a
+label withdrawn after that read is not seen by that job, but the withdrawal starts a run
+of its own (`unlabeled`), which never counts the label, and the anchor reads the label
+again when its gates are done. The record tool takes the newest run of each workflow.
+
+The reset reads the events, looks once more, and then removes the label by name. A
+person who adds the label again between that last look and the removal loses that
+addition too: the API removes a label by name, not one particular addition. The reset
+reads the events once more after removing it and fails, so that its workflow shows red,
+when it sees such an addition and the label gone; a person then adds it again.
 """
 
 from __future__ import annotations
@@ -63,16 +74,9 @@ def in_force(
     return True, f"the '{label}' label was added to this head commit and is still on it"
 
 
-def is_stale(events: Sequence[object], label: str, head_changed_at: object) -> bool:
-    """Whether the label on a pull request is older than the change of its head.
-
-    `events` are the pull request's issue events and `head_changed_at` the time GitHub
-    gives for the head change, both in GitHub's own timestamps. Anything that cannot be
-    read counts as stale: withdrawing an approval is the careful side.
-    """
-    if not isinstance(head_changed_at, str) or not _TIME.fullmatch(head_changed_at):
-        return True
-    added = [
+def _added_at(events: Sequence[object], label: str) -> list[str]:
+    """The times at which `label` was added, from the well-formed events only."""
+    return [
         entry["created_at"]
         for entry in events
         if isinstance(entry, Mapping)
@@ -82,4 +86,21 @@ def is_stale(events: Sequence[object], label: str, head_changed_at: object) -> b
         and isinstance(entry.get("created_at"), str)
         and _TIME.fullmatch(entry["created_at"])
     ]
+
+
+def additions(events: Sequence[object], label: str) -> int:
+    """How many times the events record `label` being added."""
+    return len(_added_at(events, label))
+
+
+def is_stale(events: Sequence[object], label: str, head_changed_at: object) -> bool:
+    """Whether the label on a pull request is older than the change of its head.
+
+    `events` are the pull request's issue events and `head_changed_at` the time GitHub
+    gives for the head change, both in GitHub's own timestamps. Anything that cannot be
+    read counts as stale: withdrawing an approval is the careful side.
+    """
+    if not isinstance(head_changed_at, str) or not _TIME.fullmatch(head_changed_at):
+        return True
+    added = _added_at(events, label)
     return not added or max(added) <= head_changed_at
