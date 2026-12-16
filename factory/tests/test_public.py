@@ -14,6 +14,10 @@ MADE_UP = "someone" + "@" + "mail.invalid"
 NUMBER = "+" + "00 000 0000 000"
 
 
+def host(*parts: str) -> str:
+    return ".".join(parts)
+
+
 def test_contact_details_are_found_and_test_addresses_are_not() -> None:
     assert public.contact_details(f"write to {MADE_UP} or call {NUMBER}") == [MADE_UP, NUMBER]
     for harmless in (
@@ -27,6 +31,14 @@ def test_contact_details_are_found_and_test_addresses_are_not() -> None:
         "the pull request at https://github.com/owner/name/pull/7",
         "linux.com, max.com and box.community are not listed services",
         "the task-internationalization branch and the risk-assessment note",
+        # The review's false alarms: dates, diff lines of digits, documentation hosts.
+        "from 2026-12-01 to 2026-12-16, changed +2026-12-16",
+        "+20 000 and a line +2026-12-16 in a diff",
+        "see "
+        + host("developers", "facebook", "com")
+        + "/docs/whatsapp and https://"
+        + host("graph", "facebook", "com")
+        + "/v27.0",
     ):
         assert public.found(harmless) == [], harmless
 
@@ -48,10 +60,6 @@ def test_an_address_is_safe_only_on_a_reserved_domain(address: str) -> None:
     assert public.found(f"mail {address} now") == [("an e-mail address", address)]
 
 
-def host(*parts: str) -> str:
-    return ".".join(parts)
-
-
 @pytest.mark.parametrize(
     "link",
     [
@@ -62,6 +70,7 @@ def host(*parts: str) -> str:
         "https://" + host("x", "com") + "/someone",
         host("meet", "google", "com") + "/abc-defg-hij",
         "https://" + host("eu01", "zoom", "us") + "/j/000",
+        host("signal", "me") + "/#p/someone",
     ],
 )
 def test_meeting_messaging_and_profile_links_are_found(link: str) -> None:
@@ -76,6 +85,7 @@ def test_meeting_messaging_and_profile_links_are_found(link: str) -> None:
         "github" + "_pat_" + "a" * 30,
         "sk" + "-ant-" + "api03-" + "a" * 20,
         "sk" + "-" + "a" * 32,
+        "sk" + "-proj-" + "a" * 40,
         "AKIA" + "A" * 16,
         "xox" + "b-" + "0" * 12,
         "-----BEGIN " + "RSA PRIVATE KEY-----",
