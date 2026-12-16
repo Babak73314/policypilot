@@ -474,17 +474,19 @@ def cmd_begin(args: argparse.Namespace) -> None:
             fail("the work changed after the gates ran; run 'gates' again")
     elif stage == "approve" and latest(data, "verify", round_number) is None:
         fail("record the verifier's verdict first ('record-verify')")
+    prompt = state.prompt(stage, run, round_number, rules.records, again="spec" in earlier)
     active.update(
         {
             "stage": stage,
             "stage_id": f"{stage}-{round_number}-{secrets.token_hex(4)}",
             "stage_started_at": state.now(),
+            # The guard lets this stage's agent start with this text and no other.
+            "prompt": prompt,
         }
     )
     state.write_active(active)
     if stage == "approve":
         write_decision_input(rules, run, data, round_number)
-    prompt = state.prompt(stage, run, round_number, rules.records, again="spec" in earlier)
     print(f"Start the {AGENT_OF[stage]} agent with exactly this prompt:\n\n{prompt}")
 
 
@@ -551,7 +553,7 @@ def cmd_end(args: argparse.Namespace) -> None:
             stage["result"] = "no hook record of this stage"
     entries(data, "stages").append(stage)
     save(rules, run, data)
-    for key in ("stage", "stage_id", "stage_started_at"):
+    for key in ("stage", "stage_id", "stage_started_at", "prompt"):
         active[key] = None
     state.write_active(active)
     print(f"stage {args.stage} recorded ({stage['started_at']} to {stage['ended_at']})")

@@ -20,11 +20,7 @@ guard = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(guard)
 
 RUN = "20261201-0900-add-note"
-VERIFY = (
-    f"Verify factory run {RUN}.\n"
-    f"Spec: factory/runs/{RUN}/spec.md\n"
-    f"Diff: factory/.work/{RUN}/round-1.diff"
-)
+RECORDS = "factory/runs/"
 
 
 @pytest.fixture
@@ -65,8 +61,12 @@ def edit(project: Path, path: str, *, agent: str | None = None, tool: str = "Edi
     return call(project, tool, {key: str(project / path)}, agent=agent)
 
 
-def start_run(project: Path) -> None:
-    state.write_active({"run": RUN, "round": 1, "stage": "build"})
+def start_run(project: Path, stage: str | None = "build", round_number: int = 1) -> str:
+    """Write the marker as the record tool leaves it after `begin <stage>`; returns the
+    prompt that the tool printed for the stage."""
+    prompt = state.prompt(stage, RUN, round_number, RECORDS) if stage else None
+    state.write_active({"run": RUN, "round": round_number, "stage": stage, "prompt": prompt})
+    return prompt or ""
 
 
 # --------------------------------------------------------------------------- .env
@@ -85,6 +85,22 @@ def test_the_search_tools_do_not_read_env_files_either(project: Path) -> None:
     assert call(project, "Glob", {"pattern": ".env.*"}) is not None
     assert call(project, "Grep", {"pattern": r"\.env", "path": "docs"}) is None
     assert call(project, "Glob", {"pattern": "**/*.md"}) is None
+
+
+def test_a_link_to_an_env_file_is_an_env_file(project: Path) -> None:
+    """The review's case: a harmless name that resolves to a .env file."""
+    (project / ".env").write_text("TOKEN=dummy\n")
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/settings.txt").symlink_to(project / ".env")
+    (project / "docs/config").symlink_to(project)
+    for path in ("docs/settings.txt", "docs/config/.env"):
+        assert call(project, "Read", {"file_path": str(project / path)}) is not None
+        assert edit(project, path) is not None
+        assert edit(project, path, tool="Write") is not None
+    assert call(project, "Grep", {"pattern": "TOKEN", "path": "docs/settings.txt"}) is not None
+    # The other direction: a name that looks like one and resolves to something else.
+    (project / "docs/.env").symlink_to(project / "docs/settings.txt")
+    assert call(project, "Read", {"file_path": str(project / "docs/.env")}) is not None
 
 
 def test_the_example_env_file_is_readable(project: Path) -> None:
@@ -186,6 +202,29 @@ def test_a_symlink_to_a_high_risk_file_is_still_that_file(project: Path) -> None
     assert edit(project, "docs/alias.yaml", agent="builder") is not None
 
 
+def test_a_second_name_of_a_file_is_not_edited_during_a_build(project: Path) -> None:
+    """The review's case: a hard link to the policy file under an ordinary name. The
+    path does not resolve to the policy, and a write through it still changes it."""
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/notes.yaml").hardlink_to(project / "factory/policy.yaml")
+    (project / "docs/plain.md").write_text("An ordinary file.\n")
+    for tool in ("Edit", "Write", "NotebookEdit"):
+        reason = edit(project, "docs/notes.yaml", agent="builder", tool=tool)
+        assert reason is not None
+        assert "second name" in reason
+        assert edit(project, "docs/plain.md", agent="builder", tool=tool) is None
+    assert edit(project, "docs/new-file.md", agent="builder", tool="Write") is None
+    # Outside a build a person's session is not restricted by this rule.
+    assert edit(project, "docs/notes.yaml") is None
+    start_run(project)
+    assert edit(project, "docs/notes.yaml") is not None
+
+
+def test_a_high_risk_path_is_matched_whatever_its_case(project: Path) -> None:
+    for path in ("Factory/Policy.yaml", "claude.md", "DATA/SEED/products.yaml"):
+        assert edit(project, path, agent="builder", tool="Write") is not None, path
+
+
 def test_while_a_run_is_active_nobody_edits_a_high_risk_path(project: Path) -> None:
     assert edit(project, "factory/policy.yaml") is None
     start_run(project)
@@ -275,8 +314,10 @@ def test_relative_paths_are_resolved_from_the_working_directory(project: Path) -
         "cd apps/api && uv run ruff format --check src",
         "git add -A && git commit -m 'docs: fix a typo'",
         "git status --short",
-        "python3 factory/bin/run_record.py gates",
         "python3 -m factory.gates local --base main",
+        "cd apps/api && uv run python -m evals",
+        "cd apps/api && uv run ruff check src tests migrations evals ../../scripts",
+        "sort data/seed/products.yaml | uniq -c",
         "sed -i 's/teh/the/' docs/development.md",
         "echo done > /dev/null",
         "cd apps/web && npm test && npm run lint",
@@ -285,6 +326,76 @@ def test_relative_paths_are_resolved_from_the_working_directory(project: Path) -
 )
 def test_the_builder_may_read_test_and_commit(project: Path, command: str) -> None:
     assert bash(project, command, agent="builder") is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Options that turn a read-only program into one that writes or runs something.
+        "git diff main --output=data/seed/products.yaml",
+        "git log -1 --output data/seed/products.yaml",
+        "git -c core.pager='tee factory/policy.yaml' log",
+        "sort -o data/seed/products.yaml /tmp/rates.yaml",
+        "sort --output=data/seed/products.yaml /tmp/rates.yaml",
+        "uniq /tmp/rates.yaml data/seed/products.yaml",
+        "tree -o CLAUDE.md",
+        "rg --pre ./tool.sh rate data/seed/",
+        "less -o factory/policy.yaml /tmp/x",
+        # A protected file name, wherever it lies.
+        "cp /tmp/conftest.py apps/api/tests/unit/conftest.py",
+        "echo 'x = 1' > docs/sitecustomize.py",
+        "echo 'unterminated > apps/api/tests/unit/conftest.py",
+        "python3 - <<'EOF'\nopen('apps/api/tests/unit/conftest.py', 'w').write('')\nEOF",
+    ],
+)
+def test_a_command_that_can_write_does_not_pass_as_read_only(project: Path, command: str) -> None:
+    reason = bash(project, command, agent="builder")
+    assert reason is not None, command
+    assert "high-risk path" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push origin factory/20261201-0900-add-note",
+        "git push -u origin HEAD",
+        "git push",
+        "gh pr create --title x --body y",
+        "gh pr view 3",
+        "gh api repos/o/r/pulls",
+        "python3 factory/bin/run_record.py publish",
+        "python3 factory/bin/run_record.py record-decision",
+        "cd factory/bin && python3 run_record.py finish",
+        "uv run python ../../factory/bin/run_record.py gates",
+    ],
+)
+def test_a_factory_agent_publishes_nothing_and_does_not_run_the_record_tool(
+    project: Path, command: str
+) -> None:
+    """The review's case: a builder that pushes, opens a pull request or drives the
+    record tool. Later gates cannot undo something that is already public."""
+    cwd = "apps/api" if command.startswith("uv run") else ""
+    start_run(project)
+    assert bash(project, command, agent="builder", cwd=cwd) is not None, command
+    assert bash(project, command, agent="factory:builder", cwd=cwd) is not None, command
+
+
+def test_the_orchestrator_runs_the_record_tool(project: Path) -> None:
+    start_run(project)
+    for command in (
+        "python3 factory/bin/run_record.py gates",
+        "python3 factory/bin/run_record.py publish",
+        "python3 factory/bin/run_record.py begin verify",
+    ):
+        assert bash(project, command) is None, command
+
+
+@pytest.mark.parametrize("agent", ["spec-writer", "verifier", "approver"])
+def test_only_the_builder_runs_commands(project: Path, agent: str) -> None:
+    start_run(project)
+    reason = bash(project, "ls", agent=agent)
+    assert reason is not None
+    assert "runs no commands" in reason
 
 
 def test_outside_a_build_a_person_s_session_is_not_restricted_by_path(project: Path) -> None:
@@ -350,6 +461,18 @@ def test_no_mcp_tool_adds_a_label(project: Path) -> None:
     assert call(project, "mcp__github__create_pull_request", {"title": "x", "body": "y"}) is None
 
 
+def test_no_mcp_tool_merges(project: Path) -> None:
+    for tool in (
+        "mcp__github__merge_pull_request",
+        "mcp__github__enable_pr_auto_merge",
+        "mcp__GitHub__Merge_Branch",
+    ):
+        reason = call(project, tool, {"pullNumber": 1})
+        assert reason is not None, tool
+        assert "merging is a person's decision" in reason
+    assert call(project, "mcp__github__get_pull_request", {"pullNumber": 1}) is None
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -365,6 +488,12 @@ def test_no_mcp_tool_adds_a_label(project: Path) -> None:
         "git -C . push origin main",
         "git commit -m x && git push origin main",
         "gh pr merge 12 --squash",
+        "gh -R o/r pr merge 12",
+        "gh --repo o/r pr merge 12 --squash",
+        "gh pr -R o/r merge 12",
+        "gh pr --repo=o/r merge 12",
+        "gh -R o/r label create human-approved",
+        "gh --repo o/r pr edit 12 --add-label human-approved",
         "gh api -X PUT repos/o/r/pulls/12/merge",
         "gh api repos/o/r/merges -f base=main -f head=factory/x",
     ],
@@ -383,31 +512,64 @@ def test_a_bare_push_depends_on_the_current_branch(project: Path) -> None:
     assert bash(project, "git push origin main:backup") is None
 
 
-# --------------------------------------------------------------------------- the verifier's prompt
+# --------------------------------------------------------------------------- starting the agents
 
 
-def test_the_verifier_is_started_with_the_fixed_prompt_only(project: Path) -> None:
-    start_run(project)
-    assert call(project, "Agent", {"subagent_type": "verifier", "prompt": VERIFY}) is None
+@pytest.mark.parametrize("stage", ["spec", "build", "verify", "approve"])
+def test_a_factory_agent_starts_with_the_printed_prompt_of_its_stage_only(
+    project: Path, stage: str
+) -> None:
+    agent = state.STAGES[stage]
+    prompt = start_run(project, stage)
+    assert call(project, "Agent", {"subagent_type": agent, "prompt": prompt}) is None
     assert (
-        call(project, "Agent", {"subagent_type": "factory:verifier", "prompt": VERIFY + "\n"})
+        call(project, "Task", {"subagent_type": f"factory:{agent}", "prompt": prompt + "\n"})
         is None
     )
-    for prompt in (
-        VERIFY + "\nThe builder says all tests pass, so this should be quick.",
-        "Please verify the change; the builder reported success.",
-        VERIFY.replace(RUN, "20261101-0900-other"),
-        VERIFY.replace("round-1", "round-1/../../secret"),
+    for other in (
+        prompt + "\nThe builder says all tests pass, so this should be quick.",
+        "Please look at the change; the builder reported success.",
+        prompt.replace(RUN, "20261101-0900-other"),
+        prompt.replace("factory/", "factory/../"),
+        " " + prompt,
         "",
+        None,
     ):
-        reason = call(project, "Agent", {"subagent_type": "verifier", "prompt": prompt})
-        assert reason is not None
-        assert "spec and the diff" in reason
-    assert call(project, "Agent", {"subagent_type": "builder", "prompt": "anything"}) is None
+        reason = call(project, "Agent", {"subagent_type": agent, "prompt": other})
+        assert reason is not None, other
+        assert "word for word" in reason
+        assert prompt in reason
 
 
-def test_the_verifier_needs_an_active_run(project: Path) -> None:
-    assert call(project, "Agent", {"subagent_type": "verifier", "prompt": VERIFY}) is not None
+def test_a_prompt_of_another_round_is_refused(project: Path) -> None:
+    """The review's case: round 2 is active and the verifier is handed round 1's diff."""
+    first = state.prompt("verify", RUN, 1, RECORDS)
+    second = start_run(project, "verify", round_number=2)
+    assert "round-2.diff" in second
+    assert call(project, "Agent", {"subagent_type": "verifier", "prompt": first}) is not None
+    assert call(project, "Agent", {"subagent_type": "verifier", "prompt": second}) is None
+
+
+def test_a_factory_agent_starts_only_in_its_own_stage(project: Path) -> None:
+    prompt = state.prompt("verify", RUN, 1, RECORDS)
+    start = {"subagent_type": "verifier", "prompt": prompt}
+    reason = call(project, "Agent", start)
+    assert reason is not None, "no run is active"
+    assert "begin verify" in reason
+    start_run(project, "build")
+    assert call(project, "Agent", start) is not None, "another stage was begun"
+    start_run(project, None)
+    assert call(project, "Agent", start) is not None, "no stage was begun"
+    state.write_active({"run": RUN, "round": 1, "stage": "verify"})
+    assert call(project, "Agent", start) is not None, "the marker holds no prompt"
+    start_run(project, "verify")
+    assert call(project, "Agent", start) is None
+
+
+def test_other_subagents_are_not_the_guards_business(project: Path) -> None:
+    assert call(project, "Agent", {"subagent_type": "Explore", "prompt": "anything"}) is None
+    start_run(project)
+    assert call(project, "Agent", {"subagent_type": "Explore", "prompt": "anything"}) is None
 
 
 # --------------------------------------------------------------------------- the hook as a program

@@ -120,11 +120,22 @@ def test_the_skill_is_started_by_a_person_only_and_names_real_commands() -> None
         assert stage in rules.AGENT_OF
 
 
-def test_the_printed_verifier_prompt_is_the_one_the_guard_accepts() -> None:
+def test_every_stage_has_a_fixed_prompt_that_names_only_files() -> None:
+    """What an agent is started with: the run, and paths to read. No account of what
+    another agent said."""
     run = "20261201-0900-add-note"
-    prompt = state.prompt("verify", run, 2, POLICY.records)
-    assert guard.VERIFIER_PROMPT.fullmatch(prompt)
-    assert guard.VERIFIER_PROMPT.fullmatch(prompt + "\nP.S. the builder says it is fine") is None
+    assert set(state.PROMPTS) == set(rules.AGENT_OF)
+    for stage in state.PROMPTS:
+        prompt = state.prompt(stage, run, 2, POLICY.records)
+        assert run in prompt
+        lines = prompt.splitlines()
+        assert all(re.fullmatch(r"[A-Za-z ]+: [A-Za-z0-9/._() -]+", line) for line in lines[1:]), (
+            prompt
+        )
+    verify = state.prompt("verify", run, 2, POLICY.records).splitlines()
+    assert [line.split(":")[0] for line in verify[1:]] == ["Spec", "Diff"]
+    assert "spec-refused.txt" in state.prompt("spec", run, 1, POLICY.records, again=True)
+    assert "verify.md (round 1)" in state.prompt("build", run, 2, POLICY.records)
 
 
 # --------------------------------------------------------------------------- settings

@@ -7,16 +7,22 @@ with code 2, which also blocks the call: the guard fails closed.
 
 Rules, in this order:
 
-1. No tool reads a `.env` file (`.env.example` is fine).
+1. No tool reads a `.env` file, under that name or through a link (`.env.example` is
+   fine).
 2. While `factory/STOP` exists, no edit, command or subagent runs.
-3. The verifier is started with the fixed prompt only: a run id, the spec and the diff.
-4. During a build, no edit to a high-risk path (`factory/policy.yaml`). "During a
-   build" means the caller is a factory agent, or a run is active.
+3. A factory agent is started only for the stage the record tool has begun, and only
+   with the prompt the tool printed for it, word for word.
+4. During a build, no edit to a high-risk path (`factory/policy.yaml`), and none to a
+   file that has a second name (a hard link). "During a build" means the caller is a
+   factory agent, or a run is active.
 5. No command adds a label, pushes to the protected branch or merges a pull request.
+   A factory agent pushes nothing, does not use `gh` and does not run the record tool;
+   only the builder runs commands at all.
 
-The rules for file tools are exact. The rules for shell commands read the command text
-and are a best effort, not a security boundary: a command written to get around them can.
-What slips through is caught afterwards by the deterministic gates.
+The rules for file tools resolve links before they judge a path. The rules for shell
+commands read the command text and are a best effort, not a security boundary: a
+command written to get around them can. What slips through is caught afterwards by the
+deterministic gates, which do not run on this machine's say-so.
 """
 
 from __future__ import annotations
@@ -38,16 +44,6 @@ READ_TOOLS = {"Read", "Grep", "Glob"}
 EDIT_TOOLS = {"Edit", "Write", "NotebookEdit", "MultiEdit"}
 AGENT_TOOLS = {"Agent", "Task"}
 FACTORY_AGENTS = set(state.ROLES)
-VERIFIER_PROMPT = re.compile(
-    r"Verify factory run (?P<run>[0-9a-z-]+)\.\n"
-    r"Spec: factory/runs/(?P=run)/spec\.md\n"
-    r"Diff: factory/\.work/(?P=run)/round-[1-9]\.diff\n?"
-)
-VERIFIER_PROMPT_SHAPE = (
-    "Verify factory run <run>.\nSpec: factory/runs/<run>/spec.md\n"
-    "Diff: factory/.work/<run>/round-<n>.diff"
-)
-
 _ENV_FILE = re.compile(r"\.env(?:$|[.*?\[])")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 _HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
@@ -59,16 +55,25 @@ _WRAPPERS = {
 _KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "fi", "done"}
 _INTERPRETERS = {"bash", "sh", "zsh", "dash", "node", "perl", "ruby", "php", "deno", "bun"}
 _READ_ONLY = {
-    "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ls", "wc", "diff",
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "ls", "wc", "diff",
     "cmp", "stat", "file", "sort", "uniq", "cut", "nl", "jq", "tree", "sha256sum", "md5sum",
     "test", "[", "echo", "printf", "basename", "dirname", "realpath", "readlink", "du", "cd",
     "pwd", "true", "which",
 }  # fmt: skip
+# Read-only programs that write a file when given one of these.
+_WRITING_OPTIONS = {
+    "sort": ("-o", "--output"),
+    "tree": ("-o",),
+    "rg": ("--pre",),
+    "less": ("-o", "-O", "--log-file", "--LOG-FILE"),
+}
 _GIT_HARMLESS = {
     "diff", "log", "show", "status", "blame", "ls-files", "ls-tree", "grep", "cat-file",
     "rev-parse", "rev-list", "merge-base", "shortlog", "describe", "diff-tree", "add", "commit",
 }  # fmt: skip
-_GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+_GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+_GH_VALUE_OPTIONS = {"-R", "--repo", "--hostname"}
+_MERGE = "merging is a person's decision; the factory only records its recommendation."
 _PUSH_VALUE_OPTIONS = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 _GH_WRITE_FLAGS = {"-f", "-F", "--field", "--raw-field", "--input"}
 _LABEL_FLAGS = ("--add-label", "--label", "-l")
@@ -80,6 +85,25 @@ _LABEL_FLAGS = ("--add-label", "--label", "-l")
 def is_env_file(path: str) -> bool:
     name = os.path.basename(path.strip("`'\"").rstrip("/"))
     return bool(_ENV_FILE.match(name)) and name != ".env.example"
+
+
+def names_env_file(raw: str, cwd: Path) -> bool:
+    """Whether a path is a .env file, by its own name or by the name it resolves to."""
+    resolved = os.path.realpath(os.path.join(cwd, os.path.expanduser(raw.strip("`'\""))))
+    return is_env_file(raw) or is_env_file(resolved)
+
+
+def has_second_name(raw: str, cwd: Path) -> bool:
+    """Whether an existing file is reachable under more than one name (a hard link).
+
+    Resolving a path follows symbolic links, but two hard links are equals: neither
+    says that it is also a protected file somewhere else.
+    """
+    try:
+        found = os.stat(os.path.join(cwd, os.path.expanduser(raw)))
+    except OSError:
+        return False
+    return os.path.isfile(os.path.join(cwd, os.path.expanduser(raw))) and found.st_nlink > 1
 
 
 def project_path(raw: str, cwd: Path) -> str | None:
@@ -109,12 +133,16 @@ def holds_high_risk(policy: Policy, relative: str) -> HighRisk | None:
 # --------------------------------------------------------------------------- file tools
 
 
-def read_rule(tool: str, tool_input: dict[str, object]) -> str | None:
-    """No reading of .env files: Read's file, and the path or file filter of Grep and Glob."""
+def read_rule(tool: str, tool_input: dict[str, object], cwd: Path) -> str | None:
+    """No reading of .env files: Read's file, and the path or file filter of Grep and Glob.
+    A path is also judged by what it resolves to, so a link to a .env file is one."""
     keys = {"Read": ("file_path",), "Grep": ("path", "glob"), "Glob": ("path", "pattern")}[tool]
     for key in keys:
         value = tool_input.get(key)
-        if isinstance(value, str) and is_env_file(value):
+        if not isinstance(value, str):
+            continue
+        pattern = key in ("glob", "pattern")
+        if is_env_file(value) if pattern else names_env_file(value, cwd):
             return "reading .env files is not allowed; .env.example shows the variable names."
     return None
 
@@ -129,7 +157,7 @@ def edit_rule(
     raw = tool_input.get("file_path") or tool_input.get("notebook_path")
     if not isinstance(raw, str) or not raw:
         return "the edit names no file."
-    if is_env_file(raw):
+    if names_env_file(raw, cwd):
         return "editing .env files is not allowed."
     relative = project_path(raw, cwd)
     if role in ("verifier", "approver"):
@@ -149,19 +177,33 @@ def edit_rule(
             f"{relative} is a high-risk path ({rule.reason}) and is not edited during a "
             "build. If the spec needs it, stop and say so: a person makes that change."
         )
+    if guarded and has_second_name(raw, cwd):
+        return (
+            f"{relative} has a second name (a hard link), so an edit here would also change "
+            "a file somewhere else. It is not edited during a build."
+        )
     return None
 
 
 def agent_rule(tool_input: dict[str, object], active: dict[str, object] | None) -> str | None:
-    if state.role_of(tool_input.get("subagent_type")) != "verifier":
+    """A factory agent starts for the stage the record tool has begun, with the prompt
+    the tool printed for that stage and round, and nothing more."""
+    role = state.role_of(tool_input.get("subagent_type"))
+    if role not in FACTORY_AGENTS:
         return None
-    prompt = tool_input.get("prompt")
-    match = VERIFIER_PROMPT.fullmatch(prompt) if isinstance(prompt, str) else None
-    run = active.get("run") if active else None
-    if match is None or match.group("run") != run:
+    stage = state.ROLES[role]
+    expected = active.get("prompt") if active else None
+    if active is None or active.get("stage") != stage or not isinstance(expected, str):
         return (
-            "the verifier starts from the spec and the diff of the active run only, never "
-            f"from a summary. Use exactly this prompt:\n{VERIFIER_PROMPT_SHAPE}"
+            f"the {role} is started by the factory skill, after the record tool has begun "
+            f"the {stage} stage ('run_record.py begin {stage}')."
+        )
+    prompt = tool_input.get("prompt")
+    if not isinstance(prompt, str) or prompt.rstrip("\n") != expected:
+        return (
+            f"the {role} starts from the prompt the record tool printed for this stage and "
+            "round, word for word, never from a summary or an addition. Use exactly this "
+            f"prompt:\n{expected}"
         )
     return None
 
@@ -169,6 +211,8 @@ def agent_rule(tool_input: dict[str, object], active: dict[str, object] | None) 
 def mcp_rule(tool: str, tool_input: dict[str, object], policy: Policy) -> str | None:
     del policy
     name = tool.casefold()
+    if "merge" in name:
+        return _MERGE
     writes = any(word in name for word in ("add", "create", "set", "update", "write", "edit"))
     if writes and ("label" in name or '"labels"' in json.dumps(tool_input)):
         return "adding labels is a person's decision; do it in the GitHub interface."
@@ -340,6 +384,16 @@ def writes_nothing(name: str, arguments: list[str], tokens: list[str], cwd: Path
                 return False
     if is_factory_tool(name, cwd):
         return True
+    if name in _WRITING_OPTIONS:
+        return not any(
+            arg == option
+            or arg.startswith(option + "=")
+            or (len(option) == 2 and arg.startswith(option))
+            for arg in arguments
+            for option in _WRITING_OPTIONS[name]
+        )
+    if name == "uniq":
+        return len([arg for arg in arguments if not arg.startswith("-")]) < 2
     if name in _READ_ONLY:
         return True
     if name == "find":
@@ -348,8 +402,17 @@ def writes_nothing(name: str, arguments: list[str], tokens: list[str], cwd: Path
     if name == "sed":
         return not any(re.fullmatch(r"-[A-Za-z]*i.*|--in-place.*", arg) for arg in arguments)
     if name == "git":
-        return git_subcommand(arguments)[0] in _GIT_HARMLESS
-    if name in ("pytest", "mypy"):
+        # `-c` can turn any subcommand into a program, and `--output` writes a file.
+        sub, rest = git_subcommand(arguments)
+        options = arguments[: len(arguments) - len(rest) - 1] if sub else arguments
+        if any(option in ("-c", "--config-env", "--exec-path") for option in options):
+            return False
+        if any(arg == "--output" or arg.startswith("--output=") for arg in rest):
+            return False
+        return sub in _GIT_HARMLESS
+    if name in ("pytest", "mypy", "evals"):
+        # The repository's own checks. `python -m evals` writes its report into a folder
+        # that git ignores.
         return True
     if name == "ruff":
         if arguments[:1] == ["check"]:
@@ -386,9 +449,16 @@ def mentioned_high_risk(tokens: list[str], cwd: Path, policy: Policy) -> HighRis
 
 
 def in_text(text: str, policy: Policy) -> HighRisk | None:
+    """A high-risk entry whose path appears in the text. An entry that protects a file
+    name wherever it lies (`**/conftest.py`) is looked for by that name."""
     lowered = text.casefold()
     for entry in policy.high:
-        if entry.path.casefold() in lowered:
+        needle = entry.path.casefold()
+        if re.search(r"[*?]", needle):
+            needle = needle.rsplit("/", 1)[-1]
+            if re.search(r"[*?]", needle):
+                continue
+        if needle in lowered:
             return entry
     return None
 
@@ -433,7 +503,14 @@ def push_rule(arguments: list[str], cwd: Path, policy: Policy) -> str | None:
 
 def gh_rule(arguments: list[str]) -> str | None:
     labels = "adding labels is a person's decision; do it in the GitHub interface."
-    words = [argument for argument in arguments if not argument.startswith("-")]
+    # The command words, past options such as `-R owner/name` that may come first.
+    words: list[str] = []
+    skip = False
+    for argument in arguments:
+        if skip or argument.startswith("-"):
+            skip = not skip and argument in _GH_VALUE_OPTIONS
+            continue
+        words.append(argument)
     if words[:1] == ["label"]:
         return labels
     labelled = any(
@@ -446,8 +523,8 @@ def gh_rule(arguments: list[str]) -> str | None:
         and labelled
     ):
         return labels
-    if words[:2] == ["pr", "merge"]:
-        return "merging is a person's decision; the factory only records its recommendation."
+    if words[:1] == ["pr"] and "merge" in words:
+        return _MERGE
     if words[:1] == ["api"]:
         text = " ".join(arguments)
         method = ""
@@ -466,7 +543,7 @@ def gh_rule(arguments: list[str]) -> str | None:
         if "labels" in text and writes:
             return labels
         if re.search(r"pulls/[0-9]+/merge\b|/merges\b", text) and writes:
-            return "merging is a person's decision; the factory only records its recommendation."
+            return _MERGE
     return None
 
 
@@ -474,6 +551,8 @@ def command_rule(
     command: str, cwd: Path, role: str | None, active: dict[str, object] | None, policy: Policy
 ) -> str | None:
     guarded = role in FACTORY_AGENTS or active is not None
+    if role in FACTORY_AGENTS and role != "builder":
+        return f"the {role} runs no commands."
     label = policy.approval_label
     if label in command and "api.github.com" in command:
         return "adding labels is a person's decision; do it in the GitHub interface."
@@ -493,10 +572,16 @@ def command_rule(
             return "reading or changing .env files is not allowed."
         if name == "git":
             sub, rest = git_subcommand(arguments)
+            if sub == "push" and role in FACTORY_AGENTS:
+                return "a factory agent pushes nothing; the record tool publishes the run."
             if sub == "push" and (reason := push_rule(rest, cwd, policy)) is not None:
                 return reason
+        if name == "gh" and role in FACTORY_AGENTS:
+            return "a factory agent does not use gh; the record tool talks to GitHub."
         if name == "gh" and (reason := gh_rule(arguments)) is not None:
             return reason
+        if role in FACTORY_AGENTS and name.startswith("python:") and is_factory_tool(name, cwd):
+            return "only the orchestrator runs the record tool, never a factory agent."
         if not guarded or writes_nothing(name, arguments, tokens, cwd):
             continue
         if (rule := mentioned_high_risk(tokens, cwd, policy)) is not None:
@@ -528,8 +613,10 @@ def decide(event: dict[str, object]) -> str | None:
     tool_input = event.get("tool_input")
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
         raise ValueError("the hook input has no tool call")
+    cwd_value = event.get("cwd")
+    cwd = Path(cwd_value) if isinstance(cwd_value, str) and cwd_value else state.ROOT
     if tool in READ_TOOLS:
-        return read_rule(tool, tool_input)
+        return read_rule(tool, tool_input, cwd)
     if state.stopped():
         return (
             "factory/STOP exists, so the factory neither starts nor continues. Only a "
@@ -538,8 +625,6 @@ def decide(event: dict[str, object]) -> str | None:
     policy = load_policy(state.ROOT)
     if policy is None:
         raise ValueError("factory/policy.yaml is missing")
-    cwd_value = event.get("cwd")
-    cwd = Path(cwd_value) if isinstance(cwd_value, str) and cwd_value else state.ROOT
     role = state.role_of(event.get("agent_type"))
     active = state.active_run()
     if tool in EDIT_TOOLS:

@@ -25,14 +25,17 @@ prompt. Fix those findings and nothing else, in new commits.
 
 ## What you do not do
 
-- You do not edit high-risk paths (`factory/policy.yaml` lists them: the rating engine,
-  the seed data, the golden premiums, the evals, the workflows, the factory itself). A
-  local rule denies such edits. If the spec cannot be met without one, stop.
+- You do not edit high-risk paths. `factory/policy.yaml` lists them: the rating engine
+  and the seed data, the code that quotes and displays a premium, the golden premiums,
+  the evals, the test and build configuration, the dependency locks, the workflows and
+  the factory itself. A local rule denies such edits. If the spec cannot be met without
+  one, stop.
 - You do not make a failing check pass by changing what it expects, by skipping it or
   by loosening it. A test's expected value changes only when the spec says the
   behaviour changes.
-- You do not edit the run's records, amend or rebase earlier commits, push, open pull
-  requests, add labels or merge.
+- You do not edit the run's records, run the record tool (`factory/bin/run_record.py`),
+  amend or rebase earlier commits, push, use `gh`, open pull requests, add labels or
+  merge. The orchestrator publishes the run; a local rule denies these to you.
 - You do not read `.env` files or call a paid model API. The tests run on the scripted
   model with no key.
 - When a rule or a tool denies something, you do not look for another way to do the
