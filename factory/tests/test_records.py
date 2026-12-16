@@ -1362,6 +1362,22 @@ def test_a_poll_that_cannot_finish_leaves_a_failure_not_the_earlier_green(
     assert "escalate (proposed: merge)" in factory.decide()
 
 
+@pytest.mark.parametrize("cause", ["a second push URL", "uncommitted work"])
+def test_any_refusal_of_a_later_poll_leaves_a_failure(factory: Factory, cause: str) -> None:
+    """Like the case above, for refusals that come before GitHub is asked at all."""
+    factory.up_to_the_decision()
+    if cause == "uncommitted work":
+        write(factory.tree, "docs/not-committed.md", "x\n")
+    else:
+        git(factory.tree, "config", "--add", "remote.origin.pushurl", GITHUB_URL)
+        git(factory.tree, "config", "--add", "remote.origin.pushurl", str(factory.tmp / "x.git"))
+    factory.tool("checks", "--wait", "0", expect=1)
+    assert factory.record()["checks"][-1]["error"] == "being read"  # type: ignore[index]
+    if cause == "uncommitted work":
+        (factory.tree / "docs/not-committed.md").unlink()
+    assert "escalate (proposed: merge)" in factory.decide()
+
+
 def test_a_run_for_another_pull_request_with_the_same_commit_is_not_this_ones(
     factory: Factory,
 ) -> None:

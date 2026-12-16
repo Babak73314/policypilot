@@ -1008,6 +1008,13 @@ def find_job(slug: str, check: str, head: str, number: int) -> dict[str, object]
 def cmd_checks(args: argparse.Namespace) -> None:
     active, rules, run, round_number, data = opened()
     between_stages(active)
+    # Until this poll is recorded in full, the latest entry of the round says that the
+    # checks are being read: whatever stops this command, from a remote it refuses to a
+    # GitHub that cannot be asked, an earlier green poll does not stand in for this one.
+    entries(data, "checks").append(
+        {"round": round_number, "at": state.now(), "passed": False, "error": "being read"}
+    )
+    save(rules, run, data)
     number = field(data.get("pull_request"), "number")
     if isinstance(number, bool) or not isinstance(number, int):
         fail("the run has no pull request yet; run 'publish' first")
@@ -1023,13 +1030,6 @@ def cmd_checks(args: argparse.Namespace) -> None:
         save(rules, run, data)
         fail(reason)
 
-    # Until this poll is recorded in full, the latest entry of the round says that the
-    # checks are being read: if GitHub cannot be asked, or the tool stops, an earlier
-    # green poll does not stand in for this one.
-    entries(data, "checks").append(
-        {"round": round_number, "at": state.now(), "passed": False, "error": "being read"}
-    )
-    save(rules, run, data)
     deadline = time.monotonic() + max(args.wait, 0) * 60
     while True:
         problem = pull_request_problem(
