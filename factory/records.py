@@ -46,7 +46,7 @@ import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, TypeGuard
 
 from factory import public, state
 from factory.gates import patterns
@@ -1848,11 +1848,11 @@ def check_runs(slug: str, commit: str) -> tuple[list[dict[str, object]], bool]:
             break
     # Every page must give the same total: a list that changed while it was read is not
     # one list.
-    total = totals[0] if totals and all(each == totals[0] for each in totals) else None
-    complete = (
-        not malformed and isinstance(total, int) and not isinstance(total, bool)
-        and total == len(runs)
+    total = (
+        totals[0] if totals and all(_api_count(each) and each == totals[0] for each in totals)
+        else None
     )  # fmt: skip
+    complete = not malformed and _api_count(total) and total == len(runs)
     return list(runs.values()), complete
 
 
@@ -1901,6 +1901,15 @@ def workflow_runs(
     # a run cannot be passed over for what it does not say.
     if not isinstance(runs, list) or any(not isinstance(item, dict) for item in runs):
         return [], "the list of this workflow's runs holds an entry that is not a run"
+    # Before any entry is passed over as another pull request's or another branch's: one
+    # run listed twice (one id, perhaps as two attempts that say different things), or
+    # two runs with one number, is a list that does not hold together.
+    run_ids = [_positive(item.get("id")) for item in runs]
+    run_numbers = [_positive(item.get("run_number")) for item in runs]
+    for listed_ids in (run_ids, run_numbers):
+        known = [each for each in listed_ids if each is not None]
+        if len(set(known)) != len(known):
+            return [], "the list of this workflow's runs gives one run id or run number twice"
     for item in runs:
         # A run is passed over only for what it says; a run that does not say which
         # event, workflow file, commit or branch it ran for cannot be passed over.
@@ -1913,7 +1922,7 @@ def workflow_runs(
             continue
         if event == "pull_request":
             sha, ref = item.get("head_sha"), item.get("head_branch")
-            if not isinstance(sha, str) or not COMMIT_ID.fullmatch(sha) or not usable_ref(ref):
+            if not isinstance(sha, str) or not COMMIT_ID.fullmatch(sha) or not branch_ref(ref):
                 unclear = "a run of this workflow does not say which commit and branch it ran for"
                 continue
             if sha != head:
@@ -1931,7 +1940,7 @@ def workflow_runs(
             title = item.get("display_title")
             if not isinstance(title, str) or ANCHOR_TITLE.fullmatch(title) is None:
                 listed_for = item.get("head_branch")
-                if not (usable_ref(listed_for) and listed_for != base):
+                if not (branch_ref(listed_for) and listed_for != base):
                     # It may be an anchor run for this pull request; whether it matters
                     # depends on the runs that can be read (below).
                     unreadable.append(item)
@@ -1979,8 +1988,29 @@ def _may_name(item: dict[str, object], number: int) -> bool:
 
 
 def usable_ref(value: object) -> bool:
-    """A branch or event name as the API gives it: a string without whitespace."""
+    """An event name or workflow path as the API gives it: a string without whitespace."""
     return isinstance(value, str) and re.fullmatch(r"\S+", value) is not None
+
+
+_BRANCH_PART = re.compile(r"[^\x00-\x20\x7f~^:?*\[\\]+")
+
+
+def branch_ref(value: object) -> bool:
+    """A branch name Git accepts (the rules of `git check-ref-format --branch`, read
+    here without Git): no space or control character, none of `~^:?*[\\`, no `..` and
+    no `@{`, not `@`, no empty part between slashes, no part that begins with a dot or
+    ends with `.lock`, and no dot or slash at the end. A name that breaks them is not
+    a branch: a run that gives one does not say which branch it ran on."""
+    if not isinstance(value, str) or not value or value == "@" or len(value) > 255:
+        return False
+    if ".." in value or "@{" in value or value.endswith((".", "/")) or value.startswith("-"):
+        return False
+    return all(
+        _BRANCH_PART.fullmatch(part) is not None
+        and not part.startswith(".")
+        and not part.endswith(".lock")
+        for part in value.split("/")
+    )
 
 
 ANCHOR_TITLE = re.compile(r"factory-anchor ([1-9][0-9]*) ([0-9a-f]{40}) (\S+) ([0-9a-f]{40})")
@@ -2011,8 +2041,13 @@ def _pull_request_run(
         field(field(associated[0], "head"), "ref"),
         field(field(associated[0], "base"), "ref"),
     )
-    if len(associated) != 1 or not usable_ref(head_ref) or not usable_ref(base_ref):
+    if len(associated) != 1 or not branch_ref(head_ref) or not branch_ref(base_ref):
         return False, "a run at this head names this pull request twice, or without its branches"
+    named_head = field(field(associated[0], "head"), "sha")
+    if named_head is not None and named_head != item.get("head_sha"):
+        # The run is at this head, yet names this pull request at another commit: the
+        # two do not agree, and neither is taken.
+        return False, "a run at this head names this pull request at another commit"
     if head_ref != branch:
         # The run is at this head on this branch, yet names this pull request with
         # another head branch: the two do not agree, and neither is taken.
@@ -2038,6 +2073,8 @@ def _target_run(
     if parsed is None:
         return False, "an anchor run has a name that cannot be read as one"
     named, judged, ref, judged_base = parsed.groups()
+    if not branch_ref(ref):
+        return False, "an anchor run's name gives a base branch that is not a branch name"
     if named != str(number) or judged != head:
         return False, None
     if judged_base != base_sha:
@@ -2124,30 +2161,34 @@ def resolve_workflow(
         "event": event,
         "run_status": newest.get("status"),
         "run_conclusion": newest.get("conclusion"),
+        "head_sha": newest.get("head_sha"),
         "state": run_state(newest),
     }
     if run_id is None or attempt is None:
         return {**identity, "ambiguous": "the run has no id or attempt", "jobs": []}
-    jobs, problem = attempt_jobs(slug, run_id, attempt)
+    jobs, problem = attempt_jobs(slug, run_id, attempt, newest.get("head_sha"))
     if problem:
         return {**identity, "ambiguous": problem, "jobs": []}
     return {**identity, "jobs": jobs, "jobs_state": jobs_state(jobs)}
 
 
 def attempt_jobs(
-    slug: str, run_id: int, attempt: int
+    slug: str, run_id: int, attempt: int, run_head: object
 ) -> tuple[list[dict[str, object]], str | None]:
-    """The jobs of one attempt of one run, and why they cannot be used, if they cannot."""
+    """The jobs of one attempt of one run, and why they cannot be used, if they cannot.
+    A job that names a commit must name the commit its run gives."""
     listed = gh_api(f"repos/{slug}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
     jobs = dicts(listed, "jobs")
     total = field(listed, "total_count")
-    if isinstance(total, bool) or total != len(jobs):
+    if not _api_count(total) or total != len(jobs):
         return [], "the jobs could not be read completely"
     if any(
         _positive(item.get("run_id")) != run_id or _positive(item.get("run_attempt")) != attempt
         for item in jobs
     ):
         return [], "a job belongs to another run or attempt"
+    if any(item.get("head_sha") is not None and item.get("head_sha") != run_head for item in jobs):
+        return [], "a job names another commit than its run"
     ids = [_positive(item.get("id")) for item in jobs]
     if None in ids or len(set(ids)) != len(ids):
         return [], "a job has no whole id, or two jobs share one"
@@ -2264,7 +2305,7 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
             # the two reads leaves what was judged unsure.
             run_id, attempt = _positive(before.get("run")), _positive(before.get("attempt"))
             jobs_again, problem_again = (
-                attempt_jobs(slug, run_id, attempt)
+                attempt_jobs(slug, run_id, attempt, before.get("head_sha"))
                 if run_id is not None and attempt is not None
                 else ([], "the run has no id or attempt")
             )
@@ -2298,12 +2339,7 @@ def commit_statuses(slug: str, head: str) -> object:
     as it is, and the judge holds it as not listed completely."""
     first = gh_api(f"repos/{slug}/commits/{head}/status?per_page=100&page=1")
     listed, count = field(first, "statuses"), field(first, "total_count")
-    if (
-        not isinstance(first, dict)
-        or not isinstance(listed, list)
-        or isinstance(count, bool)
-        or not isinstance(count, int)
-    ):
+    if not isinstance(first, dict) or not isinstance(listed, list) or not _api_count(count):
         return first
     collected = list(listed)
     batch: object = listed
@@ -2326,7 +2362,7 @@ def commit_statuses(slug: str, head: str) -> object:
         # commit: an answer that changed while it was read is not one answer.
         more_count = field(more, "total_count")
         if (
-            isinstance(more_count, bool)
+            not _api_count(more_count)
             or more_count != count
             or field(more, "state") != field(first, "state")
             or not _about(more, head)
@@ -2338,6 +2374,12 @@ def commit_statuses(slug: str, head: str) -> object:
     if any(not _about(status, head) for status in collected):
         agree = False
     return {**first, "statuses": collected, "pages_agree": agree}
+
+
+def _api_count(value: object) -> TypeGuard[int]:
+    """A count as the API gives one: a whole number of the integer type, not a
+    boolean, not a float that equals one, and not negative."""
+    return type(value) is int and value >= 0
 
 
 def _about(answer: object, head: str) -> bool:

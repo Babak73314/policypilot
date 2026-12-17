@@ -5665,3 +5665,158 @@ def test_r11_7_the_poll_fallback_never_writes_a_record_without_the_lock(
     assert factory.record()["outcome"] == "stopped"
     assert not (factory.tree / "factory/.work/active.json").exists()
     assert git(factory.tree, "status", "--porcelain") == ""
+
+
+# ------------------------------------------- review 11: workflow identities and counts
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "a run whose association names another head commit",
+        "a newer failed run naming '..' as its base branch",
+        "a later attempt of the same run with a conflicting association",
+        "a job that names another commit than its run",
+    ],
+)
+def test_r11_3_a_workflow_whose_identities_disagree_is_unresolved(
+    factory: Factory, case: str
+) -> None:
+    """Review 11, finding 3: a green run named this pull request at another head commit;
+    a newer failed run named this pull request with `..` as its base branch and was
+    passed over as a run from before a retarget; another attempt of the same run named
+    the pull request differently and was passed over; a job named another commit than
+    its run. Each made a green poll. Each now leaves the workflow unresolved."""
+    factory.up_to_the_decision()
+    green_run, green_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    answers: dict[str, object] = {jobs_key(300): green_jobs}
+    listing: list[object] = [green_run]
+    if case.startswith("a run whose association"):
+        green_run["pull_requests"] = [
+            {"number": 7, "head": {"ref": "@BRANCH", "sha": "e" * 40}, "base": {"ref": "main"}}
+        ]
+    elif case.startswith("a newer failed run"):
+        newer, newer_jobs = ci_run(301, dict.fromkeys(CI_JOBS, "failure"))
+        newer.update(
+            run_number=2,
+            pull_requests=[{"number": 7, "head": {"ref": "@BRANCH"}, "base": {"ref": ".."}}],
+        )
+        listing = [newer, green_run]
+        answers[jobs_key(301)] = newer_jobs
+    elif case.startswith("a later attempt"):
+        later, later_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "failure"), attempt=2)
+        later["pull_requests"] = [
+            {"number": 7, "head": {"ref": "@BRANCH"}, "base": {"ref": "release"}}
+        ]
+        listing = [later, green_run]
+        answers[jobs_key(300, 2)] = later_jobs
+    else:
+        jobs = green_jobs["jobs"]
+        assert isinstance(jobs, list)
+        jobs[0]["head_sha"] = "e" * 40
+    store_update(factory, **{runs_key("ci.yml"): {"workflow_runs": listing}, **answers})
+    unresolved_poll(factory)
+
+
+def test_r11_3_a_run_and_jobs_that_name_the_same_commit_are_green(factory: Factory) -> None:
+    """The control: the association and every job name the commit the run gives."""
+    factory.up_to_the_decision()
+    green_run, green_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    green_run["pull_requests"] = [
+        {"number": 7, "head": {"ref": "@BRANCH", "sha": "@HEAD"}, "base": {"ref": "main"}}
+    ]
+    jobs = green_jobs["jobs"]
+    assert isinstance(jobs, list)
+    for job in jobs:
+        job["head_sha"] = "@HEAD"
+    store_update(
+        factory,
+        **{runs_key("ci.yml"): {"workflow_runs": [green_run]}, jobs_key(300): green_jobs},
+    )
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "a later attempt of the found run, unreadable, listed for another branch",
+        "a later attempt of the found run, readable, for another head",
+        "a newer unreadable run listed for a branch that is not a branch name",
+    ],
+)
+def test_r11_4_an_anchor_entry_that_conflicts_with_the_found_run_is_not_passed_over(
+    factory: Factory, case: str
+) -> None:
+    """Review 11, finding 4: an unreadable failed entry with the found anchor run's id
+    and number, a later attempt and another outer branch was passed over by the branch
+    filter; so was the same run with a readable name for another head, and a newer
+    unreadable run listed for a branch spelled as no branch can be. Each made a green
+    poll. Each now leaves the workflow unresolved (the control that an unrelated run
+    with its own id and number is left out is the review 09 test above)."""
+    factory.up_to_the_decision()
+    anchor = "factory-anchor.yml"
+    found = listed_run(anchor, run_id=400, run_number=5)
+    if case.startswith("a later attempt of the found run, unreadable"):
+        other = listed_run(
+            anchor, run_id=400, attempt=2, conclusion="failure", run_number=5,
+            head_branch="release", display_title="",
+        )  # fmt: skip
+    elif case.startswith("a later attempt of the found run, readable"):
+        other = listed_run(
+            anchor, run_id=400, attempt=2, conclusion="failure", run_number=5,
+            display_title=f"factory-anchor 7 {'e' * 40} main {'d' * 40}",
+        )  # fmt: skip
+    else:
+        other = listed_run(
+            anchor, run_id=401, conclusion="failure", run_number=6,
+            head_branch="a..b", display_title="",
+        )  # fmt: skip
+    store_update(
+        factory,
+        **{
+            runs_key(anchor): {"workflow_runs": [other, found]},
+            jobs_key(400): run_jobs(400, 1, [("factory-anchor", "success")]),
+            jobs_key(400, 2): run_jobs(400, 2, [("factory-anchor", "failure")]),
+            jobs_key(401): run_jobs(401, 1, [("factory-anchor", "failure")]),
+        },
+    )
+    unresolved_poll(factory)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "a status count that is a float on the second page, all green",
+        "a status count that is a float on the second page, the last status failed",
+        "a job count that is a float",
+    ],
+)
+def test_r11_14_a_count_that_is_not_a_whole_number_is_unresolved(
+    factory: Factory, case: str
+) -> None:
+    """Review 11, finding 14: a second status page that gave its count as 101.0 beside
+    the first page's 101 made a green poll, or, with the last status failed, a finished
+    failure that spent a return. A job listing whose count is a float equal to its
+    length was taken as complete too. A count is now a whole number of the integer type
+    on every page."""
+    factory.up_to_the_decision()
+    full = [ok(i) for i in range(100)]
+    if case.startswith("a job count"):
+        green_run, green_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+        green_jobs["total_count"] = float(len(CI_JOBS))
+        store_update(
+            factory,
+            **{runs_key("ci.yml"): {"workflow_runs": [green_run]}, jobs_key(300): green_jobs},
+        )
+    else:
+        failed = case.endswith("failed")
+        state = "failure" if failed else "success"
+        last = {**ok(100), "state": "failure"} if failed else ok(100)
+        store_update(
+            factory,
+            **status_pages(
+                {"state": state, "total_count": 101, "sha": "@HEAD", "statuses": full},
+                {"state": state, "total_count": 101.0, "sha": "@HEAD", "statuses": [last]},
+            ),
+        )
+    unresolved_poll(factory)
