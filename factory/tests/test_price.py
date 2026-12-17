@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import re
@@ -664,7 +665,7 @@ def give_kestrel_a_new_version(tree: Path) -> None:
     while f"{year}.{number}" in taken or number == int(version.group(2)):
         number += 1
     raised = f"{Decimal(rate.group(1)) + Decimal('0.010'):.3f}"
-    later = f"{int(effective.group(1)) + 1}-{effective.group(2)}"
+    later = a_year_later(f"{effective.group(1)}-{effective.group(2)}")
     for old, new in (
         (version.group(0), f'\n      version: "{year}.{number}"'),
         (effective.group(0), f'\n      effective_from: "{later}"'),
@@ -673,6 +674,28 @@ def give_kestrel_a_new_version(tree: Path) -> None:
         block = block.replace(old, new, 1)
     products.write_text(text[:start] + block + text[end:], encoding="utf-8")
     append_history(tree, "KESTREL-TERM-20")
+
+
+def a_year_later(day: str) -> str:
+    """The same day a year later, or 28 February for a leap day."""
+    date = datetime.date.fromisoformat(day)
+    try:
+        return date.replace(year=date.year + 1).isoformat()
+    except ValueError:
+        return date.replace(year=date.year + 1, day=28).isoformat()
+
+
+def test_r10_15_a_year_later_is_a_real_date() -> None:
+    assert a_year_later("2026-01-01") == "2027-01-01"
+    assert a_year_later("2028-02-29") == "2029-02-28"
+    assert a_year_later("2027-12-31") == "2028-12-31"
+
+
+def kestrel_versions(tree: Path) -> list[str]:
+    history = json.loads((tree / price.HISTORY_FILE).read_text(encoding="utf-8"))
+    return [
+        entry["version"] for entry in history["tables"] if entry["product"] == "KESTREL-TERM-20"
+    ]
 
 
 def append_history(tree: Path, code: str) -> None:
@@ -833,16 +856,32 @@ def test_r08_17_the_catalog_tests_hold_after_another_legitimate_version(tree: Pa
     assert len(after) == len(before) + 1
 
 
-def test_r09_17_the_catalog_tests_hold_after_a_legitimate_kestrel_upgrade(tree: Path) -> None:
+@pytest.mark.parametrize("start", ["the catalog as committed", "a catalog already upgraded"])
+def test_r09_17_the_catalog_tests_hold_after_a_legitimate_kestrel_upgrade(
+    tree: Path, start: str
+) -> None:
     """Review 09, finding 17: after a legitimate Kestrel 2026.2 with its history entry,
     the helper still looked for version 2026.1 and the rate 0.140, so the catalog test
     failed. It now reads them from the product's block and takes the next free version."""
+    if start.startswith("a catalog already"):
+        # Review 10, finding 15: the test assumed the catalog started at 2026.1.
+        give_kestrel_a_new_version(tree)
+    history = json.loads((tree / price.HISTORY_FILE).read_text(encoding="utf-8"))
+    known = kestrel_versions(tree)
     give_kestrel_a_new_version(tree)
     first = take_snapshot(tree, sys.executable)
-    assert first["products"]["KESTREL-TERM-20"]["rate_table_version"] == "2026.2"  # type: ignore[index]
+    one = first["products"]["KESTREL-TERM-20"]["rate_table_version"]  # type: ignore[index]
     give_kestrel_a_new_version(tree)
     second = take_snapshot(tree, sys.executable)
-    assert second["products"]["KESTREL-TERM-20"]["rate_table_version"] == "2026.3"  # type: ignore[index]
+    two = second["products"]["KESTREL-TERM-20"]["rate_table_version"]  # type: ignore[index]
+    # Two new versions the history did not hold, recorded in order after what it held,
+    # whatever version the catalog started from (review 10, finding 15).
+    assert one not in known
+    assert two not in known
+    assert one != two
+    assert kestrel_versions(tree) == [*known, one, two]
+    after = json.loads((tree / price.HISTORY_FILE).read_text(encoding="utf-8"))
+    assert after["tables"][: len(history["tables"])] == history["tables"]
     assert price.history_problems(first, second) == []
     before = current_tables_are_recorded(first)
     after = current_tables_are_recorded(second)
