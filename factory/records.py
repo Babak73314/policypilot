@@ -301,6 +301,16 @@ def opened() -> tuple[dict[str, object], Policy, str, int, dict[str, object]]:
         round_number += 1
         active.update({"round": round_number, "stage": None, "stage_id": None, "prompt": None})
         state.write_active(active)
+    # The record's progression decides the round: one more than its returns. A marker
+    # that names another round is damaged, and nothing is written into a wrong round.
+    returns = data.get("returns", 0)
+    if isinstance(returns, bool) or not isinstance(returns, int) or returns < 0:
+        fail(f"the record of run {run} has a damaged count of returns")
+    if round_number != returns + 1:
+        fail(
+            f"the marker of the active run names round {round_number}, but the record is "
+            f"in round {returns + 1}; the marker is damaged"
+        )
     return active, rules, run, round_number, data
 
 
@@ -2367,49 +2377,63 @@ def note_poll_in_record(poll: str) -> None:
     The record is found without the policy and without trusting the marker: the run the
     marker names, and every open run (no outcome yet) in the folders
     `fallback_record_folders` gives, whatever the marker says. Writing the entry into
-    more than one open run only takes standing away. It is written under the record
-    lock when the lock can be taken, and without it when it cannot. When no record can
-    be written either, nothing records the request: the earlier poll stands (the limit
-    the README names)."""
-    with contextlib.suppress(OSError):
+    more than one open run only takes standing away. Each candidate is tried on its
+    own: one that cannot be read or written does not stop the others. The entry goes
+    into the round the record itself is in (one more than its returns), not the round
+    the marker names. A record is written only under the record lock: when the lock
+    cannot be taken, nothing is written, and the earlier poll stands (the limit the
+    README names)."""
+    try:
         LOCK.acquire()
+    except OSError:
+        return
     active = state.active_run()
     named = active.get("run") if active else None
     marked = named if isinstance(named, str) and RUN_ID.fullmatch(named) else None
-    round_named = active.get("round") if active and marked else None
     paths: dict[Path, None] = {}
     for folder in fallback_record_folders():
         if marked is not None:
             paths[folder / marked / RUN_FILE] = None
-        with contextlib.suppress(OSError):
-            for run_dir in sorted(folder.iterdir()) if folder.is_dir() else []:
+        try:
+            run_dirs = sorted(folder.iterdir()) if folder.is_dir() else []
+        except (OSError, ValueError):
+            continue
+        for run_dir in run_dirs:
+            with contextlib.suppress(OSError, ValueError):
                 if RUN_ID.fullmatch(run_dir.name) and not run_dir.is_symlink():
                     paths[run_dir / RUN_FILE] = None
     for path in paths:
-        if path.is_symlink() or not path.is_file():
-            continue
-        data, unreadable = load_record(path)
-        if unreadable or not isinstance(data, dict) or data.get("outcome") is not None:
-            continue
-        round_number = round_named if path.parent.name == marked else None
-        if isinstance(round_number, bool) or not isinstance(round_number, int):
-            rounds = data.get("rounds")
-            round_number = rounds if _whole_number(rounds) else 1
-        if not isinstance(data.setdefault("checks", []), list):
-            continue
-        entries(data, "checks").append(
-            {
-                "round": round_number,
-                "at": state.now(),
-                "poll": poll,
-                "passed": False,
-                "error": "being read (the note of this request could not be written)",
-            }
-        )
-        text = json.dumps(data, indent=2) + "\n"
-        if parse_record(text.encode("utf-8"))[1] is None:
-            with contextlib.suppress(OSError):
-                state.write_atomically(path, text)
+        with contextlib.suppress(Exception):
+            _note_poll_in(path, poll)
+
+
+def _note_poll_in(path: Path, poll: str) -> None:
+    """Add the "being read" entry of `poll` to one open record, in its own round."""
+    if path.is_symlink() or not path.is_file():
+        return
+    data, unreadable = load_record(path)
+    if unreadable or not isinstance(data, dict) or data.get("outcome") is not None:
+        return
+    returns, rounds = data.get("returns"), data.get("rounds")
+    round_number = 1
+    if isinstance(returns, int) and not isinstance(returns, bool) and returns >= 0:
+        round_number = returns + 1
+    elif isinstance(rounds, int) and _whole_number(rounds):
+        round_number = rounds
+    if not isinstance(data.setdefault("checks", []), list):
+        return
+    entries(data, "checks").append(
+        {
+            "round": round_number,
+            "at": state.now(),
+            "poll": poll,
+            "passed": False,
+            "error": "being read (the note of this request could not be written)",
+        }
+    )
+    text = json.dumps(data, indent=2) + "\n"
+    if parse_record(text.encode("utf-8"))[1] is None:
+        state.write_atomically(path, text)
 
 
 def _whole_number(value: object) -> bool:
@@ -2695,6 +2719,24 @@ def append_decision(
 
 
 def cmd_record_decision(args: argparse.Namespace) -> None:
+    """Hold the approver's proposal to the rules and record the decision, holding the
+    lock of poll requests (`state.poll_lock`) from the look at the latest request until
+    the decision is saved: a new poll asked for in between waits for the decision."""
+    try:
+        lock = state.poll_lock()
+        lock.__enter__()
+    except OSError as error:
+        fail(
+            f"the lock of the poll requests could not be taken ({error.strerror}); "
+            "no decision was recorded"
+        )
+    try:
+        record_decision(args)
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def record_decision(args: argparse.Namespace) -> None:
     del args
     active, rules, run, round_number, data = opened()
     between_stages(active)

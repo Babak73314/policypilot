@@ -5459,3 +5459,209 @@ def test_r11_10_a_record_that_shows_the_agent_stopped_closes_it(factory: Factory
         0,
         [],
     )
+
+
+# ------------------------------------------- review 11: poll requests and the decision
+
+
+def _paused_tool(
+    factory: Factory, patch: str, reading: Path, go: Path, *args: str
+) -> subprocess.Popen[str]:
+    """The record tool with `patch` (a module and a function of it, like
+    'records.poll_problem') replaced by one that runs the real function, then waits for
+    `go`: a command stopped at that point while another command runs."""
+    module, name = patch.rsplit(".", 1)
+    wrapper = factory.tmp / f"paused-{reading.name}.py"
+    wrapper.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(factory.tree)!r})\n"
+        "from factory import records, state\n"
+        f"real = {module}.{name}\n"
+        "def paused(*args, **kwargs):\n"
+        "    result = real(*args, **kwargs)\n"
+        f"    if not Path({str(reading)!r}).exists():\n"
+        f"        Path({str(reading)!r}).write_text('paused')\n"
+        f"        while not Path({str(go)!r}).exists():\n"
+        "            time.sleep(0.02)\n"
+        "    return result\n"
+        f"{module}.{name} = paused\n"
+        "raise SystemExit(records.main(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    return subprocess.Popen(
+        [sys.executable, str(wrapper), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        cwd=factory.tree,
+        env=factory.env,
+    )
+
+
+def _wait_for(path: Path, process: subprocess.Popen[str]) -> bool:
+    """Wait until `path` exists (True) or `process` ends without creating it (False)."""
+    deadline = time.monotonic() + 60
+    while not path.exists():
+        if process.poll() is not None:
+            return path.exists()
+        assert time.monotonic() < deadline, "the paused command never reached its pause"
+        time.sleep(0.02)
+    return True
+
+
+def _tool_process(factory: Factory, *args: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, str(factory.tree / "factory/bin/run_record.py"), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        cwd=factory.tree,
+        env=factory.env,
+    )
+
+
+def test_r11_2_a_poll_asked_for_while_a_decision_is_recorded_comes_after_it(
+    factory: Factory,
+) -> None:
+    """Review 11, finding 2: 'record-decision' was paused after its look at the latest
+    poll request; a 'checks' started then noted a new request while the record had no
+    outcome yet, and the decision was then recorded as a merge on the earlier poll. The
+    request now waits for the decision: while the decision is being recorded the note
+    of the latest request does not change, and the request is noted after it."""
+    factory.up_to_the_decision()
+    factory.stage("approve", MERGE)
+    note = note_of_the_poll(factory)
+    before = note.read_text()
+    reading, go = factory.tmp / "decision-reading", factory.tmp / "decision-go"
+    decision = _paused_tool(factory, "records.poll_problem", reading, go, "record-decision")
+    assert _wait_for(reading, decision)
+    checks = _tool_process(factory, "checks", "--wait", "0")
+    time.sleep(2)
+    noted_meanwhile = note.read_text()
+    checks_waiting = checks.poll() is None
+    go.write_text("")
+    out, _ = decision.communicate(timeout=120)
+    checks_out, _ = checks.communicate(timeout=120)
+    assert (noted_meanwhile == before, checks_waiting) == (True, True), checks_out
+    assert decision.returncode == 0, out
+    assert "decision recorded: merge" in out, out
+    assert checks.returncode != 0, checks_out
+    assert "already has its outcome" in checks_out, checks_out
+    assert note.read_text() != before
+
+
+def test_r11_2_a_poll_noted_before_the_decision_looks_stops_the_decision(
+    factory: Factory,
+) -> None:
+    """The other order, with two processes: 'checks' has noted its request and is
+    stopped before it writes the record; the decision recorded meanwhile is refused."""
+    factory.up_to_the_decision()
+    factory.stage("approve", MERGE)
+    reading, go = factory.tmp / "checks-reading", factory.tmp / "checks-go"
+    checks = _paused_tool(factory, "state.request_poll", reading, go, "checks", "--wait", "0")
+    assert _wait_for(reading, checks)
+    out = factory.tool("record-decision", expect=1)
+    go.write_text("")
+    checks.communicate(timeout=120)
+    assert "not the one asked for last" in out, out
+    assert factory.record()["decisions"] == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "a marker naming a run with an overlong name",
+        "a policy naming an overlong records folder",
+        "a marker naming round 2 during round 1",
+    ],
+)
+def test_r11_6_the_fallback_tries_every_candidate_and_writes_the_round_of_the_record(
+    factory: Factory, case: str
+) -> None:
+    """Review 11, finding 6: with the note of the poll neither removable nor writable,
+    an overlong name in the marker or the policy raised before the fallback reached the
+    genuine record, and a marker naming round 2 during round 1 made the fallback
+    invalidate the wrong round; each time the earlier green poll carried a merge."""
+    factory.up_to_the_decision()
+    factory.tool("begin", "approve")
+    factory.agent_stops("approver", factory.agent_starts("approver"), MERGE)
+    policy = factory.tree / "factory/policy.yaml"
+    marker = factory.tree / "factory/.work/active.json"
+    kept_policy, kept_marker = policy.read_text(), marker.read_text()
+    note_cannot_be_removed(factory, nor_written=True)
+    if case.startswith("a marker naming a run"):
+        marker.write_text(
+            json.dumps({**json.loads(kept_marker), "run": "20261217-0000-" + "a" * 300})
+        )
+    elif case.startswith("a policy"):
+        policy.write_text(
+            kept_policy.replace("records: factory/runs/", "records: factory/" + "r" * 300 + "/")
+        )
+        assert policy.read_text() != kept_policy
+    else:
+        marker.write_text(json.dumps({**json.loads(kept_marker), "round": 2}))
+    done = subprocess.run(
+        [sys.executable, str(factory.tree / "factory/bin/run_record.py"), "checks", "--wait", "0"],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=factory.tree,
+        env=factory.env,
+    )
+    policy.write_text(kept_policy)
+    marker.write_text(kept_marker)
+    note_trouble_over(factory)
+    assert "Traceback" not in done.stdout + done.stderr, done.stdout + done.stderr
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert (last["round"], last["error"]) == (
+        1,
+        "being read (the note of this request could not be written)",
+    ), last
+    factory.tool("end", "approve")
+    out = factory.tool("record-decision", expect=1)
+    assert "not the one asked for last" in out or "the evidence changed" in out, out
+    assert factory.record()["decisions"] == []
+
+
+def test_r11_6_a_marker_naming_another_round_than_the_record_is_refused(
+    factory: Factory,
+) -> None:
+    """The command itself writes nothing into a round the record is not in."""
+    factory.up_to_the_decision()
+    marker = factory.tree / "factory/.work/active.json"
+    kept = marker.read_text()
+    marker.write_text(json.dumps({**json.loads(kept), "round": 2}))
+    checks_before = len(factory.record()["checks"])  # type: ignore[arg-type]
+    out = factory.tool("checks", "--wait", "0", expect=1)
+    assert "names round 2, but the record is in round 1" in out, out
+    assert len(factory.record()["checks"]) == checks_before  # type: ignore[arg-type]
+    marker.write_text(kept)
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
+
+
+def test_r11_7_the_poll_fallback_never_writes_a_record_without_the_lock(
+    factory: Factory,
+) -> None:
+    """Review 11, finding 7: with the note unwritable and the record lock unavailable,
+    the fallback read the open record, an 'abort' closed and pushed the run meanwhile,
+    and the fallback then wrote its older copy back: the outcome was null again with no
+    active run. The fallback now writes no record without the lock."""
+    factory.up_to_the_decision()
+    lock = factory.tree / "factory/.work/record.lock"
+    note_cannot_be_removed(factory, nor_written=True)
+    lock.unlink(missing_ok=True)
+    lock.mkdir()
+    reading, go = factory.tmp / "fallback-reading", factory.tmp / "fallback-go"
+    checks = _paused_tool(factory, "records.load_record", reading, go, "checks", "--wait", "0")
+    paused = _wait_for(reading, checks)
+    lock.rmdir()
+    note_trouble_over(factory)
+    assert "closed: stopped" in factory.tool("abort")
+    go.write_text("")
+    out, _ = checks.communicate(timeout=120)
+    assert checks.returncode == 1, out
+    assert not paused, "the fallback read a record without the record lock"
+    assert factory.record()["outcome"] == "stopped"
+    assert not (factory.tree / "factory/.work/active.json").exists()
+    assert git(factory.tree, "status", "--porcelain") == ""

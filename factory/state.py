@@ -141,16 +141,11 @@ def run_work(run: str) -> Path:
 
 
 @contextlib.contextmanager
-def agents_lock(run: str) -> Iterator[None]:
-    """Hold the lock of one run's hook records. The stage hook changes a record only
-    while it holds this lock, and the record tool reads the records while it holds it,
-    so an update is never lost to another hook writing at the same time and the tool
-    never reads a record half way through a change."""
-    folder = run_work(run)
-    folder.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(
-        folder / "agents.lock", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644
-    )
+def _locked(path: Path) -> Iterator[None]:
+    """Hold an exclusive lock on `path`, a lock file created here if it is missing and
+    never opened through a link."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         yield
@@ -158,7 +153,24 @@ def agents_lock(run: str) -> Iterator[None]:
         os.close(descriptor)
 
 
+def agents_lock(run: str) -> contextlib.AbstractContextManager[None]:
+    """The lock of one run's hook records. The stage hook changes a record only while it
+    holds this lock, and the record tool reads the records while it holds it, so an
+    update is never lost to another hook writing at the same time and the tool never
+    reads a record half way through a change."""
+    return _locked(run_work(run) / "agents.lock")
+
+
 POLL_REQUESTED = WORK / "poll-requested.json"
+POLL_LOCK = WORK / "poll.lock"
+
+
+def poll_lock() -> contextlib.AbstractContextManager[None]:
+    """The lock that orders a request for a new poll and the recording of a decision. A
+    request is noted only while it is held, and `record-decision` holds it from its look
+    at the latest request until the decision is saved: a request noted before the look
+    stops the decision, and one noted after it comes after the decision."""
+    return _locked(POLL_LOCK)
 
 
 def request_poll(poll: str) -> None:
@@ -176,15 +188,16 @@ def request_poll(poll: str) -> None:
     active = active_run()
     run = active.get("run") if active else None
     text = json.dumps({"poll": poll, "run": run if isinstance(run, str) else None}) + "\n"
-    try:
-        POLL_REQUESTED.unlink(missing_ok=True)
-    except OSError:
-        _write_over(POLL_REQUESTED, text)
-    else:
-        write_atomically(POLL_REQUESTED, text)
-    for partial in WORK.glob(f".{POLL_REQUESTED.name}.*.partial"):
-        with contextlib.suppress(OSError):
-            partial.unlink()
+    with poll_lock():
+        try:
+            POLL_REQUESTED.unlink(missing_ok=True)
+        except OSError:
+            _write_over(POLL_REQUESTED, text)
+        else:
+            write_atomically(POLL_REQUESTED, text)
+        for partial in WORK.glob(f".{POLL_REQUESTED.name}.*.partial"):
+            with contextlib.suppress(OSError):
+                partial.unlink()
 
 
 def _write_over(path: Path, text: str) -> None:
