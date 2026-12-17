@@ -212,8 +212,9 @@ def _links() -> list[tuple[str, str]]:
     tree's own links, and the links inside each folder outside the tree that a link of
     the tree leads to, named through that link (`data/seed/back` for a link `back` in
     the folder `data/seed` points at). Folders outside are walked without following
-    their links, each once; a folder outside that leads to another is walked too. One
-    that cannot be read, or more entries outside than can be looked at, raises
+    their links, each once, and their links are named under every name of the tree
+    that leads to them; a folder outside that leads to another is walked too. One that
+    cannot be read, or more entries or names outside than can be looked at, raises
     UnclearIdentityError, and the guard refuses."""
     root = os.path.realpath(state.ROOT)
     links = [
@@ -226,30 +227,48 @@ def _links() -> list[tuple[str, str]]:
         for relative, target in links
         if os.path.isdir(target) and not _inside(target, root)
     ]
-    visited: set[str] = set()
+    # Each folder outside is walked once, and the links found in it are then named under
+    # every name that leads to that folder, whichever was found first: two links to one
+    # folder give its links two names each. A chain of names never passes the same folder
+    # twice, so links that lead back and forth end.
+    inner: dict[str, list[tuple[str, str]]] = {}
     seen = 0
+    named_count = 0
 
     def unreadable(error: OSError) -> None:
         raise UnclearIdentityError(str(error.filename)) from error
 
-    while pending:
-        named, folder = pending.pop()
-        if folder in visited:
-            continue
-        visited.add(folder)
-        for current, directories, files in os.walk(folder, onerror=unreadable):
-            for name in files + directories:
-                seen += 1
-                if seen > _MAX_OUTSIDE:
-                    raise UnclearIdentityError(folder)
-                absolute = os.path.join(current, name)
-                if not os.path.islink(absolute):
-                    continue
-                alias = named + "/" + Path(os.path.relpath(absolute, folder)).as_posix()
-                target = os.path.realpath(absolute)
-                links.append((alias, target))
-                if os.path.isdir(target) and not _inside(target, root):
-                    pending.append((alias, target))
+    def links_in(folder: str) -> list[tuple[str, str]]:
+        nonlocal seen
+        if folder not in inner:
+            found: list[tuple[str, str]] = []
+            for current, directories, files in os.walk(folder, onerror=unreadable):
+                for name in files + directories:
+                    seen += 1
+                    if seen > _MAX_OUTSIDE:
+                        raise UnclearIdentityError(folder)
+                    absolute = os.path.join(current, name)
+                    if os.path.islink(absolute):
+                        found.append(
+                            (
+                                Path(os.path.relpath(absolute, folder)).as_posix(),
+                                os.path.realpath(absolute),
+                            )
+                        )
+            inner[folder] = found
+        return inner[folder]
+
+    queue = [(named, folder, frozenset({folder})) for named, folder in pending]
+    while queue:
+        named, folder, passed = queue.pop()
+        for relative, target in links_in(folder):
+            alias = named + "/" + relative
+            links.append((alias, target))
+            named_count += 1
+            if named_count > _MAX_ALIASES:
+                raise UnclearIdentityError(folder)
+            if os.path.isdir(target) and not _inside(target, root) and target not in passed:
+                queue.append((alias, target, passed | {target}))
     return links
 
 
@@ -321,21 +340,43 @@ _MAX_HOPS = 40
 
 def chain_names(path: str) -> set[str]:
     """The last part of every name a path passes through on its way to a file: its own,
-    each link's target in turn, and the file it ends at, inside the tree or outside it.
-    More links in a row than a system follows raise UnclearIdentityError."""
+    the name of each link it follows, wherever that link stands (inside the tree or
+    outside it, and also a link met inside another link's target), and the file it
+    ends at. The path is resolved part by part as the system resolves it: a `..` after
+    a link goes to the parent of where the link leads, so no link on the way is skipped
+    by reading the path as text first. More links than a system follows raise
+    UnclearIdentityError."""
     names = {os.path.basename(os.path.normpath(path))}
-    current = path
-    for _ in range(_MAX_HOPS):
-        if not os.path.islink(current):
-            names.add(os.path.basename(os.path.realpath(path)))
-            return names
+    parts = list(Path(os.path.abspath(path)).parts)
+    resolved = parts.pop(0)  # the root
+    hops = 0
+    while parts:
+        part = parts.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            resolved = os.path.dirname(resolved)
+            continue
+        candidate = os.path.join(resolved, part)
+        if not os.path.islink(candidate):
+            resolved = candidate
+            continue
+        hops += 1
+        if hops > _MAX_HOPS:
+            raise UnclearIdentityError(path)
         try:
-            target = os.readlink(current)
+            target = os.readlink(candidate)
         except OSError as error:
             raise UnclearIdentityError(path) from error
-        current = os.path.normpath(os.path.join(os.path.dirname(current), target))
-        names.add(os.path.basename(current))
-    raise UnclearIdentityError(path)
+        names.add(part)
+        names.add(os.path.basename(os.path.normpath(target)))
+        if os.path.isabs(target):
+            parts = list(Path(target).parts)[1:] + parts
+            resolved = Path(target).parts[0]
+        else:
+            parts = list(Path(target).parts) + parts
+    names.add(os.path.basename(resolved))
+    return names
 
 
 def names_env_file(raw: str, cwd: Path) -> bool:

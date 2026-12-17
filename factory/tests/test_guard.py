@@ -1072,3 +1072,52 @@ def test_r08_7_folders_outside_are_walked_within_a_bound(
     reason = edit(project, "docs/plain.md", agent="builder")
     assert reason is not None
     assert "cannot be identified" in reason
+
+
+# ------------------------------------------------------------------ review 09: finding 9
+
+
+@pytest.mark.parametrize("tool", ["Edit", "Write", "NotebookEdit"])
+@pytest.mark.parametrize("name", ["docs/plain/existing.yaml", "docs/plain/new.yaml"])
+@pytest.mark.parametrize("mirror", ["docs/mirror", "a-mirror", "zz/mirror"])
+def test_r09_9_two_names_of_one_folder_outside_both_count(
+    project: Path, tool: str, name: str, mirror: str
+) -> None:
+    """Review 09, finding 9: `data/seed` and an ordinary name both led to one folder
+    outside, which holds a link back to `docs/plain`. When the walk met the ordinary
+    name first, the folder counted as visited and the link was named only under it, so
+    the protected name was lost and edits in `docs/plain` were allowed."""
+    outside = project.parent / "outside-twice"
+    (project / "data/seed").rename(outside)
+    (project / "data/seed").symlink_to(outside, target_is_directory=True)
+    (project / mirror).parent.mkdir(parents=True, exist_ok=True)
+    (project / mirror).symlink_to(outside, target_is_directory=True)
+    plain = project / "docs/plain"
+    plain.mkdir(parents=True)
+    (plain / "existing.yaml").write_text("rates: []\n")
+    (outside / "link").symlink_to(plain, target_is_directory=True)
+    reason = edit(project, name, agent="builder", tool=tool)
+    assert reason is not None
+    assert "data/seed/link/" in reason
+
+
+def test_r09_9_a_link_with_dotdot_keeps_the_names_on_its_way(project: Path) -> None:
+    """Review 09, finding 9: `docs/outside` leads to a folder `sub` outside, `docs/alias`
+    to `outside/../via`, and `via` outside is a link through a link named `.env` to an
+    ordinary file. Read of `via` was refused, Read through `docs/alias` allowed: the
+    target was read as text (`docs/via`) before its links were followed."""
+    outside = project.parent / "outside-dotdot"
+    (outside / "sub").mkdir(parents=True)
+    (outside / "plain.txt").write_text("TOKEN=dummy\n")
+    (outside / ".env").symlink_to(outside / "plain.txt")
+    (outside / "via").symlink_to(outside / ".env")
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/outside").symlink_to(outside / "sub", target_is_directory=True)
+    (project / "docs/alias").symlink_to("outside/../via")
+    assert (project / "docs/alias").read_text() == "TOKEN=dummy\n"
+    assert call(project, "Read", {"file_path": str(outside / "via")}) is not None
+    assert call(project, "Read", {"file_path": str(project / "docs/alias")}) is not None
+    # An ordinary file reached the same way stays readable.
+    (outside / "notes.txt").write_text("notes\n")
+    (project / "docs/notes").symlink_to("outside/../notes.txt")
+    assert call(project, "Read", {"file_path": str(project / "docs/notes")}) is None
