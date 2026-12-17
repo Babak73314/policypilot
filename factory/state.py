@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import secrets
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
@@ -104,11 +105,22 @@ def active_run() -> dict[str, object] | None:
 
 
 def write_atomically(path: Path, text: str) -> None:
-    """Write a file so that a reader sees the old text or the new, never half of it."""
+    """Write a file so that a reader sees the old text or the new, never half of it.
+
+    The text goes into a new file of its own, created here and never through a link,
+    which then takes the place of `path`: a link or a hard link that stood at `path`
+    is replaced, not written through. What is read back is therefore what was written.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(f".{path.name}.partial")
-    partial.write_text(text, encoding="utf-8")
-    os.replace(partial, path)
+    partial = path.with_name(f".{path.name}.{secrets.token_hex(8)}.partial")
+    descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(partial, path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
 
 
 def write_active(marker: dict[str, object]) -> None:

@@ -324,24 +324,56 @@ def shown(path: bytes) -> str:
 
 
 def sha256_of(path: Path) -> str | None:
-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    """The digest of an ordinary file, or None: a link is never the file it stands for."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def approver_inputs(rules: Policy, run: str) -> str:
-    """A digest of the three files the approver is told to read, as they are now: its
-    inputs, the spec and the verification record. A decision counts only when these
-    are byte for byte what the approver was given."""
+def write_work(run: str, name: str, text: str) -> Path:
+    """Write one of the run's scratch files as a new file: never through a link or into
+    a file that another name shares, so that what is hashed is what an agent reads."""
+    path = state.run_work(run) / name
+    state.write_atomically(path, text)
+    return path
+
+
+def inputs_digest(files: Sequence[tuple[str, Path]]) -> str | None:
+    """A digest of the files an agent is told to read, as they are now, or None when one
+    of them is not an ordinary file: a link, a folder or nothing. A missing input is
+    never read as an empty one."""
     digest = hashlib.sha256()
-    for name, path in (
-        ("decision-input.md", state.run_work(run) / "decision-input.md"),
-        (SPEC_FILE, run_folder(rules, run) / SPEC_FILE),
-        ("verify.md", run_folder(rules, run) / "verify.md"),
-    ):
-        content = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
-        marker = b"file" if path.is_file() and not path.is_symlink() else b"none"
-        digest.update(name.encode("ascii") + b"\0" + marker + b"\0")
-        digest.update(str(len(content)).encode("ascii") + b"\0" + content)
+    for name, path in files:
+        if path.is_symlink() or not path.is_file():
+            return None
+        content = path.read_bytes()
+        digest.update(name.encode("ascii") + b"\0" + str(len(content)).encode("ascii") + b"\0")
+        digest.update(content)
     return digest.hexdigest()
+
+
+def approver_inputs(rules: Policy, run: str) -> str | None:
+    """The three files the approver is told to read: its inputs, the spec and the
+    verification record. A decision counts only when these are byte for byte what the
+    approver was given."""
+    return inputs_digest(
+        (
+            ("decision-input.md", state.run_work(run) / "decision-input.md"),
+            (SPEC_FILE, run_folder(rules, run) / SPEC_FILE),
+            ("verify.md", run_folder(rules, run) / "verify.md"),
+        )
+    )
+
+
+def verifier_inputs(rules: Policy, run: str, round_number: object) -> str | None:
+    """The two files the verifier is told to read: the spec and the round's diff. A
+    verdict counts only when these are byte for byte what the verifier was given."""
+    return inputs_digest(
+        (
+            (SPEC_FILE, run_folder(rules, run) / SPEC_FILE),
+            ("diff", state.run_work(run) / f"round-{round_number}.diff"),
+        )
+    )
 
 
 def public_problems(rules: Policy, run: str) -> list[str]:
@@ -473,10 +505,23 @@ def refuse_contract_changes(rules: Policy, run: str, data: dict[str, object]) ->
         )
 
 
-def commit_records(rules: Policy, run: str, subject: str) -> None:
+def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = False) -> None:
     """Commit the run folder, and only the run folder, as one commit. Once the build
-    has begun, only the three files the tool keeps writing may be part of it."""
-    refuse_contract_changes(rules, run, load(rules, run))
+    has begun, only the three files the tool keeps writing may be part of it, and no
+    commit is added on top of a history that changed the contract: only the final
+    record of a run that is not accepted may be, and it is never pushed."""
+    data = load(rules, run)
+    refuse_contract_changes(rules, run, data)
+    if (
+        frozen(data)
+        and not (closing and data.get("outcome") != "accepted")
+        and (problems := contract_history_problems(rules, run, data))
+    ):
+        fail(
+            "the run's contract was changed in its history ("
+            + "; ".join(problems)
+            + "); nothing is committed. Record 'escalate stage-failed'."
+        )
     if problems := public_problems(rules, run):
         fail(
             "this repository is public; the run folder is not committed while it holds:\n  "
@@ -919,20 +964,20 @@ def cmd_begin(args: argparse.Namespace) -> None:
     if stage == "approve":
         evidence = approval_evidence(rules, run, round_number, data)
     if stage in done and stage != "spec":
-        given = [
-            entry.get("evidence_sha256")
-            for entry in dicts(data, "stages")
-            if entry.get("stage") == "approve" and entry.get("round") == round_number
-        ]
-        inputs_kept = [
-            entry.get("inputs_sha256")
-            for entry in dicts(data, "stages")
-            if entry.get("stage") == "approve" and entry.get("round") == round_number
-        ]
-        if stage != "approve" or (given and given[-1] == evidence and inputs_kept[-1] is not None):
+        earlier_stage = last_stage(data, stage, round_number)
+        voided = earlier_stage.get("inputs_sha256") is None
+        if stage == "verify":
+            # The files the verifier was given changed while it read them, and no
+            # verdict was recorded: it reads them again.
+            again = voided and latest(data, "verify", round_number) is None
+        elif stage == "approve":
+            # The evidence changed since the approver last saw it, or the files it was
+            # given changed while it read them: it decides again.
+            again = voided or earlier_stage.get("evidence_sha256") != evidence
+        else:
+            again = False
+        if not again:
             fail(f"round {round_number} already had its {stage} stage")
-        # The evidence changed since the approver last saw it, or the files it was given
-        # changed while it read them: it decides again.
     if stage == "spec":
         if "build" in earlier:
             fail("the spec is settled once a build has begun")
@@ -959,6 +1004,13 @@ def cmd_begin(args: argparse.Namespace) -> None:
             fail("run 'gates' first; the verifier reads the diff they write")
         if gates.get("impl") != implementation(rules, run):
             fail("the work changed after the gates ran; run 'gates' again")
+        # The verifier reads the spec in the working tree: it must be the contract.
+        if problems := contract_problems(rules, run, data):
+            fail("the contract changed: " + "; ".join(problems))
+        refuse_contract_changes(rules, run, data)
+        written = sha256_of(state.run_work(run) / f"round-{round_number}.diff")
+        if gates.get("diff_sha256") != written:
+            fail("the diff the gates wrote changed; record 'escalate stage-failed'")
     prompt = state.prompt(stage, run, round_number, rules.records, again="spec" in earlier)
     inputs: str | None = None
     if stage == "approve":
@@ -966,6 +1018,10 @@ def cmd_begin(args: argparse.Namespace) -> None:
         # given is fixed with them.
         write_decision_input(rules, run, data, round_number)
         inputs = approver_inputs(rules, run)
+    elif stage == "verify":
+        inputs = verifier_inputs(rules, run, round_number)
+    if stage in ("verify", "approve") and inputs is None:
+        fail(f"a file the {AGENT_OF[stage]} reads is not an ordinary file; nothing was begun")
     active.update(
         {
             "stage": stage,
@@ -1024,21 +1080,6 @@ def cmd_end(args: argparse.Namespace) -> None:
                 for key in TOKEN_KEYS:
                     totals[key] += int(count.get(key, 0))
             stage["tokens"] = totals
-        # The models are kept whether or not the counts are complete.
-        # Every model an agent of the stage reported, in this run of it or before it was
-        # started again.
-        lists = [field(usage, "models") for usage in usages]
-        lists += [entry.get("models_seen") for entry in involved]
-        models = {
-            model
-            for names in lists
-            if isinstance(names, list)
-            for model in names
-            if isinstance(model, str) and model
-        }
-        stage["models_reported"] = sorted(models)
-        if not models:
-            stage["models_note"] = "No agent of this stage reported a model in its transcript."
         notes = {str(field(usage, "note")) for usage in usages if field(usage, "note")}
         if len(finished) != len(involved):
             notes.add(
@@ -1053,21 +1094,42 @@ def cmd_end(args: argparse.Namespace) -> None:
             "No SubagentStart and SubagentStop record was found for this stage, so no token "
             "count is available."
         )
+    # Every model an agent of the stage reported, in this run of it or before it was
+    # started again, whether or not it stopped inside the stage and whatever its
+    # counts: a model that ran is known whatever happened after.
+    lists = [field(entry.get("usage"), "models") for entry in involved]
+    lists += [entry.get("models_seen") for entry in involved]
+    models = {
+        model
+        for names in lists
+        if isinstance(names, list)
+        for model in names
+        if isinstance(model, str) and model
+    }
+    if models:
+        stage["models_reported"] = sorted(models)
+    elif involved:
+        stage["models_reported"] = []
+        stage["models_note"] = "No agent of this stage reported a model in its transcript."
+    else:
         stage["models_note"] = "No hook record was found, so no model is known."
-    if args.stage == "approve":
-        stage["evidence_sha256"] = active.get("evidence")
+    if args.stage in ("verify", "approve"):
+        if args.stage == "approve":
+            stage["evidence_sha256"] = active.get("evidence")
+            now = approver_inputs(rules, run)
+        else:
+            now = verifier_inputs(rules, run, round_number)
         # The files it was given, if they are still what it was given when it stopped;
-        # a change during the stage leaves none, and no decision can rest on it.
-        same = active.get("inputs") == approver_inputs(rules, run)
-        stage["inputs_sha256"] = active.get("inputs") if same else None
+        # a change during the stage leaves none, and nothing can rest on the stage.
+        given = active.get("inputs")
+        same = isinstance(given, str) and given == now
+        stage["inputs_sha256"] = given if same else None
         if not same:
-            stage["inputs_note"] = "The files the approver reads changed during its stage."
+            stage["inputs_note"] = f"The files the {agent} reads changed during its stage."
     if args.stage in ("verify", "approve"):
         message = finished[0].get("last_message") if len(finished) == 1 else None
         if len(involved) == 1 and isinstance(message, str) and message.strip():
-            work = state.run_work(run)
-            work.mkdir(parents=True, exist_ok=True)
-            (work / f"{stage_id}.message").write_text(message, encoding="utf-8")
+            write_work(run, f"{stage_id}.message", message)
             stage["result"] = "captured by the SubagentStop hook"
             stage["result_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
         elif involved:
@@ -1098,7 +1160,7 @@ def cmd_check_spec(args: argparse.Namespace) -> None:
 
     def refuse(reason: str, code: int = 1) -> NoReturn:
         # The spec-writer's second attempt is pointed at this file by its fixed prompt.
-        refusal.write_text(reason + "\n", encoding="utf-8")
+        write_work(run, refusal.name, reason + "\n")
         fail(reason, code)
 
     if not path.is_file() or path.is_symlink():
@@ -1178,7 +1240,7 @@ def cmd_gates(args: argparse.Namespace) -> None:
         check=False,
         cwd=state.ROOT,
     )  # fmt: skip
-    (work / f"round-{round_number}-gates.txt").write_text(done_run.stdout, encoding="utf-8")
+    write_work(run, f"round-{round_number}-gates.txt", done_run.stdout)
     try:
         result = json.loads(output.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1204,8 +1266,7 @@ def cmd_gates(args: argparse.Namespace) -> None:
         "diff", "--no-ext-diff", "--no-textconv", "--no-color", f"{base}..HEAD",
         "--", ".", f":(exclude){rules.records}{run}",
     )  # fmt: skip
-    diff_file = work / f"round-{round_number}.diff"
-    diff_file.write_text(diff + "\n", encoding="utf-8")
+    diff_file = write_work(run, f"round-{round_number}.diff", diff + "\n")
     result.update({**stamp, "diff_sha256": sha256_of(diff_file)})
     entries(data, "gates").append(result)
     risk = field(field(field(result.get("gates"), "risk"), "data"), "level")
@@ -1228,6 +1289,15 @@ def cmd_record_verify(args: argparse.Namespace) -> None:
         fail(
             "the work or the diff changed after the gates ran, so the verifier read "
             "something else than what is committed; record 'escalate stage-failed'"
+        )
+    if problems := contract_problems(rules, run, data):
+        fail("the contract changed: " + "; ".join(problems))
+    refuse_contract_changes(rules, run, data)
+    inputs = stage.get("inputs_sha256")
+    if not isinstance(inputs, str) or inputs != verifier_inputs(rules, run, round_number):
+        fail(
+            "the spec or the diff the verifier was given changed after it was given them: "
+            "nothing is recorded. Run 'begin verify' again."
         )
     message, source, eligible = stage_result(run, stage)
     verdict = keyword(message, "VERDICT", VERDICTS) or "unreadable"
@@ -1259,6 +1329,7 @@ def cmd_record_verify(args: argparse.Namespace) -> None:
             "result_sha256": stage.get("result_sha256") if eligible else None,
             "impl": impl,
             "diff_sha256": diff_sha,
+            "inputs_sha256": inputs,
             # verify.md as this verdict left it; the approver reads exactly this.
             "file_sha256": sha256_of(path),
         }
@@ -1739,9 +1810,7 @@ def write_decision_input(
         *[f"  - {blocker}" for blocker in back],
         "- `escalate` always stands.",
     ]
-    work = state.run_work(run)
-    work.mkdir(parents=True, exist_ok=True)
-    (work / "decision-input.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_work(run, "decision-input.md", "\n".join(lines) + "\n")
 
 
 def append_decision(
@@ -1779,7 +1848,8 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
     if problems := contract_problems(rules, run, data):
         fail("the contract changed: " + "; ".join(problems))
     refuse_contract_changes(rules, run, data)
-    if stage.get("inputs_sha256") != approver_inputs(rules, run):
+    inputs = stage.get("inputs_sha256")
+    if not isinstance(inputs, str) or inputs != approver_inputs(rules, run):
         fail(
             "the files the approver was given (its inputs, the spec or verify.md) changed "
             "after it was given them: nothing is recorded. Run 'begin approve' again."
@@ -1865,9 +1935,7 @@ def write_return_notes(
         if item.get("result") not in ("success", "skipped", "neutral")
     ]
     lines += failing or ["- none recorded"]
-    work = state.run_work(run)
-    work.mkdir(parents=True, exist_ok=True)
-    (work / f"round-{round_number}-return.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_work(run, f"round-{round_number}-return.md", "\n".join(lines) + "\n")
 
 
 def record_escalation(
@@ -1998,7 +2066,9 @@ def close(*, stopped: bool) -> None:
     # The marker stays until the record is committed and, where the run was published,
     # pushed: a failure here leaves a run that 'finish' can close again.
     try:
-        commit_records(rules, run, "stop the run" if stopped else "record the decision")
+        commit_records(
+            rules, run, "stop the run" if stopped else "record the decision", closing=True
+        )
     except SystemExit:
         if not stopped:
             raise
