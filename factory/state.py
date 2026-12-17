@@ -136,37 +136,39 @@ def run_work(run: str) -> Path:
     return WORK / run
 
 
-def poll_requested(run: str) -> Path:
-    """Where the `checks` command notes, before anything can refuse it, which poll was
-    asked for last. A poll counts only while it is the one asked for last."""
-    return run_work(run) / "poll-requested.json"
+POLL_REQUESTED = WORK / "poll-requested.json"
 
 
 def request_poll(poll: str) -> None:
-    """Note a new poll of the checks for the run the marker names, before the policy, the
-    stop file or anything else is read: whatever stops the command after this, no
-    earlier poll stands in for this one. Nothing is noted when no run is active."""
+    """Note a new poll of the checks, before the policy, the stop file or the marker of
+    the active run is read: whatever stops the command after this, no earlier poll
+    stands in for this one. The earlier note is removed first, so that a note that
+    cannot be written leaves none (and a decision then needs a new poll). The note
+    names the run the marker names, or none when the marker cannot be read."""
+    POLL_REQUESTED.unlink(missing_ok=True)
     active = active_run()
     run = active.get("run") if active else None
-    if isinstance(run, str) and run and "/" not in run and not run.startswith("."):
-        write_atomically(
-            poll_requested(run),
-            json.dumps({"poll": poll, "round": active.get("round") if active else None}) + "\n",
-        )
+    write_atomically(
+        POLL_REQUESTED,
+        json.dumps({"poll": poll, "run": run if isinstance(run, str) else None}) + "\n",
+    )
 
 
-def last_requested_poll(run: str) -> str | None:
-    """The poll asked for last, or None when none was noted. An unreadable note counts
-    as a poll no record holds."""
-    path = poll_requested(run)
-    if not path.exists():
+def last_requested_poll() -> dict[str, object] | None:
+    """The note of the poll asked for last, or None when there is none, it cannot be
+    read, or a write of it was left half done: then no recorded poll is the one asked
+    for last."""
+    if any(WORK.glob(f".{POLL_REQUESTED.name}.*.partial")):
+        return None
+    if POLL_REQUESTED.is_symlink() or not POLL_REQUESTED.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(POLL_REQUESTED.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return "unreadable"
-    poll = data.get("poll") if isinstance(data, dict) else None
-    return poll if isinstance(poll, str) else "unreadable"
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("poll"), str):
+        return None
+    return data
 
 
 class RecordLock:

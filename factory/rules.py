@@ -403,7 +403,9 @@ def judge_checks(
             {key: job[key] for key in ("workflow", "run", "attempt", "event", "job") if key in job}
         )
         results.append(entry)
-        if not finished:
+        if not finished or result.startswith("ambiguous"):
+            # Evidence that cannot be resolved is not a result: neither a pass nor a
+            # failure the approver could return the change for.
             pending.append(name)
         elif result != "success":
             failed.append(name)

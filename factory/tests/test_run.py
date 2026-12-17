@@ -438,11 +438,12 @@ def anchor(
     *,
     label: str | None = None,
     event_head: str = "a" * 40,
+    event_base: str = "b" * 40,
 ) -> tuple[int, dict[str, object]]:
     base_root = small()
     payload: dict[str, object] = {
         "action": action,
-        "pull_request": {"number": 7, "head": {"sha": event_head}},
+        "pull_request": {"number": 7, "head": {"sha": event_head}, "base": {"sha": event_base}},
     }
     if label is not None:
         payload["label"] = {"name": label}
@@ -534,6 +535,12 @@ def test_the_anchor_fails_a_stale_run_and_a_malformed_policy(
     )
     assert code == 1
     assert "stale" in capsys.readouterr().out
+    # The base branch moved on since the event: the run's name would name another base.
+    code, _ = anchor(
+        answers, small, tmp_path, monkeypatch, "labeled", label=LABEL, event_base="c" * 40
+    )
+    assert code == 1
+    assert "the base branch has moved on" in capsys.readouterr().out
     answers["repos/owner/name/contents/factory/policy.yaml"] = "high: [broken"
     code, _ = anchor(answers, small, tmp_path, monkeypatch, "labeled", label=LABEL)
     assert code == 1

@@ -329,10 +329,16 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
     if not _SHA.fullmatch(head_sha) or not _SHA.fullmatch(base_sha):
         raise GateRunError("the pull request's commit ids are malformed")
     if args.transport == "gh":
-        event["pull_request"] = {"head": {"sha": head_sha}}
+        event["pull_request"] = {"head": {"sha": head_sha}, "base": {"sha": base_sha}}
     elif approval.head_sha(event.get("pull_request")) != head_sha:
         raise GateRunError(
             "this run is stale: the pull request has moved on since the event that started it"
+        )
+    elif _base_sha(event.get("pull_request")) != base_sha:
+        # The run's name carries the event's base; the record tool counts this run only
+        # for that base, so it must be the base judged here.
+        raise GateRunError(
+            "this run is stale: the base branch has moved on since the event that started it"
         )
 
     counts = {key: current.get(key) for key in ("changed_files", "commits")}
@@ -380,6 +386,12 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
                 "not count it; the run for that event judges again"
             )
     return report.as_record("anchor", base_sha, head_sha, results, notes), results, notes
+
+
+def _base_sha(pull_request: object) -> str | None:
+    base = pull_request.get("base") if isinstance(pull_request, dict) else None
+    sha = base.get("sha") if isinstance(base, dict) else None
+    return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
 
 
 def _events(pull: ApiSource, repository: str, number: int) -> list[object] | None:

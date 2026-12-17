@@ -944,13 +944,15 @@ def approval_evidence(rules: Policy, run: str, round_number: int, data: dict[str
 
 def poll_problem(run: str, data: dict[str, object], round_number: object) -> str | None:
     """Why the latest recorded poll of the checks is not the one asked for last: a later
-    `checks` began and was refused, stopped or is still running."""
-    asked = state.last_requested_poll(run)
+    `checks` began and was refused, stopped or is still running; the note of the poll
+    asked for last is missing, unreadable or half written; or it names another run."""
+    asked = state.last_requested_poll()
     recorded = field(latest(data, "checks", round_number), "poll")
-    if asked is not None and recorded != asked:
+    if asked is None or asked.get("poll") != recorded or asked.get("run") != run:
         return (
-            "the checks were asked for again after the poll recorded last, and that poll "
-            "was not recorded; run 'checks' until a poll is recorded"
+            "the poll recorded last is not the one asked for last (the checks were asked "
+            "for again, or the note of that request is missing or could not be read); run "
+            "'checks' until a poll is recorded"
         )
     return None
 
@@ -1421,7 +1423,7 @@ def check_runs(slug: str, commit: str) -> tuple[list[dict[str, object]], bool]:
     """Every check run GitHub lists for a commit, once each, and whether the list is
     complete: as many different runs as GitHub says there are."""
     runs: dict[object, dict[str, object]] = {}
-    total: object = None
+    totals: list[object] = []
     malformed = False
     for page in range(1, _MAX_CHECK_PAGES + 1):
         listed = gh_api(f"repos/{slug}/commits/{commit}/check-runs?per_page=100&page={page}")
@@ -1430,14 +1432,18 @@ def check_runs(slug: str, commit: str) -> tuple[list[dict[str, object]], bool]:
             fail("the check runs could not be read")
         for item in batch:
             identity = field(item, "id")
-            if _positive(identity) is None:
-                # A run that cannot be told apart from another is never counted as one.
+            if _positive(identity) is None or identity in runs:
+                # A run that cannot be told apart from another, or one listed twice
+                # (the same id with the same or another state), is never counted.
                 malformed = True
                 continue
             runs[identity] = item
-        total = field(listed, "total_count")
+        totals.append(field(listed, "total_count"))
         if len(batch) < 100:
             break
+    # Every page must give the same total: a list that changed while it was read is not
+    # one list.
+    total = totals[0] if totals and all(each == totals[0] for each in totals) else None
     complete = (
         not malformed and isinstance(total, int) and not isinstance(total, bool)
         and total == len(runs)
@@ -1450,17 +1456,28 @@ def _positive(value: object) -> int | None:
 
 
 def workflow_runs(
-    slug: str, workflow: str, event: str, head: str, number: int, branch: str, base: str
-) -> list[dict[str, object]]:
+    slug: str,
+    workflow: str,
+    event: str,
+    head: str,
+    number: int,
+    branch: str,
+    base: str,
+    base_sha: str,
+) -> tuple[list[dict[str, object]], str | None]:
     """The runs of one required workflow that belong to pull request `number` at `head`,
-    from the one event the policy names for it.
+    from the one event the policy names for it, and why the list cannot be trusted, if
+    it cannot.
 
     A `pull_request` run is for the pull request's head, on the run's branch, and lists
     the pull request it ran for, from that branch into the protected one; every entry
-    for that number must say so. A `pull_request_target` run is for the base branch's
-    commit; its run name ends with the number of the pull request and the head it
-    judged. A run of another event, of another workflow file, or for another pull
-    request at the same commit is not one of them.
+    for that number must say so. A run at that head and branch that names this number
+    without its branches, or names no pull request at all, may be one of them and
+    cannot be told apart: the list is not trusted. A `pull_request_target` run is for
+    the protected branch; its run name ends with the number of the pull request, the
+    head it judged and the base it judged it against, which must be the base the
+    pull request has now. A run of another event, of another workflow file, or for
+    another pull request at the same commit is not one of them.
     """
     path = f".github/workflows/{workflow}"
     if event == "pull_request":
@@ -1472,33 +1489,45 @@ def workflow_runs(
             f"repos/{slug}/actions/workflows/{workflow}/runs?event={event}&per_page=100"
         )
     found: list[dict[str, object]] = []
+    unclear: str | None = None
     for item in dicts(listed, "workflow_runs"):
         if item.get("event") != event or str(item.get("path") or "").split("@")[0] != path:
             continue
         if event == "pull_request":
+            if item.get("head_sha") != head or item.get("head_branch") != branch:
+                continue
+            listed_pulls = item.get("pull_requests")
             associated = [
                 pull for pull in dicts(item, "pull_requests") if field(pull, "number") == number
             ]
-            ours = (
-                item.get("head_sha") == head
-                and item.get("head_branch") == branch
-                and bool(associated)
-                and all(
-                    field(field(pull, "head"), "ref") == branch
-                    and field(field(pull, "base"), "ref") == base
-                    for pull in associated
+            refs = [
+                (field(field(pull, "head"), "ref"), field(field(pull, "base"), "ref"))
+                for pull in associated
+            ]
+            if (
+                not isinstance(listed_pulls, list)
+                or not listed_pulls
+                or any(
+                    not isinstance(head_ref, str) or not isinstance(base_ref, str)
+                    for head_ref, base_ref in refs
                 )
-            )
+            ):
+                unclear = "a run at this head does not say which pull request it ran for"
+                continue
+            ours = bool(associated) and all(ref == (branch, base) for ref in refs)
         else:
-            ours = str(item.get("display_title") or "").split()[-2:] == [str(number), head]
+            ours = item.get("head_branch") == base and str(item.get("display_title") or "").split()[
+                -3:
+            ] == [str(number), head, base_sha]
         if ours:
             found.append(item)
-    return found
+    return found, unclear
 
 
 def newest_run(runs: list[dict[str, object]]) -> dict[str, object] | None:
     """The newest of a workflow's runs, by run number, or None when that cannot be told:
-    a run without a whole id, number or attempt, or two runs with one id."""
+    a run without a whole id, number or attempt, or two runs with one id or one
+    number."""
     keys = [
         (
             _positive(item.get("run_number")),
@@ -1507,13 +1536,33 @@ def newest_run(runs: list[dict[str, object]]) -> dict[str, object] | None:
         )
         for item in runs
     ]
-    if any(None in key for key in keys) or len({key[1] for key in keys}) != len(keys):
+    if (
+        any(None in key for key in keys)
+        or len({key[1] for key in keys}) != len(keys)
+        or len({key[0] for key in keys}) != len(keys)
+    ):
         return None
-    return max(runs, key=lambda item: (item["run_number"], item["id"]))
+    return max(runs, key=lambda item: item["run_number"])  # type: ignore[arg-type,return-value]
+
+
+def run_state(run: dict[str, object] | None) -> tuple[object, ...] | None:
+    """What of a selected run must read the same twice in one poll."""
+    if run is None:
+        return None
+    return tuple(
+        run.get(key) for key in ("id", "run_number", "run_attempt", "status", "conclusion")
+    )
 
 
 def resolve_workflow(
-    slug: str, workflow: str, event: str, head: str, number: int, branch: str, base: str
+    slug: str,
+    workflow: str,
+    event: str,
+    head: str,
+    number: int,
+    branch: str,
+    base: str,
+    base_sha: str,
 ) -> dict[str, object] | None:
     """The newest run of a required workflow for this pull request and head, with the
     jobs of its current attempt, or None when there is none yet.
@@ -1523,17 +1572,19 @@ def resolve_workflow(
     what it should be makes the whole workflow `ambiguous`, which never counts as
     success.
     """
-    runs = workflow_runs(slug, workflow, event, head, number, branch, base)
-    if not runs:
+    runs, unclear = workflow_runs(slug, workflow, event, head, number, branch, base, base_sha)
+    if not runs and unclear is None:
         return None
-    newest = newest_run(runs)
+    newest = newest_run(runs) if unclear is None else None
     if newest is None:
         return {
             "workflow": workflow,
             "run": None,
             "attempt": None,
             "event": event,
-            "ambiguous": "its runs cannot be ordered (an id, number or attempt is missing)",
+            "state": None,
+            "ambiguous": unclear
+            or "its runs cannot be ordered (an id, number or attempt is missing or repeated)",
             "jobs": [],
         }
     run_id, attempt = _positive(newest.get("id")), _positive(newest.get("run_attempt"))
@@ -1544,6 +1595,7 @@ def resolve_workflow(
         "event": event,
         "run_status": newest.get("status"),
         "run_conclusion": newest.get("conclusion"),
+        "state": run_state(newest),
     }
     if run_id is None or attempt is None:
         return {**identity, "ambiguous": "the run has no id or attempt", "jobs": []}
@@ -1577,8 +1629,10 @@ def required_jobs(
         identity = {key: run.get(key) for key in ("workflow", "run", "attempt", "event")}
         matched = [item for item in dicts(run, "jobs") if item.get("name") == name]
         if run.get("ambiguous") or len(matched) > 1:
+            # Evidence that cannot be resolved is not a result: the poll is not finished,
+            # so it neither passes nor lets the approver return the change on it.
             reason = run.get("ambiguous") or "two jobs have this name"
-            jobs[check] = {**identity, "status": "completed", "conclusion": f"ambiguous: {reason}"}
+            jobs[check] = {**identity, "status": f"ambiguous: {reason}", "conclusion": None}
         elif not matched:
             jobs[check] = None
         else:
@@ -1614,10 +1668,31 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
     workflows = sorted({check.split("/", 1)[0] for check in rules.required_checks})
     resolved = {
         workflow: resolve_workflow(
-            slug, workflow, rules.event_of(workflow), head, number, branch, protected
+            slug, workflow, rules.event_of(workflow), head, number, branch, protected, base_then
         )
         for workflow in workflows
     }
+    # A run or a job is one thing in the whole poll: an id that two workflows share
+    # makes both unclear.
+    seen_runs: dict[object, list[str]] = {}
+    seen_jobs: dict[object, list[str]] = {}
+    for workflow, run in resolved.items():
+        if run is None:
+            continue
+        if run.get("run") is not None:
+            seen_runs.setdefault(run.get("run"), []).append(workflow)
+        for job in dicts(run, "jobs"):
+            seen_jobs.setdefault(job.get("id"), []).append(workflow)
+    shared = {
+        workflow
+        for owners in [*seen_runs.values(), *seen_jobs.values()]
+        if len(set(owners)) > 1
+        for workflow in owners
+    }
+    for workflow in shared:
+        run = resolved[workflow]
+        if run is not None:
+            run.update(ambiguous="a run or a job id is shared with another workflow", jobs=[])
     runs, complete = check_runs(slug, head)
     statuses = gh_api(f"repos/{slug}/commits/{head}/status?per_page=100")
     judged = judge_checks(
@@ -1626,19 +1701,18 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
     moved: list[str] = []
     for workflow in workflows:
         before = resolved[workflow]
-        again = workflow_runs(
-            slug, workflow, rules.event_of(workflow), head, number, branch, protected
+        again, unclear = workflow_runs(
+            slug, workflow, rules.event_of(workflow), head, number, branch, protected, base_then
         )
-        newest = newest_run(again) if again else None
-        # Runs that cannot be ordered read as no run and no attempt, as before.
-        now = (
-            (field(newest, "id"), field(newest, "run_attempt"))
-            if newest
-            else ((None, None) if again else None)
-        )
-        then = (before.get("run"), before.get("attempt")) if before else None
+        # The selected run must read the same again: its id, number, attempt, status and
+        # conclusion. Runs that cannot be ordered, or are unclear, read as no state.
+        if not again and unclear is None:
+            now: object = None
+        else:
+            now = run_state(newest_run(again) if unclear is None else None)
+        then = before.get("state") if before else None
         if now != then:
-            moved.append(f"{workflow} (run {then} became {now})")
+            moved.append(f"{workflow} (its run read differently the second time)")
     problem, base_now = pull_request_now()
     if problem:
         moved.append(f"the pull request ({problem})")
@@ -1661,8 +1735,14 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
 def cmd_checks(args: argparse.Namespace) -> None:
     poll = secrets.token_hex(8)
     # Noted before the stop file, the policy or the record is read: a poll refused for
-    # any reason leaves no earlier poll that counts.
-    state.request_poll(poll)
+    # any reason leaves no earlier poll that counts. If the note cannot be written, the
+    # earlier one is gone first, and the record below still says the checks are being
+    # read; if neither can be written, nothing at all can, and nothing is recorded.
+    noted: OSError | None = None
+    try:
+        state.request_poll(poll)
+    except OSError as error:
+        noted = error
     active, rules, run, round_number, data = opened()
     # Before anything can refuse, the latest entry of the round says that the checks are
     # being read: whatever stops this command, an earlier green poll does not stand in
@@ -1705,6 +1785,8 @@ def cmd_checks(args: argparse.Namespace) -> None:
             save(rules, run, fresh)
         fail(reason)
 
+    if noted is not None:
+        refuse(f"the request for this poll could not be noted ({noted.strerror}); run it again")
     if active.get("stage") is not None:
         refuse(f"stage {active.get('stage')} has not ended; the checks are read between stages")
     number = field(data.get("pull_request"), "number")

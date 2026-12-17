@@ -99,7 +99,9 @@ def listed_run(
         "id": run_of(workflow) if run_id is None else run_id,
         "path": f".github/workflows/{workflow}",
         "head_sha": "b" * 40 if target else "@HEAD",
-        "display_title": f"factory-anchor {number} @HEAD" if target else "a commit",
+        # The anchor's run name: the pull request, the head and the base it judged
+        # (the base is the one the stand-in pull request has).
+        "display_title": f"factory-anchor {number} @HEAD {'d' * 40}" if target else "a commit",
         "event": "pull_request_target" if target else "pull_request",
         "head_branch": "main" if target else "@BRANCH",
         "pull_requests": []
@@ -1967,7 +1969,9 @@ def test_f05_jobs_that_cannot_be_read_as_one_attempt_never_count(
     factory.tool("checks", "--wait", "0")
     last = factory.record()["checks"][-1]  # type: ignore[index]
     assert last["passed"] is False
-    assert "escalate (proposed: merge)" in factory.decide()
+    # Evidence that cannot be resolved leaves the poll unfinished (review 07, finding 12).
+    assert last["finished"] is False
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
 
 
 def test_f05_the_record_names_the_run_attempt_and_job_of_each_required_check(
@@ -2398,7 +2402,7 @@ def test_r06_8_a_poll_refused_before_it_reads_the_record_still_ends_the_green(
         (factory.tmp / "policy.yaml").rename(policy)
     factory.tool("end", "approve")
     out = factory.tool("record-decision", expect=1)
-    assert "asked for again" in out
+    assert "not the one asked for last" in out
     assert factory.record()["decisions"] == []
     # A poll that is recorded makes the evidence current again; the approver decides on it.
     factory.tool("checks", "--wait", "0")
@@ -2442,7 +2446,8 @@ def test_r06_9_a_run_without_a_number_makes_the_workflow_ambiguous(factory: Fact
     assert last["passed"] is False
     results = {item["name"]: item["result"] for item in last["results"]}  # type: ignore[index]
     assert results["ci.yml/api"].startswith("ambiguous")
-    assert "escalate (proposed: merge)" in factory.decide()
+    assert last["finished"] is False
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
 
 
 def test_r06_9_two_required_jobs_with_one_id_never_count(factory: Factory) -> None:
@@ -2453,7 +2458,8 @@ def test_r06_9_two_required_jobs_with_one_id_never_count(factory: Factory) -> No
     store_update(factory, **{runs_key("ci.yml"): {"workflow_runs": [listed]}, jobs_key(300): jobs})
     factory.tool("checks", "--wait", "0")
     assert factory.record()["checks"][-1]["passed"] is False  # type: ignore[index]
-    assert "escalate (proposed: merge)" in factory.decide()
+    assert factory.record()["checks"][-1]["finished"] is False  # type: ignore[index]
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
 
 
 def test_r06_9_a_base_that_moves_during_the_poll_leaves_it_unfinished(factory: Factory) -> None:
@@ -2850,3 +2856,209 @@ def test_r07_5_a_resumed_builder_ended_without_a_stop_keeps_its_model(factory: F
     factory.verify()
     factory.publish()
     assert "decision recorded: escalate" in factory.decide()
+
+
+# ----------------------------------------------------- review 07: findings 7, 8, 9, 12, 15
+
+
+def anchor_answer(factory: Factory, **changed: object) -> None:
+    store_update(
+        factory,
+        **{
+            runs_key("factory-anchor.yml"): {
+                "workflow_runs": [listed_run("factory-anchor.yml", **changed)]
+            }
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"head_branch": "release"},
+        {"display_title": f"factory-anchor 7 @HEAD {'e' * 40}"},
+        {"display_title": "factory-anchor 7 @HEAD"},
+    ],
+    ids=["another base branch", "another base commit", "no base commit"],
+)
+def test_r07_7_the_anchor_counts_only_for_the_base_it_judged(
+    factory: Factory, changed: dict[str, object]
+) -> None:
+    """The review's case: an anchor run named for this pull request and head, but run
+    for another base branch and commit, was taken as this one."""
+    factory.up_to_the_decision()
+    anchor_answer(factory, **changed)
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert "factory-anchor.yml/factory-anchor" in last["missing"]  # type: ignore[operator]
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
+
+
+def test_r07_8_two_runs_with_one_number_cannot_be_ordered(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    failed, failed_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "failure"))
+    passed, passed_jobs = ci_run(301, dict.fromkeys(CI_JOBS, "success"))
+    store_update(
+        factory,
+        **{
+            runs_key("ci.yml"): {"workflow_runs": [failed, passed]},
+            jobs_key(300): failed_jobs,
+            jobs_key(301): passed_jobs,
+        },
+    )
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert last["finished"] is False
+    assert last["passed"] is False
+
+
+def test_r07_8_a_job_id_shared_by_two_workflows_counts_for_neither(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    store = json.loads(factory.store.read_text())
+    ci = store[jobs_key(run_of("ci.yml"))]
+    gates = store[jobs_key(run_of("factory-gates.yml"))]
+    gates["jobs"][0]["id"] = ci["jobs"][0]["id"]
+    factory.store.write_text(json.dumps(store))
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert last["finished"] is False
+    results = {item["name"]: item["result"] for item in last["results"]}  # type: ignore[index]
+    assert results["ci.yml/api"].startswith("ambiguous")
+
+
+def test_r07_8_a_run_whose_conclusion_changes_between_reads_leaves_the_poll_unfinished(
+    factory: Factory,
+) -> None:
+    factory.up_to_the_decision()
+    green, jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    turned = dict(green, conclusion="failure")
+    store_update(
+        factory,
+        **{
+            runs_key("ci.yml"): {
+                "__sequence__": [{"workflow_runs": [green]}, {"workflow_runs": [turned]}]
+            },
+            jobs_key(300): jobs,
+        },
+    )
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert last["finished"] is False
+    assert any("changed while read: ci.yml" in item for item in last["failed"])  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    "pulls",
+    [
+        [{"number": 7}],
+        [{"number": 7, "head": {"ref": "@BRANCH"}}],
+        [],
+    ],
+    ids=["no refs", "no base ref", "no pull request"],
+)
+def test_r07_8_a_newer_run_at_this_head_without_a_clear_pull_request_is_unresolved(
+    factory: Factory, pulls: list[dict[str, object]]
+) -> None:
+    """The review's case: a newer failed run whose association left out the branches
+    was dropped before the runs were ordered, and the older green one counted."""
+    factory.up_to_the_decision()
+    older, older_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    newer, newer_jobs = ci_run(301, dict.fromkeys(CI_JOBS, "failure"))
+    newer.update(run_number=2, pull_requests=pulls)
+    store_update(
+        factory,
+        **{
+            runs_key("ci.yml"): {"workflow_runs": [newer, older]},
+            jobs_key(300): older_jobs,
+            jobs_key(301): newer_jobs,
+        },
+    )
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert last["finished"] is False
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
+
+
+def note_of_the_poll(factory: Factory) -> Path:
+    return factory.tree / "factory/.work/poll-requested.json"
+
+
+@pytest.mark.parametrize(
+    "trouble", ["the note cannot be written", "the marker cannot be read", "the note is lost"]
+)
+def test_r07_9_a_poll_request_that_left_no_valid_note_ends_the_earlier_green(
+    factory: Factory, trouble: str
+) -> None:
+    """The review's cases: the note of a new poll could not be written, the marker of
+    the active run could not be read, or the note was lost; an earlier green poll
+    still carried a merge."""
+    factory.up_to_the_decision()
+    factory.tool("begin", "approve")
+    factory.agent_stops("approver", factory.agent_starts("approver"), MERGE)
+    note = note_of_the_poll(factory)
+    marker = factory.tree / "factory/.work/active.json"
+    if trouble == "the note cannot be written":
+        # A folder where the note goes: neither removed nor written over (this works
+        # whatever the user's rights are, unlike a file made read-only).
+        note.unlink()
+        note.mkdir()
+        assert "could not be noted" in factory.tool("checks", "--wait", "0", expect=1)
+        note.rmdir()
+    elif trouble == "the marker cannot be read":
+        kept = marker.read_text()
+        marker.write_text("{not json")
+        factory.tool("checks", "--wait", "0", expect=1)
+        marker.write_text(kept)
+    else:
+        note.unlink()
+    factory.tool("end", "approve")
+    out = factory.tool("record-decision", expect=1)
+    # Refused by the note itself, or (where the refusal was recorded) by the evidence.
+    assert "not the one asked for last" in out or "the evidence changed" in out, out
+    assert factory.record()["decisions"] == []
+
+
+def test_r07_9_a_half_written_note_counts_as_none(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    (factory.tree / "factory/.work/.poll-requested.json.0123456789abcdef.partial").write_text("{")
+    assert "not the one asked for last" in factory.tool("begin", "approve", expect=1)
+
+
+def test_r07_12_an_unresolved_workflow_never_costs_a_return(factory: Factory) -> None:
+    """The review's case: a run without a number made the jobs ambiguous, the poll was
+    recorded as finished, and the approver's return was counted."""
+    factory.up_to_the_decision()
+    listed, jobs = ci_run(300, dict.fromkeys(CI_JOBS, "failure"))
+    del listed["run_number"]
+    store_update(factory, **{runs_key("ci.yml"): {"workflow_runs": [listed]}, jobs_key(300): jobs})
+    factory.tool("checks", "--wait", "0")
+    assert factory.record()["checks"][-1]["finished"] is False  # type: ignore[index]
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
+    assert factory.record()["returns"] == 0
+
+
+def test_r07_15_a_check_run_listed_twice_never_makes_a_complete_list(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    runs = [
+        {"id": 1, "name": "lint", "status": "completed", "conclusion": "failure"},
+        {
+            "id": 1,
+            "name": "lint",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-02T09:00:00Z",
+        },
+    ]
+    store_update(
+        factory,
+        **{
+            "GET repos/owner/name/commits/@HEAD/check-runs?per_page=100&page=1": {
+                "total_count": 1,
+                "check_runs": runs,
+            }
+        },
+    )
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert last["complete_list"] is False
+    assert last["passed"] is False

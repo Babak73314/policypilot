@@ -397,12 +397,13 @@ def test_one_unrelated_check_does_not_make_the_checks_green() -> None:
             "failed",
             "ci.yml/api",
         ),
+        # Evidence that cannot be resolved is not a result: the check is pending.
         (
             {**GREEN_JOBS, "ci.yml/api": job("ambiguous")},
             [],
             NO_STATUSES,
             True,
-            "failed",
+            "pending",
             "ci.yml/api",
         ),
         # Any other check that failed, or has not finished.
