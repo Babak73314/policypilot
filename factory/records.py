@@ -1836,13 +1836,19 @@ def workflow_runs(
     found: list[dict[str, object]] = []
     unreadable: list[dict[str, object]] = []
     unclear: str | None = None
-    for item in dicts(listed, "workflow_runs"):
+    runs = field(listed, "workflow_runs")
+    # The listing is read as a whole before any run is passed over: an entry that is not
+    # a run cannot be passed over for what it does not say.
+    if not isinstance(runs, list) or any(not isinstance(item, dict) for item in runs):
+        return [], "the list of this workflow's runs holds an entry that is not a run"
+    for item in runs:
         # A run is passed over only for what it says; a run that does not say which
         # event, workflow file, commit or branch it ran for cannot be passed over.
         item_event, item_path = item.get("event"), item.get("path")
-        if not usable_ref(item_event) or not isinstance(item_path, str) or not item_path:
+        if not usable_ref(item_event) or not usable_ref(item_path):
             unclear = "a run of this workflow does not say which event or workflow file it ran"
             continue
+        assert isinstance(item_path, str)
         if item_event != event or item_path.split("@")[0] != path:
             continue
         if event == "pull_request":
@@ -1850,7 +1856,15 @@ def workflow_runs(
             if not isinstance(sha, str) or not COMMIT_ID.fullmatch(sha) or not usable_ref(ref):
                 unclear = "a run of this workflow does not say which commit and branch it ran for"
                 continue
-            if sha != head or ref != branch:
+            if sha != head:
+                # The list was asked for this commit only.
+                unclear = "a run listed for this commit says it ran for another commit"
+                continue
+            if ref != branch:
+                # Another pull request's run at the same commit, unless it names this
+                # one: then what it says of itself does not hold together.
+                if _may_name(item, number):
+                    unclear = "a run names this pull request but says it ran on another branch"
                 continue
             ours, problem = _pull_request_run(item, number, branch, base)
         else:
@@ -1868,17 +1882,40 @@ def workflow_runs(
         elif ours:
             found.append(item)
     if unreadable and unclear is None:
-        # A run whose name cannot be read is never passed over for an older one that
-        # reads well: if it may be newer than every run found, the workflow is
-        # unresolved. One that is older than a run found cannot replace it.
+        # A run whose name cannot be read is never passed over for one that reads well
+        # unless it is older: one with the same run number (another attempt of the same
+        # run, or a listing that disagrees with itself) or a newer one leaves the
+        # workflow unresolved, and so does one that shares a run id with a run found.
         numbers = [_positive(item.get("run_number")) for item in found]
         newest = max((n for n in numbers if n is not None), default=0)
-        if any((_positive(item.get("run_number")) or newest + 1) > newest for item in unreadable):
+        ids = {item.get("id") for item in found}
+        if any(
+            (_positive(item.get("run_number")) or newest + 1) >= newest
+            or not _positive(item.get("id"))
+            or item.get("id") in ids
+            for item in unreadable
+        ):
             unclear = (
-                "an anchor run that may be newer than the runs found has a name that cannot "
-                "be read as one"
+                "an anchor run that may be as new as the runs found, or is one of them, has "
+                "a name that cannot be read as one"
             )
     return found, unclear
+
+
+def _may_name(item: dict[str, object], number: int) -> bool:
+    """Whether a run's list of pull requests names `number`, or cannot be read well
+    enough to tell that it does not."""
+    listed = item.get("pull_requests")
+    if listed is None:
+        return False
+    if not isinstance(listed, list):
+        return True
+    return any(
+        not isinstance(entry, dict)
+        or _positive(entry.get("number")) is None
+        or entry.get("number") == number
+        for entry in listed
+    )
 
 
 def usable_ref(value: object) -> bool:
@@ -2211,7 +2248,8 @@ def commit_statuses(slug: str, head: str) -> object:
     collected = list(listed)
     batch: object = listed
     page = 1
-    agree = True
+    # Every page must be about the commit asked for, where it names one.
+    agree = _about(first, head)
     # A page shorter than a full one is the last.
     while (
         len(collected) < count
@@ -2224,13 +2262,30 @@ def commit_statuses(slug: str, head: str) -> object:
         batch = field(more, "statuses")
         if not isinstance(batch, list) or not batch:
             break
-        # Every page must give the same count and the same combined state: an answer
-        # that changed while it was read is not one answer.
-        if field(more, "total_count") != count or field(more, "state") != field(first, "state"):
+        # Every page must give the same count and the same combined state, for the same
+        # commit: an answer that changed while it was read is not one answer.
+        more_count = field(more, "total_count")
+        if (
+            isinstance(more_count, bool)
+            or more_count != count
+            or field(more, "state") != field(first, "state")
+            or not _about(more, head)
+        ):
             agree = False
             break
         collected.extend(batch)
+    # A status that names a commit must name the one asked for.
+    if any(not _about(status, head) for status in collected):
+        agree = False
     return {**first, "statuses": collected, "pages_agree": agree}
+
+
+def _about(answer: object, head: str) -> bool:
+    """An answer that names a commit (`sha`) names `head`; one that names none is taken
+    as an answer for the commit it was asked for."""
+    if not isinstance(answer, dict) or "sha" not in answer:
+        return True
+    return answer.get("sha") == head
 
 
 # Where run records are kept when the policy names no other folder.

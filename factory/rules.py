@@ -567,14 +567,24 @@ def _status_results(
         return ["commit statuses (not listed completely)"]
     contexts = [field(status, "context") for status in listed]
     states = [field(status, "state") for status in listed]
+    # Two contexts that differ only in letter case are taken as the same context: how
+    # the API compares them is not established here, so neither is read as the answer.
     if any(not isinstance(context, str) or not context.strip() for context in contexts) or len(
-        set(map(str, contexts))
+        {str(context).casefold() for context in contexts}
     ) != len(contexts):
         return ["commit statuses (a context is missing or listed twice)"]
-    if any(state not in STATUS_STATES for state in states):
+    if any(not isinstance(state, str) or state not in STATUS_STATES for state in states):
         return [
             "commit statuses (a state the API does not define: "
-            + ", ".join(sorted({str(state) for state in states if state not in STATUS_STATES}))
+            + ", ".join(
+                sorted(
+                    {
+                        repr(state)[:40]
+                        for state in states
+                        if not isinstance(state, str) or state not in STATUS_STATES
+                    }
+                )
+            )
             + ")"
         ]
     implied = _combined([str(state) for state in states])

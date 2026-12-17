@@ -4971,3 +4971,173 @@ def test_r10_8_publishing_again_confirms_and_the_closing_push_follows(factory: F
     out = factory.tool("abort")
     assert "the final record was pushed" in out
     assert on_origin(factory) == git(factory.tree, "rev-parse", "HEAD").strip()
+
+
+# ---------------------------------------------- review 10: runs, statuses and the poll note
+
+
+@pytest.mark.parametrize(
+    "newer_says",
+    [
+        "another outer branch, naming this pull request",
+        "another commit than the one asked for",
+        "a blank workflow path",
+        "an entry that is not a run",
+    ],
+)
+def test_r10_3_a_newer_run_that_does_not_hold_together_is_not_passed_over(
+    factory: Factory, newer_says: str
+) -> None:
+    """Review 10, finding 3: a newer failed CI run named this pull request, its branch and
+    `main`, while its outer branch named another branch; it was passed over and the older
+    green run made the poll green. So were a blank workflow path and an entry that is not
+    a run. Each now leaves the workflow unresolved."""
+    factory.up_to_the_decision()
+    older, older_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    newer, newer_jobs = ci_run(301, dict.fromkeys(CI_JOBS, "failure"))
+    newer["run_number"] = 2
+    listing: list[object] = [newer, older]
+    if newer_says.startswith("another outer branch"):
+        newer["head_branch"] = "other"
+    elif newer_says.startswith("another commit"):
+        newer["head_sha"] = "e" * 40
+    elif newer_says.startswith("a blank"):
+        newer["path"] = "   "
+    else:
+        listing = ["a run", older]
+    store_update(
+        factory,
+        **{
+            runs_key("ci.yml"): {"workflow_runs": listing},
+            jobs_key(300): older_jobs,
+            jobs_key(301): newer_jobs,
+        },
+    )
+    unresolved_poll(factory)
+
+
+def test_r10_3_another_pull_requests_run_at_the_same_commit_is_left_out(
+    factory: Factory,
+) -> None:
+    """The control: a failed run at the same commit on another branch that names no pull
+    request of ours belongs to another pull request."""
+    factory.up_to_the_decision()
+    older, older_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    other, other_jobs = ci_run(301, dict.fromkeys(CI_JOBS, "failure"))
+    other.update(
+        run_number=2,
+        head_branch="other",
+        pull_requests=[{"number": 8, "head": {"ref": "other"}, "base": {"ref": "main"}}],
+    )
+    store_update(
+        factory,
+        **{
+            runs_key("ci.yml"): {"workflow_runs": [other, older]},
+            jobs_key(300): older_jobs,
+            jobs_key(301): other_jobs,
+        },
+    )
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
+
+
+@pytest.mark.parametrize("tie", ["another run, the same run number", "the same run, attempt 2"])
+def test_r10_4_an_unreadable_anchor_run_tied_with_the_found_one_is_not_passed_over(
+    factory: Factory, tie: str
+) -> None:
+    """Review 10, finding 4: an unreadable failed anchor run with the same run number as
+    the green one found, or the same run's later attempt with an unreadable name, was
+    passed over. A tie now leaves the workflow unresolved."""
+    factory.up_to_the_decision()
+    anchor = "factory-anchor.yml"
+    found = listed_run(anchor, run_id=400, run_number=5)
+    later = tie.endswith("attempt 2")
+    other = listed_run(
+        anchor,
+        run_id=400 if later else 401,
+        attempt=2 if later else 1,
+        conclusion="failure",
+        run_number=5,
+    )
+    other["display_title"] = ""
+    store_update(
+        factory,
+        **{
+            runs_key(anchor): {"workflow_runs": [other, found]},
+            jobs_key(400): run_jobs(400, 1, [("factory-anchor", "success")]),
+            jobs_key(400, 2): run_jobs(400, 2, [("factory-anchor", "failure")]),
+            jobs_key(401): run_jobs(401, 1, [("factory-anchor", "failure")]),
+        },
+    )
+    unresolved_poll(factory)
+
+
+@pytest.mark.parametrize(
+    "statuses",
+    [
+        "the second page names another commit",
+        "a status names another commit",
+        "two contexts that differ in letter case",
+        "a state that is not a name",
+        "a count that is a boolean on the second page",
+    ],
+)
+def test_r10_5_statuses_for_another_commit_or_an_unclear_context_are_unresolved(
+    factory: Factory, statuses: str
+) -> None:
+    """Review 10, finding 5: 101 successful statuses over two pages, the second naming
+    another commit, made a green poll; so did a status naming another commit. Two
+    contexts that differ only in letter case, one failed, made a finished failure that
+    spent a return. None of them is one answer for this commit."""
+    factory.up_to_the_decision()
+    full = [ok(i) for i in range(100)]
+    if statuses.startswith("the second page"):
+        pages = status_pages(
+            {"state": "success", "total_count": 101, "sha": "@HEAD", "statuses": full},
+            {"state": "success", "total_count": 101, "sha": "e" * 40, "statuses": [ok(100)]},
+        )
+    elif statuses.startswith("a status names"):
+        pages = status_pages(
+            {"state": "success", "total_count": 2, "statuses": [ok(0), {**ok(1), "sha": "e" * 40}]}
+        )
+    elif statuses.startswith("two contexts"):
+        pages = status_pages(
+            {
+                "state": "failure",
+                "total_count": 2,
+                "statuses": [
+                    {"context": "Lint", "state": "success"},
+                    {"context": "lint", "state": "failure"},
+                ],
+            }
+        )
+    elif statuses.startswith("a state"):
+        pages = status_pages(
+            {"state": "success", "total_count": 1, "statuses": [{"context": "c", "state": [1]}]}
+        )
+    else:
+        pages = status_pages(
+            {"state": "success", "total_count": 101, "statuses": full},
+            {"state": "success", "total_count": True, "statuses": [ok(100)]},
+        )
+    store_update(factory, **pages)
+    out = factory.tool("checks", "--wait", "0")
+    assert "Traceback" not in out
+    unresolved_poll(factory)
+
+
+def test_r10_5_statuses_over_two_pages_for_this_commit_are_green(factory: Factory) -> None:
+    """The control: 101 successful statuses over two pages, both naming this commit."""
+    factory.up_to_the_decision()
+    store_update(
+        factory,
+        **status_pages(
+            {
+                "state": "success",
+                "total_count": 101,
+                "sha": "@HEAD",
+                "statuses": [ok(i) for i in range(100)],
+            },
+            {"state": "success", "total_count": 101, "sha": "@HEAD", "statuses": [ok(100)]},
+        ),
+    )
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
