@@ -190,7 +190,9 @@ What a recorded `merge` rests on (`factory/rules.py`):
   another file). A merge commit in that history is refused, since its own changes are
   not listed commit by commit. A run that cannot be published safely keeps its record
   local. Every record commit after `begin build` checks the contract's history first,
-  so a record commit never extends a history in which the spec was changed and undone.
+  so a record commit never extends a history in which the spec was changed and undone,
+  with one exception: the final record of a run that is not accepted is committed
+  over such a history, so that the run can close, and that commit is never pushed.
   `begin build` itself fixes the contract only when the commits after the base hold
   the intent and the spec alone and the intent is the same in HEAD, the index and the
   working tree.
