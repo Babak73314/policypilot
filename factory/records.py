@@ -298,14 +298,29 @@ def touched_since(rules: Policy, run: str, commit: str, end: str = "HEAD") -> li
         return [f"(the commit {commit[:12]} does not come before {end[:12]})"]
     if git("rev-list", "--merges", f"{commit}..{end}"):
         return ["(a merge commit, whose changes cannot be listed commit by commit)"]
-    own = {f"{rules.records}{run}/{name}" for name in MUTABLE}
-    raw = git_bytes("log", "--format=", "--name-only", "-z", "--no-renames", f"{commit}..{end}")
-    if raw is None:
-        fail("git log failed")
-    listed = {
-        part.strip(b"\n").decode("utf-8", errors="surrogateescape") for part in raw.split(b"\0")
-    }
-    return sorted(path for path in listed if path and path not in own)
+    own = {f"{rules.records}{run}/{name}".encode() for name in MUTABLE}
+    listed: set[bytes] = set()
+    for each in git("rev-list", f"{commit}..{end}").split():
+        # Each commit on its own, its paths exactly as git stores them: a name that ends
+        # in a newline is another name, never one of the record files.
+        raw = git_bytes(
+            "diff-tree", "-r", "-z", "--no-commit-id", "--name-only", "--no-renames", each
+        )
+        if raw is None:
+            fail("git diff-tree failed")
+        listed.update(part for part in raw.split(b"\0") if part)
+    return sorted(shown(path) for path in listed if path not in own)
+
+
+def shown(path: bytes) -> str:
+    """A path as a message can show it: as it is, or quoted when it holds a character
+    that would hide what it is (a line break, a control character, bytes that are not
+    UTF-8)."""
+    try:
+        text = path.decode("utf-8")
+    except UnicodeDecodeError:
+        return repr(path)
+    return repr(text) if any(ord(char) < 0x20 or ord(char) == 0x7F for char in text) else text
 
 
 def sha256_of(path: Path) -> str | None:
@@ -624,15 +639,25 @@ def destination_digest(url: str) -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()
 
 
+def bound(data: dict[str, object]) -> bool:
+    """Whether the run was bound to a repository and a place when it started. A run
+    started without 'origin' is never bound later: it stays on this machine."""
+    return isinstance(data.get("repository"), str) and isinstance(
+        data.get("destination_sha256"), str
+    )
+
+
 def checked_destination(data: dict[str, object]) -> tuple[str, str]:
     """The GitHub repository and the one place a push of this run may go, checked right
-    before it is used: the ones the run was bound to when it started (or when it was
-    first published). Returns the repository and the URL."""
+    before it is used: the ones the run was bound to when it started. Returns the
+    repository and the URL."""
+    if not bound(data):
+        fail(
+            "the run was started without an 'origin' to bind it to, so it stays on this "
+            "machine: nothing is pushed or read from GitHub"
+        )
     slug, url = remote_identity()
-    repository, digest = data.get("repository"), data.get("destination_sha256")
-    if (repository is not None and repository != slug) or (
-        digest is not None and digest != destination_digest(url)
-    ):
+    if data.get("repository") != slug or data.get("destination_sha256") != destination_digest(url):
         fail(
             "'origin' points to another repository or place than when the run started; "
             "nothing is pushed or read. Restore the remote, or close the run with its "
@@ -645,15 +670,12 @@ def bound_repository(data: dict[str, object]) -> str:
     """The GitHub repository of the run, as bound when it was published, checked against
     'origin' before GitHub is asked anything about it."""
     slug, _ = checked_destination(data)
-    if data.get("repository") != slug:
-        fail("the run is not bound to a GitHub repository yet; run 'publish' first")
     return slug
 
 
 def push_exact(data: dict[str, object], branch: str, commit: str) -> None:
     """Push one commit, the one checked, to the run's branch on its one destination."""
-    slug, url = checked_destination(data)
-    data["repository"], data["destination_sha256"] = slug, destination_digest(url)
+    checked_destination(data)
     code, _, err = git_try("push", "--quiet", "origin", f"{commit}:refs/heads/{branch}")
     try:
         arrived = remote_head(branch)
@@ -775,8 +797,18 @@ def cmd_new(args: argparse.Namespace) -> None:
     destination = (
         remote_identity() if git_try("config", "--get", "remote.origin.url")[0] == 0 else None
     )
+    # The protected branch is fetched by its full name into its full remote-tracking
+    # name, and that full name is what the run starts from: a tag or a branch that
+    # happens to be called 'origin/main' is never the base, and neither is a
+    # remote-tracking ref this fetch did not write.
+    tracking = f"refs/remotes/origin/{rules.protected_branch}"
     if not args.no_fetch:
-        code, _, err = git_try("fetch", "--quiet", "origin", rules.protected_branch)
+        if destination is None:
+            fail("there is no 'origin' to fetch the protected branch from")
+        code, _, err = git_try(
+            "fetch", "--quiet", "--no-tags", "origin",
+            f"+refs/heads/{rules.protected_branch}:{tracking}",
+        )  # fmt: skip
         if code != 0:
             fail(f"'{rules.protected_branch}' could not be fetched from origin: {err[:200]}")
     # A run from another start, or without fetching, can be tried out; it is never
@@ -784,8 +816,12 @@ def cmd_new(args: argparse.Namespace) -> None:
     base_source = (
         FETCHED if not args.start and not args.no_fetch else "given (--start or --no-fetch)"
     )
-    start = args.start or f"origin/{rules.protected_branch}"
-    base = git("rev-parse", "--verify", f"{start}^{{commit}}")
+    start = args.start or tracking
+    base = git("rev-parse", "--verify", "--end-of-options", f"{start}^{{commit}}")
+    if base_source == FETCHED:
+        fetched = git("rev-parse", "--verify", "FETCH_HEAD^{commit}")
+        if fetched != base:
+            fail("the fetched protected branch and the commit the run would start from differ")
     branch = f"factory/{run}"
     git("switch", "--quiet", "-c", branch, base)
     folder.mkdir(parents=True)
@@ -1972,6 +2008,15 @@ def close(*, stopped: bool) -> None:
             "above. Correct or remove that file and commit the folder by hand."
         )
         raise
+    if not bound(data):
+        # Never published, and never will be: nothing leaves this machine.
+        state.clear_active()
+        print(f"run {run} closed: {data['outcome']}")
+        print(
+            f"this run was started without an 'origin' and was never published: its record "
+            f"is on the local branch {branch} only."
+        )
+        return
     # Origin is asked nothing before it is known to be the run's own repository.
     checked_destination(data)
     try:

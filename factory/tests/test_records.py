@@ -2641,3 +2641,80 @@ def test_r06_7_validate_reads_the_base_and_the_contract_in_the_history(
     spec.write_text(original)
     record.write_text(good)
     assert "well-formed" in factory.tool("validate")
+
+
+# ------------------------------------------------------------- review 07: findings 1, 2, 14
+
+
+@pytest.mark.parametrize("name", ["verify.md\n", "\nverify.md", "run.json\n"])
+def test_r07_1_a_name_that_differs_from_a_record_file_by_a_line_break_is_another_file(
+    factory: Factory, name: str
+) -> None:
+    """The review's case: a file named like verify.md with a trailing newline, committed
+    and removed again, passed for the record file and reached origin."""
+    verified(factory)
+    transient = factory.folder / name
+    transient.write_text("Here for one commit.\n")
+    git(factory.tree, "add", "--", str(transient))
+    git(factory.tree, "commit", "--quiet", "-m", "a transient file")
+    git(factory.tree, "rm", "--quiet", "--", str(transient))
+    git(factory.tree, "commit", "--quiet", "-m", "remove it")
+    out = factory.tool("publish", expect=1)
+    assert "commits after the gates changed" in out
+    assert repr(f"factory/runs/{factory.run}/{name}") in out
+    assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""
+    factory.tool("escalate", "stage-failed")
+    assert "never published" in factory.tool("finish")
+    assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""
+
+
+def origin_main(factory: Factory) -> str:
+    return git(factory.origin, "rev-parse", "refs/heads/main")
+
+
+def test_r07_2_a_tag_named_like_the_remote_branch_is_not_the_base(factory: Factory) -> None:
+    fetched = origin_main(factory)
+    factory.work("CLAUDE.md", "A change nobody fetched.\n")
+    git(factory.tree, "tag", "origin/main", "HEAD")
+    git(factory.tree, "reset", "--quiet", "--hard", "HEAD~1")
+    factory.start()
+    data = factory.record()
+    assert data["base_commit"] == fetched
+    assert data["base_source"] == "fetched"
+    assert git(factory.tree, "rev-parse", "HEAD~1") == fetched
+
+
+def test_r07_2_a_stale_remote_tracking_branch_is_not_the_base(factory: Factory) -> None:
+    stale = origin_main(factory)
+    factory.work("docs/later.md", "On main after the clone last fetched.\n")
+    git(factory.tree, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+    git(factory.tree, "reset", "--quiet", "--hard", "HEAD~1")
+    advanced = origin_main(factory)
+    assert advanced != stale
+    git(factory.tree, "update-ref", "refs/remotes/origin/main", stale)
+    # A fetch refspec that would not update the remote-tracking branch of main.
+    git(factory.tree, "config", "remote.origin.fetch", "+refs/heads/none:refs/remotes/origin/none")
+    factory.start()
+    assert factory.record()["base_commit"] == advanced
+
+
+def test_r07_14_a_run_started_without_origin_is_never_published(factory: Factory) -> None:
+    git(factory.tree, "remote", "remove", "origin")
+    factory.run = (
+        factory.tool("new", "--slug", "x", "--start", "HEAD", "--no-fetch", stdin="Add a note.\n")
+        .strip()
+        .splitlines()[-1]
+    )
+    assert factory.record()["repository"] is None
+    git(factory.tree, "remote", "add", "origin", GITHUB_URL)
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.github()
+    assert "started without an 'origin'" in factory.tool("publish", expect=1)
+    factory.tool("escalate", "stage-failed")
+    out = factory.tool("finish")
+    assert "never published" in out
+    assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""
+    assert not (factory.tmp / "github.json.log").exists()
