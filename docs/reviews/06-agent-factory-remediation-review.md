@@ -266,3 +266,30 @@ must run again if `main` moved. The review's suggestion of a further dependent j
 re-reads the approval after pricing, on a fresh runner, was not built: it changes the
 workflows, which are the owner's to approve, and it narrows the window without closing
 it, since no read of a label is atomic with the merge.
+
+## Corrections after review 07 (17 December 2026)
+
+[Review 07](07-agent-factory-remediation-review.md) checked this triage against the
+code. The text above is kept as written; these points correct it.
+
+- Review 06 marked thirteen findings "Before merge: yes" (1 to 12 and 17) and four
+  "no" (13 to 16), not twelve and five.
+- Finding 7 was partly fixed, not fixed: `validate` still accepted records that
+  contradicted themselves or their history, and a malformed commit id made it raise.
+  Fixed in `917246c`.
+- Finding 10 was partly fixed: only ASCII whitespace and controls were refused, so a
+  place whose name ends in a no-break space passed. Fixed in `86246cd`.
+- Finding 13 was not fixed: the catalog test still compared the number of history
+  entries with the number of products. Fixed in `e4c34ad`.
+- Finding 14: an addition of the label that the reset could not read, or events gone
+  after the removal, still gave success. Fixed in `8b0b543`.
+- Finding 15: "no URL" is not true of the record, which keeps the pull request's web
+  address; it keeps no Git URL.
+- `dbabf7e`, "11 of the 21 tests ... fail": 9 of those 11 failed because the old
+  validator took two arguments and the tests passed three, an interface failure, not
+  the defect. Called compatibly, the old validator accepted 7 of the 8 contradictions
+  (the defect) and already refused the eighth, the price change.
+- The malformed-value test of finding 7 asserted only that the result was a list of
+  strings, which an empty list satisfies; review 07 found 20 of its 1,280 replacements
+  accepted. Since `917246c` it requires a named problem for every value that changes,
+  except five an accepted record may hold.

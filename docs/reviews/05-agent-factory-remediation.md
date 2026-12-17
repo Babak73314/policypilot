@@ -503,3 +503,6 @@ code. The text above is kept as written on 16 December 2026; these points correc
 - F09: `test_f09_the_committed_history_holds_every_table_of_the_real_catalog` held the
   history to the current tables only, so the first legitimate new version would have
   failed it. It was corrected in `c91efb0`.
+- (Added after review 07, 17 December 2026.) The F09 point above is not true either:
+  after `c91efb0` the test still compared the number of history entries with the
+  number of products. It was corrected in `e4c34ad`.
