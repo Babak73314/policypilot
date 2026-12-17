@@ -162,6 +162,10 @@ def record(event: dict[str, object]) -> None:
         entry["started_at"] = state.now()
         entry["stage_id"] = stage_id
     elif event.get("hook_event_name") == "SubagentStop":
+        # Starts and stops are counted apart: two starts of one id can overlap, and a
+        # stop does not say which of them ended.
+        stops = entry.get("stops")
+        entry["stops"] = (stops if isinstance(stops, int) else 0) + 1
         entry["ended_at"] = state.now()
         entry["stopped_in"] = stage_id
         message = event.get("last_assistant_message")

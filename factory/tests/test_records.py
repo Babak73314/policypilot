@@ -4824,3 +4824,77 @@ def test_r10_10_a_staged_gitlink_outside_the_folder_is_seen_whatever_the_config(
     assert "something outside the run folder is staged" in out
     assert "docs/linked" in out
     assert "docs/linked" not in git(factory.tree, "ls-tree", "-r", "--name-only", "HEAD")
+
+
+# ------------------------------------------------- review 10: agents, approval, closing
+
+
+def test_r10_2_two_starts_and_one_stop_leave_an_agent_running(factory: Factory) -> None:
+    """Review 10, finding 2: two starts of one builder id, then one stop. The hook kept
+    one end time, and the tool counted no builder running, so the run was accepted while
+    the second start's models were unknown. Starts and stops are now counted apart."""
+    factory.models = {"builder": "model-a", "verifier": "model-b"}
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.hook("SubagentStart", "builder", agent)
+    factory.work()
+    factory.agent_stops("builder", agent)
+    factory.tool("end", "build")
+    assert builder_stage(factory)["agents_running"] == 1
+    factory.tool("gates")
+    factory.verify()
+    factory.publish()
+    assert "decision recorded: escalate" in factory.decide()
+    assert "has not stopped" in (factory.folder / "decision.md").read_text()
+
+
+def test_r10_2_an_unreadable_hook_record_does_not_lower_a_running_count(
+    factory: Factory,
+) -> None:
+    """A builder still running when its stage ended, whose hook record then could not be
+    read: the next command counted it as gone. A record that cannot be read now counts
+    as an agent still running."""
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.work()
+    factory.tool("end", "build")
+    assert builder_stage(factory)["agents_running"] == 1
+    for path in (factory.tree / "factory/.work" / factory.run / "agents").glob("*.json"):
+        path.write_text("{not json", encoding="utf-8")
+    factory.tool("gates")
+    assert builder_stage(factory)["agents_running"] == 1
+    del agent
+
+
+def test_r10_7_a_proposal_counts_only_for_the_rules_it_was_shown(factory: Factory) -> None:
+    """Review 10, finding 7: a builder resumed during its build was still running when
+    the approver began; its input said a merge would be recorded as an escalation. The
+    builder's stop arrived after the proposal was captured, and 'record-decision' then
+    recorded a merge the approver had been told would not stand. The proposal now
+    counts only while what it was told about the rules holds."""
+    factory.models = {"builder": "model-a", "verifier": "model-b"}
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.work()
+    factory.agent_stops("builder", agent)
+    factory.hook("SubagentStart", "builder", agent)
+    factory.tool("end", "build")
+    factory.tool("gates")
+    factory.verify()
+    factory.publish()
+    factory.stage("approve", MERGE)
+    given = (factory.tree / "factory/.work" / factory.run / "decision-input.md").read_text()
+    assert "- `merge` will be recorded as `escalate`:" in given
+    factory.agent_stops("builder", agent)
+    out = factory.tool("record-decision", expect=1)
+    assert "what the approver was told the rules would do" in out
+    assert factory.record()["decisions"] == []
+    assert "decision recorded: merge" in factory.decide()
+    given = (factory.tree / "factory/.work" / factory.run / "decision-input.md").read_text()
+    assert "- `merge` stands as things are." in given

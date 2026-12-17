@@ -815,16 +815,11 @@ def configured_model(agent: str) -> str | None:
 def hook_records(run: str, stage_id: str) -> list[dict[str, object]]:
     """What the stage hook recorded of every agent that started or stopped inside one
     stage, finished or not."""
-    folder = state.run_work(run) / "agents"
-    found: list[dict[str, object]] = []
-    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(entry, dict) and stage_id in (entry.get("stage_id"), entry.get("stopped_in")):
-            found.append(entry)
-    return found
+    return [
+        entry
+        for entry in agent_records(run)[0]
+        if stage_id in (entry.get("stage_id"), entry.get("stopped_in"))
+    ]
 
 
 def models_of(entries_: Sequence[dict[str, object]]) -> set[str]:
@@ -846,15 +841,7 @@ def late_models(run: str, data: dict[str, object]) -> bool:
     of builder and verifier is then judged on every model known. Returns whether the
     record changed."""
     changed = False
-    folder = state.run_work(run) / "agents"
-    agents: list[dict[str, object]] = []
-    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(entry, dict):
-            agents.append(entry)
+    agents, unreadable = agent_records(run)
     for stage in dicts(data, "stages"):
         stage_id = stage.get("stage_id")
         if not isinstance(stage_id, str):
@@ -865,8 +852,11 @@ def late_models(run: str, data: dict[str, object]) -> bool:
             if stage_id in (entry.get("stage_id"), entry.get("stopped_in"))
             or (isinstance(entry.get("stage_ids"), list) and stage_id in entry["stage_ids"])  # type: ignore[operator]
         ]
+        # A hook record that cannot be read may be an agent of any stage that still
+        # runs: it counts as one, so a known running count never falls because the
+        # evidence of it went missing.
         if stage.get("stage") in ("build", "verify") and (
-            running := running_agents(took_part)
+            running := running_agents(took_part) + unreadable
         ) != stage.get("agents_running"):
             stage["agents_running"] = running
             changed = True
@@ -883,15 +873,44 @@ def late_models(run: str, data: dict[str, object]) -> bool:
     return changed
 
 
+def agent_records(run: str) -> tuple[list[dict[str, object]], int]:
+    """Every hook record of the run's agents, and how many of the files could not be
+    read as one."""
+    folder = state.run_work(run) / "agents"
+    agents: list[dict[str, object]] = []
+    unreadable = 0
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            entry = None
+        if isinstance(entry, dict):
+            agents.append(entry)
+        else:
+            unreadable += 1
+    return agents, unreadable
+
+
+def _count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
 def running_agents(took_part: Sequence[dict[str, object]]) -> int:
-    """How many of these agents were started (or resumed) and have not stopped since: a
-    start removes the stop before it. While one runs, the models it uses are not all
+    """How many of these agents may still run: started (or resumed) and not stopped
+    since, or started more often than they stopped, since two starts of one id can
+    overlap and a stop does not say which ended. A record that does not count its
+    starts and stops leaves it open. While one runs, the models it uses are not all
     known, and no merge stands on its stage."""
-    return sum(
-        1
-        for entry in took_part
-        if isinstance(entry.get("started_at"), str) and entry.get("ended_at") is None
-    )
+
+    def runs(entry: dict[str, object]) -> bool:
+        if not isinstance(entry.get("started_at"), str):
+            return False
+        if entry.get("ended_at") is None:
+            return True
+        starts, stops = _count(entry.get("starts")), _count(entry.get("stops"))
+        return starts is None or stops is None or starts > stops
+
+    return sum(1 for entry in took_part if runs(entry))
 
 
 def complete(entry: dict[str, object], stage_id: str) -> bool:
@@ -1283,9 +1302,15 @@ def cmd_begin(args: argparse.Namespace) -> None:
             # verdict was recorded: it reads them again.
             again = voided and latest(data, "verify", round_number) is None
         elif stage == "approve":
-            # The evidence changed since the approver last saw it, or the files it was
-            # given changed while it read them: it decides again.
-            again = voided or earlier_stage.get("evidence_sha256") != evidence
+            # The evidence changed since the approver last saw it, or what it was told
+            # the rules would do, or the files it was given changed while it read them:
+            # it decides again.
+            again = (
+                voided
+                or earlier_stage.get("evidence_sha256") != evidence
+                or earlier_stage.get("rules_shown_sha256")
+                != rules_shown(rules, data, round_number, implementation(rules, run))[0]
+            )
         else:
             again = False
         if not again:
@@ -1325,10 +1350,11 @@ def cmd_begin(args: argparse.Namespace) -> None:
             fail("the diff the gates wrote changed; record 'escalate stage-failed'")
     prompt = state.prompt(stage, run, round_number, rules.records, again="spec" in earlier)
     inputs: str | None = None
+    shown: str | None = None
     if stage == "approve":
         # The approver's inputs are written before the stage begins, and what it is
         # given is fixed with them.
-        write_decision_input(rules, run, data, round_number)
+        shown = write_decision_input(rules, run, data, round_number)
         inputs = approver_inputs(rules, run)
     elif stage == "verify":
         inputs = verifier_inputs(rules, run, round_number)
@@ -1344,6 +1370,8 @@ def cmd_begin(args: argparse.Namespace) -> None:
             # What the approver decides on; a decision counts only for exactly this.
             "evidence": evidence,
             "inputs": inputs,
+            # What the approver is told the rules will do with each proposal.
+            "rules_shown": shown,
         }
     )
     state.write_active(active)
@@ -1370,7 +1398,8 @@ def cmd_end(args: argparse.Namespace) -> None:
     finished = [entry for entry in involved if complete(entry, stage_id)]
     stage["agents_captured"] = len(involved)
     if args.stage in ("build", "verify"):
-        stage["agents_running"] = running_agents(involved)
+        # A hook record that cannot be read counts as an agent still running.
+        stage["agents_running"] = running_agents(involved) + agent_records(run)[1]
     timed = [
         entry
         for entry in involved
@@ -1422,6 +1451,7 @@ def cmd_end(args: argparse.Namespace) -> None:
     if args.stage in ("verify", "approve"):
         if args.stage == "approve":
             stage["evidence_sha256"] = active.get("evidence")
+            stage["rules_shown_sha256"] = active.get("rules_shown")
             now = approver_inputs(rules, run)
         else:
             now = verifier_inputs(rules, run, round_number)
@@ -2394,9 +2424,22 @@ def cmd_checks(args: argparse.Namespace) -> None:
     print("checks: " + ("all green" if judged["passed"] else "not all green, or not finished"))
 
 
+def rules_shown(
+    rules: Policy, data: dict[str, object], round_number: int, impl: str
+) -> tuple[str, list[str], list[str]]:
+    """What the rules will do with a merge and with a return proposed now, and a digest
+    of both. The approver is shown them; its proposal counts only while they hold."""
+    merge = merge_blockers(data, round_number, impl, rules.required_checks)
+    back = return_blockers(data, round_number, rules.max_returns)
+    text = json.dumps({"merge": merge, "return": back}, sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest(), merge, back
+
+
 def write_decision_input(
     rules: Policy, run: str, data: dict[str, object], round_number: int
-) -> None:
+) -> str:
+    """Write the approver's input file; returns the digest of the rule determinations
+    it shows."""
     gates, verify = latest(data, "gates", round_number), latest(data, "verify", round_number)
     checks = latest(data, "checks", round_number)
     impl = implementation(rules, run)
@@ -2445,8 +2488,7 @@ def write_decision_input(
                 lines.append(f"  - {label}: {checks.get(label)}")
     else:
         lines.append("- No checks were recorded.")
-    merge = merge_blockers(data, round_number, impl, rules.required_checks)
-    back = return_blockers(data, round_number, rules.max_returns)
+    shown, merge, back = rules_shown(rules, data, round_number, impl)
     lines += [
         "",
         "## What the record tool will do with your proposal",
@@ -2460,8 +2502,12 @@ def write_decision_input(
         + ("stands as things are." if not back else "will be recorded as `escalate`:"),
         *[f"  - {blocker}" for blocker in back],
         "- `escalate` always stands.",
+        "",
+        "If what is said here changes before your proposal is recorded (an agent stops or "
+        "is started again, a model is reported), the proposal is void and you decide again.",
     ]
     write_work(run, "decision-input.md", "\n".join(lines) + "\n")
+    return shown
 
 
 def set_aside_foreign(
@@ -2547,6 +2593,12 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
             "the evidence changed after the approver was given it (a new poll of the checks, "
             "a new publication, or a change to the work): nothing is recorded. Run 'checks' "
             "if it is not current, then 'begin approve' again."
+        )
+    if stage.get("rules_shown_sha256") != rules_shown(rules, data, round_number, impl)[0]:
+        fail(
+            "what the approver was told the rules would do with its proposal changed after "
+            "it was given it (an agent stopped or was started again, a model was reported): "
+            "nothing is recorded. Run 'begin approve' again."
         )
     if problem := poll_problem(run, data, round_number):
         fail(problem)
