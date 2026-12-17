@@ -4474,3 +4474,83 @@ def test_r09_7_the_poll_fallback_does_not_need_the_policy_or_the_marker(
     out = factory.tool("record-decision", expect=1)
     assert "not the one asked for last" in out or "the evidence changed" in out, out
     assert factory.record()["decisions"] == []
+
+
+# ------------------------------------------------------------------ review 09: finding 11
+
+
+def _review_09_case(data: dict[str, object], case: str) -> None:
+    stages = data["stages"]
+    assert isinstance(stages, list)
+    build = next(s for s in stages if s["stage"] == "build")
+    verify = next(s for s in stages if s["stage"] == "verify")
+    poll = dicts(data, "checks")[-1]
+    if case == "the verifier's model as a late builder model":
+        build["models_late"] = list(verify.get("models_reported") or ["model-of-the-verifier"])
+    elif case == "a model that is not a name":
+        build["models_reported"] = [*(build.get("models_reported") or []), 7]
+    elif case == "a captured verdict with the record tool's times":
+        verify["time_source"] = records.TIME_SOURCES[1]
+    elif case == "the run ended before it was created":
+        data["ended_at"] = "2000-01-01T00:00:00Z"
+    elif case == "opposing verdicts on two verify stages of one round":
+        # A failing verdict on an earlier verify stage of the round, then the passing one.
+        stages.insert(stages.index(verify), {**verify, "stage_id": verify["stage_id"] + "0"})
+        first = dicts(data, "verify")[-1]
+        data["verify"] = [
+            {**first, "verdict": "fail", "stage_id": verify["stage_id"] + "0"},
+            first,
+        ]
+    elif case == "a numeric poll id":
+        poll["poll"] = 1234567890123456
+    elif case == "a numeric poll base":
+        poll["base_commit"] = 10**39
+    elif case == "a null check result":
+        results = poll["results"]
+        assert isinstance(results, list)
+        results.append(None)
+    elif case == "an accepted poll that is still being read":
+        poll["error"] = "being read"
+
+
+REVIEW_09_CONTRADICTIONS = [
+    (
+        "the verifier's model as a late builder model",
+        "'models_late' names a model the stage does not report",
+    ),
+    ("a model that is not a name", "'models_reported' is not a list of model names"),
+    (
+        "a captured verdict with the record tool's times",
+        "a captured result, but the stage's times are not the hooks'",
+    ),
+    ("the run ended before it was created", "the run ended before it was created"),
+    (
+        "opposing verdicts on two verify stages of one round",
+        "two verdicts were recorded in one round",
+    ),
+    ("a numeric poll id", "'poll' is not a poll id the record tool gives"),
+    ("a numeric poll base", "'base_commit' is not a commit id"),
+    ("a null check result", "'results' is not a list of check results"),
+    (
+        "an accepted poll that is still being read",
+        "a poll is either judged, with results, or refused, with an error",
+    ),
+]
+
+
+def test_r09_11_validate_refuses_contradictions_in_a_genuine_record(factory: Factory) -> None:
+    """Review 09, finding 11: from a genuine accepted run, each change (with the evidence
+    digest recomputed where it covers the change) passed 'validate' in a full clone."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record = factory.folder / "run.json"
+    good = record.read_text()
+    assert "well-formed" in factory.tool("validate")
+    for case, problem in REVIEW_09_CONTRADICTIONS:
+        data = json.loads(good)
+        _review_09_case(data, case)
+        record.write_text(json.dumps(rebound(data)))
+        assert problem in factory.tool("validate", expect=1), case
+    record.write_text(good)
+    assert "well-formed" in factory.tool("validate")

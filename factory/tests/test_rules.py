@@ -1184,7 +1184,7 @@ def test_f12_a_decision_counts_only_for_the_evidence_its_approver_was_given() ->
 def test_f12_evidence_added_after_the_decision_makes_the_merge_stale(later: str) -> None:
     data = accepted()
     if later == "a newer successful poll":
-        data["checks"].append({**rules.dicts(data, "checks")[-1], "poll": "later"})  # type: ignore[union-attr]
+        data["checks"].append({**rules.dicts(data, "checks")[-1], "poll": "fedcba9876543210"})  # type: ignore[union-attr]
     elif later == "a newer failed poll":
         data["checks"].append(  # type: ignore[union-attr]
             {**rules.dicts(data, "checks")[-1], "passed": False, "failed": ["ci.yml/api"]}
@@ -1472,7 +1472,8 @@ REVIEW_08_CONTRADICTIONS = [
     (
         "a poll with a malformed base",
         lambda data: rules.dicts(data, "checks")[0].update(base_commit="main"),
-        "names no base commit",
+        # Since review 09 the poll's own fields are checked first, so this is the reason.
+        "'base_commit' is not a commit id",
     ),
     (
         "scope judged against other allowed paths",
@@ -1517,3 +1518,139 @@ def test_r08_10_no_more_returns_than_the_policy_allows() -> None:
     data["returns"] = 3
     found = validate_run(_rebind(data), REQUIRED, max_returns=2)
     assert "3 returns were recorded; the policy allows 2" in found
+
+
+# ------------------------------------------------------------- review 09: finding 11
+
+
+def _stage_of(data: dict[str, object], name: str) -> dict[str, object]:
+    return next(entry for entry in rules.dicts(data, "stages") if entry.get("stage") == name)
+
+
+def _models(data: dict[str, object], build: object, verify: object) -> None:
+    _stage_of(data, "build")["models_reported"] = build
+    _stage_of(data, "verify")["models_reported"] = verify
+    # What the decision would have recorded for the models as the reader takes them.
+    rules.dicts(data, "decisions")[-1]["model_independence"] = rules.model_independence(data, 1)[0]
+
+
+def _late_unreported(data: dict[str, object]) -> None:
+    _models(data, ["model-a"], ["model-b"])
+    _stage_of(data, "build")["models_late"] = ["model-b"]
+
+
+def _two_verdicts(data: dict[str, object]) -> None:
+    stages = data["stages"]
+    assert isinstance(stages, list)
+    # A failing verdict on an earlier verify stage of the round, then the passing one.
+    again = {**_stage_of(data, "verify"), "stage_id": "verify-1-0001"}
+    stages.insert(stages.index(_stage_of(data, "verify")), again)
+    first = rules.dicts(data, "verify")[0]
+    data["verify"] = [{**first, "verdict": "fail", "stage_id": "verify-1-0001"}, first]
+
+
+def _refused_but_passed(data: dict[str, object]) -> None:
+    checks = data["checks"]
+    assert isinstance(checks, list)
+    checks.insert(0, {"round": 1, "at": "2026-12-01T09:10:00Z", "passed": True, "error": "x"})
+
+
+REVIEW_09_CONTRADICTIONS: list[tuple[str, Callable[[dict[str, object]], object], str]] = [
+    (
+        "a late model the stage does not report",
+        _late_unreported,
+        "'models_late' names a model the stage does not report",
+    ),
+    (
+        "a model that is not a name",
+        lambda data: _models(data, ["model-a", 7], ["model-b"]),
+        "'models_reported' is not a list of model names",
+    ),
+    (
+        "an empty model name",
+        lambda data: _models(data, [""], ["model-b"]),
+        "'models_reported' is not a list of model names",
+    ),
+    (
+        "agents running is not a count",
+        lambda data: _stage_of(data, "build").update(agents_running="0"),
+        "'agents_running' is not a count",
+    ),
+    (
+        "agents running on an approve stage",
+        lambda data: _stage_of(data, "approve").update(agents_running=0),
+        "'agents_running' is not a count of a build or verify stage",
+    ),
+    (
+        "a captured verdict with the record tool's times",
+        lambda data: _stage_of(data, "verify").update(time_source=rules.TIME_SOURCES[1]),
+        "a captured result, but the stage's times are not the hooks'",
+    ),
+    (
+        "the run ended before it was created",
+        lambda data: data.update(ended_at="2026-11-30T09:00:00Z"),
+        "the run ended before it was created",
+    ),
+    (
+        "a stage started before the run",
+        lambda data: _stage_of(data, "spec").update(started_at="2026-11-30T09:00:00Z"),
+        "started before the run was created",
+    ),
+    (
+        "opposing verdicts on two verify stages of one round",
+        _two_verdicts,
+        "two verdicts were recorded in one round",
+    ),
+    (
+        "a numeric poll id",
+        lambda data: rules.dicts(data, "checks")[0].update(poll=1234567890123456),
+        "'poll' is not a poll id the record tool gives",
+    ),
+    (
+        "a numeric poll base",
+        lambda data: rules.dicts(data, "checks")[0].update(base_commit=10**39),
+        "'base_commit' is not a commit id",
+    ),
+    (
+        "a null check result",
+        lambda data: rules.dicts(data, "checks")[0]["results"].append(None),  # type: ignore[attr-defined]
+        "'results' is not a list of check results",
+    ),
+    (
+        "an accepted poll that is still being read",
+        lambda data: rules.dicts(data, "checks")[0].update(error="being read"),
+        "a poll is either judged, with results, or refused, with an error",
+    ),
+    (
+        "a refused poll that passed",
+        _refused_but_passed,
+        "a poll that carries an error did not pass",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [(change, problem) for _, change, problem in REVIEW_09_CONTRADICTIONS],
+    ids=[name for name, _, _ in REVIEW_09_CONTRADICTIONS],
+)
+def test_r09_11_an_accepted_record_agrees_with_itself(
+    change: Callable[[dict[str, object]], object], problem: str
+) -> None:
+    """Review 09, finding 11: each change, with the evidence digest recomputed, passed
+    validation."""
+    data = accepted()
+    assert validate_run(_rebind(data), REQUIRED) == []
+    change(data)
+    found = validate_run(_rebind(data), REQUIRED)
+    assert any(problem in item for item in found), found
+
+
+def test_r09_11_reported_and_late_models_that_agree_pass() -> None:
+    data = accepted()
+    _models(data, ["model-a", "model-c"], ["model-b"])
+    _stage_of(data, "build")["models_late"] = ["model-c"]
+    _stage_of(data, "build")["agents_running"] = 0
+    _stage_of(data, "verify")["agents_running"] = 0
+    assert rules.dicts(data, "decisions")[-1]["model_independence"] == "different"
+    assert validate_run(_rebind(data), REQUIRED) == []

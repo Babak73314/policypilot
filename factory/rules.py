@@ -65,6 +65,7 @@ TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 COMMIT_ID = re.compile(r"[0-9a-f]{40}")
 _SHA = COMMIT_ID
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_POLL = re.compile(r"[0-9a-f]{16}")
 # A GitHub repository, `owner/name`.
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # What `end` writes into a verify or approve stage whose result the hook captured.
@@ -592,6 +593,37 @@ def _whole(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _poll_problems(index: int, entry: dict[str, object]) -> list[str]:
+    """The fields of one poll of the checks, as the record tool writes them: a judged
+    poll has results and no error, a refused or unfinished one an error and no results."""
+    problems: list[str] = []
+    where = f"checks[{index}]"
+    poll = entry.get("poll")
+    if poll is not None and not (isinstance(poll, str) and _POLL.fullmatch(poll)):
+        problems.append(f"{where}: 'poll' is not a poll id the record tool gives")
+    for key in ("base_commit", "head_commit"):
+        value = entry.get(key)
+        if value is not None and not (isinstance(value, str) and _SHA.fullmatch(value)):
+            problems.append(f"{where}: '{key}' is not a commit id")
+    results, error = entry.get("results"), entry.get("error")
+    if results is not None and not (
+        isinstance(results, list) and all(isinstance(item, dict) for item in results)
+    ):
+        problems.append(f"{where}: 'results' is not a list of check results")
+    if error is not None and not (isinstance(error, str) and error):
+        problems.append(f"{where}: 'error' is not a reason")
+    # A judged poll that a later poll of its round superseded keeps the digest of its
+    # results in their place (the record stays within its bound).
+    judged = results is not None or isinstance(entry.get("superseded_results"), dict)
+    if judged == (error is not None):
+        problems.append(
+            f"{where}: a poll is either judged, with results, or refused, with an error"
+        )
+    if error is not None and entry.get("passed") is not False:
+        problems.append(f"{where}: a poll that carries an error did not pass")
+    return problems
+
+
 def _stage_problems(stages: list[object]) -> list[str]:
     problems: list[str] = []
     seen: set[object] = set()
@@ -633,6 +665,31 @@ def _stage_problems(stages: list[object]) -> list[str]:
         captured = stage.get("agents_captured")
         if not (isinstance(captured, int) and not isinstance(captured, bool) and captured >= 0):
             problems.append(f"{where}: 'agents_captured' is not a count")
+        running = stage.get("agents_running")
+        if running is not None and not (
+            stage.get("stage") in ("build", "verify")
+            and isinstance(running, int)
+            and not isinstance(running, bool)
+            and running >= 0
+        ):
+            problems.append(f"{where}: 'agents_running' is not a count of a build or verify stage")
+        # The models are names the transcripts gave, and a model that arrived late is
+        # one of the models the stage reports: independence is judged on the reported.
+        reported, late = stage.get("models_reported"), stage.get("models_late")
+        if reported is not None and not (
+            isinstance(reported, list)
+            and all(isinstance(m, str) and m for m in reported)
+            and len(set(reported)) == len(reported)
+        ):
+            problems.append(f"{where}: 'models_reported' is not a list of model names")
+        if late is not None and not (
+            isinstance(late, list)
+            and late
+            and all(isinstance(m, str) and m for m in late)
+            and isinstance(reported, list)
+            and set(late) <= set(reported)
+        ):
+            problems.append(f"{where}: 'models_late' names a model the stage does not report")
         if stage.get("stage") in ("verify", "approve"):
             digest = stage.get("result_sha256")
             if (stage.get("result") == CAPTURED) != (
@@ -641,6 +698,12 @@ def _stage_problems(stages: list[object]) -> list[str]:
                 problems.append(f"{where}: its result and its result digest do not agree")
             if stage.get("result") == CAPTURED and captured != 1:
                 problems.append(f"{where}: a captured result comes from exactly one agent")
+            # The hook captures a result only from an agent it saw start and stop inside
+            # the stage, so the stage's times are the hook's.
+            if stage.get("result") == CAPTURED and stage.get("time_source") != TIME_SOURCES[0]:
+                problems.append(
+                    f"{where}: a captured result, but the stage's times are not the hooks'"
+                )
         if stage.get("cost_usd") is not None:
             problems.append(f"{where}: 'cost_usd' must stay empty; no tool reports it")
         tokens = stage.get("tokens")
@@ -726,10 +789,13 @@ def _accepted_round_problems(
         problems.append("the verdict does not name the verify.md it left")
     if field(checks, "finished") is not True:
         problems.append("the merge rests on a poll of the checks that did not finish")
-    if not re.fullmatch(r"[0-9a-f]{16}", str(field(checks, "poll"))):
+    poll, base = field(checks, "poll"), field(checks, "base_commit")
+    if not (isinstance(poll, str) and _POLL.fullmatch(poll)):
         problems.append("the poll the merge rests on has no id the record tool gives")
-    if not _SHA.fullmatch(str(field(checks, "base_commit"))):
+    if not (isinstance(base, str) and _SHA.fullmatch(base)):
         problems.append("the poll the merge rests on names no base commit")
+    if field(checks, "error") is not None or not isinstance(field(checks, "results"), list):
+        problems.append("the poll the merge rests on was not judged: it carries an error")
     scope = field(field(gates, "gates"), "scope")
     said = field(scope, "data")
     spec = data.get("spec")
@@ -827,6 +893,14 @@ def _validate_run(
             isinstance(value, str) and TIME.fullmatch(value)
         ):
             problems.append(f"'{key}' is not a time the record tool wrote")
+    created, ended_at = data.get("created_at"), data.get("ended_at")
+    if isinstance(created, str) and isinstance(ended_at, str) and ended_at < created:
+        problems.append("the run ended before it was created")
+    listed = data.get("stages")
+    for index, stage in enumerate(listed if isinstance(listed, list) else []):
+        started = field(stage, "started_at")
+        if isinstance(created, str) and isinstance(started, str) and started < created:
+            problems.append(f"stages[{index}] started before the run was created")
     outcome = data.get("outcome")
     if outcome is not None and outcome not in OUTCOMES:
         problems.append(f"'outcome' must be one of {', '.join(OUTCOMES)} or empty")
@@ -840,6 +914,7 @@ def _validate_run(
             if not isinstance(entry, dict) or not _whole(entry.get("round")):
                 problems.append(f"{key}[{index}] does not name its round")
             elif key == "checks":
+                problems += _poll_problems(index, entry)
                 # A judged poll (one with results) carries the four lists; a poll that
                 # was refused or did not finish carries an error instead.
                 for listed in ("required", "missing", "pending", "failed"):
@@ -950,6 +1025,11 @@ def _validate_run(
                     f"the verdict of round {entry.get('round')} does not name the files its "
                     "verifier was given"
                 )
+    # One verdict in a round: the record tool refuses a second, so two verify stages of
+    # one round can carry at most one verdict between them.
+    judged = [repr(entry.get("round")) for entry in dicts(data, "verify")]
+    if len(judged) != len(set(judged)):
+        problems.append("two verdicts were recorded in one round")
     # One verdict for one verify stage, one decision for one approve stage, and at most
     # one return in a round: the record tool writes no more.
     for key, stage_name in (("verify", "verify"), ("decisions", "approve")):
