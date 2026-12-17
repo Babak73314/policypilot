@@ -3347,3 +3347,225 @@ def test_r08_9_publishing_sends_the_branch_and_no_tag(factory: Factory) -> None:
     assert git(factory.origin, "for-each-ref", "--format=%(refname)") == "\n".join(
         sorted(["refs/heads/main", f"refs/heads/factory/{factory.run}"])
     )
+
+
+NOTE_TROUBLE = """
+import os
+
+_unlink, _open = os.unlink, os.open
+_NAME = "poll-requested.json"
+
+
+def _ours(path):
+    return os.path.basename(os.fspath(path)) == _NAME
+
+
+def unlink(path, *args, **kwargs):
+    if _ours(path):
+        raise PermissionError(13, "Permission denied", os.fspath(path))
+    return _unlink(path, *args, **kwargs)
+
+
+def open_(path, flags, *args, **kwargs):
+    if os.environ.get("NOTE_NOT_WRITABLE") and _ours(path) and flags & (os.O_WRONLY | os.O_RDWR):
+        raise PermissionError(13, "Permission denied", os.fspath(path))
+    return _open(path, flags, *args, **kwargs)
+
+
+os.unlink, os.open = unlink, open_
+"""
+
+
+def note_cannot_be_removed(factory: Factory, *, nor_written: bool = False) -> None:
+    """Make the next tool commands fail to remove the note of the poll (and, with
+    `nor_written`, to write it), as a folder without write permission would; tests run
+    as root, where permissions stop nothing, so the failure is put in place in Python."""
+    folder = factory.tmp / "note-trouble"
+    folder.mkdir(exist_ok=True)
+    (folder / "sitecustomize.py").write_text(NOTE_TROUBLE)
+    factory.env["PYTHONPATH"] = str(folder)
+    if nor_written:
+        factory.env["NOTE_NOT_WRITABLE"] = "1"
+
+
+def note_trouble_over(factory: Factory) -> None:
+    factory.env.pop("PYTHONPATH", None)
+    factory.env.pop("NOTE_NOT_WRITABLE", None)
+
+
+@pytest.mark.parametrize(
+    ("nor_written", "refusal"),
+    [(False, "stop file"), (True, "stop file"), (False, "no policy")],
+)
+def test_r08_2_a_note_that_cannot_be_removed_still_ends_the_earlier_green(
+    factory: Factory, nor_written: bool, refusal: str
+) -> None:
+    """The review's case: the earlier note could not be removed (a folder without write
+    permission) and the stop file, or a missing policy, refused the command before the
+    record said anything; the earlier green poll carried a merge afterwards."""
+    factory.up_to_the_decision()
+    factory.tool("begin", "approve")
+    factory.agent_stops("approver", factory.agent_starts("approver"), MERGE)
+    note = note_of_the_poll(factory)
+    before = note.read_text()
+    note_cannot_be_removed(factory, nor_written=nor_written)
+    policy = factory.tree / "factory/policy.yaml"
+    kept = policy.read_text()
+    if refusal == "stop file":
+        (factory.tree / "factory/STOP").write_text("")
+        factory.tool("checks", "--wait", "0", expect=3)
+        (factory.tree / "factory/STOP").unlink()
+    else:
+        policy.unlink()
+        factory.tool("checks", "--wait", "0", expect=1)
+        policy.write_text(kept)
+    note_trouble_over(factory)
+    assert note.exists()
+    if nor_written:
+        assert note.read_text() == before
+        assert factory.record()["checks"][-1]["error"].startswith("being read")  # type: ignore[index]
+    else:
+        assert note.read_text() != before
+    factory.tool("end", "approve")
+    out = factory.tool("record-decision", expect=1)
+    assert "not the one asked for last" in out or "the evidence changed" in out, out
+    assert factory.record()["decisions"] == []
+
+
+def test_r08_2_a_leftover_of_an_interrupted_note_is_cleared_by_the_next_poll(
+    factory: Factory,
+) -> None:
+    """The review's case: a partial file left by an interrupted note kept the approver
+    from starting even after a later poll was all green."""
+    factory.up_to_the_decision()
+    leftover = factory.tree / "factory/.work/.poll-requested.json.0123456789abcdef.partial"
+    leftover.write_text("{")
+    assert "not the one asked for last" in factory.tool("begin", "approve", expect=1)
+    assert "all green" in factory.tool("checks", "--wait", "0")
+    assert not leftover.exists()
+    factory.tool("begin", "approve")
+
+
+def builder_stage(factory: Factory) -> dict[str, object]:
+    return [s for s in factory.record()["stages"] if s["stage"] == "build"][-1]  # type: ignore[union-attr,index,return-value]
+
+
+def test_r08_3_a_model_a_resumed_builder_reports_after_its_stage_counts(
+    factory: Factory,
+) -> None:
+    """The review's case: the builder reported one model, was started again, the build
+    ended, and its stop then reported the verifier's model; the run was accepted with
+    independence recorded as 'different'."""
+    factory.models = {"builder": "model-a", "verifier": "shared"}
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.work()
+    factory.agent_stops("builder", agent)
+    factory.hook("SubagentStart", "builder", agent)
+    factory.tool("end", "build")
+    assert builder_stage(factory)["models_reported"] == ["model-a"]
+    factory.models["builder"] = "shared"
+    factory.agent_stops("builder", agent)
+    factory.tool("gates")
+    build = builder_stage(factory)
+    assert build["models_reported"] == ["model-a", "shared"]
+    assert build["models_late"] == ["shared"]
+    factory.verify()
+    factory.publish()
+    assert "decision recorded: escalate" in factory.decide()
+
+
+def test_r08_3_a_model_reported_after_the_decision_withdraws_the_acceptance(
+    factory: Factory,
+) -> None:
+    """The same, with the late stop after the merge was recorded: `finish` sees it."""
+    factory.models = {"builder": "model-a", "verifier": "shared"}
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.work()
+    factory.agent_stops("builder", agent)
+    factory.tool("end", "build")
+    factory.tool("gates")
+    factory.verify()
+    factory.publish()
+    assert "decision recorded: merge" in factory.decide()
+    factory.hook("SubagentStart", "builder", agent)
+    factory.models["builder"] = "shared"
+    factory.agent_stops("builder", agent)
+    out = factory.tool("finish")
+    assert "closed: escalated" in out
+    escalation = factory.record()["decisions"][-1]  # type: ignore[index]
+    assert any("model" in reason for reason in escalation["changed_by_rule"])  # type: ignore[index]
+
+
+def test_r08_4_a_decision_file_linked_to_the_approvers_input_is_not_written_through(
+    factory: Factory,
+) -> None:
+    """The review's case: decision.md made a hard link to decision-input.md after the
+    approver's stage; appending the decision changed the input after it was checked."""
+    factory.up_to_the_decision()
+    factory.tool("begin", "approve")
+    factory.agent_stops("approver", factory.agent_starts("approver"), MERGE)
+    factory.tool("end", "approve")
+    given = factory.tree / f"factory/.work/{factory.run}/decision-input.md"
+    before = given.read_bytes()
+    decision = factory.folder / "decision.md"
+    os.link(given, decision)
+    out = factory.tool("record-decision", expect=1)
+    assert "decision.md is not an ordinary file of its own" in out
+    assert given.read_bytes() == before
+    assert factory.record()["decisions"] == []
+    decision.unlink()
+    assert "decision recorded: merge" in factory.tool("record-decision")
+    assert given.read_bytes() == before
+
+
+@pytest.mark.parametrize("link", ["hard link to the diff", "link to the spec"])
+def test_r08_4_a_verification_file_linked_to_an_input_is_not_written_through(
+    factory: Factory, link: str
+) -> None:
+    """The review's cases: verify.md as a hard link to the round's diff, or as a link
+    to spec.md; the verdict was appended to the verifier's own input."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.stage("verify", PASS)
+    verify = factory.folder / "verify.md"
+    if link == "hard link to the diff":
+        target = factory.tree / f"factory/.work/{factory.run}/round-1.diff"
+        os.link(target, verify)
+    else:
+        target = factory.folder / "spec.md"
+        verify.symlink_to("spec.md")
+    before = target.read_bytes()
+    out = factory.tool("record-verify", expect=1)
+    assert "verify.md is not an ordinary file of its own" in out
+    assert target.read_bytes() == before
+    assert factory.record().get("verify", []) == []
+    verify.unlink()
+    assert "pass" in factory.tool("record-verify")
+    assert target.read_bytes() == before
+
+
+def test_r08_15_the_approver_is_shown_what_its_proposal_is_bound_to(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    factory.tool("begin", "approve")
+    shown = (factory.tree / f"factory/.work/{factory.run}/decision-input.md").read_text()
+    data = factory.record()
+    checks = data["checks"][-1]  # type: ignore[index]
+    for value in (
+        "owner/name",
+        "#7",
+        "https://github.com/owner/name/pull/7",
+        data["published"]["head"],  # type: ignore[index]
+        data["base_commit"],
+        checks["impl"],  # type: ignore[index]
+        checks["poll"],  # type: ignore[index]
+        data["gates"][-1]["head_commit"],  # type: ignore[index]
+    ):
+        assert str(value) in shown, value

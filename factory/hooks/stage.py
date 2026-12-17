@@ -144,6 +144,13 @@ def record(event: dict[str, object]) -> None:
     in_stage = active.get("stage") == state.ROLES[role] and isinstance(active.get("stage_id"), str)
     stage_id = active.get("stage_id") if in_stage else None
     entry.update({"role": role, "agent_id": shown, "round": active.get("round")})
+    # Every stage the agent started or stopped in, kept across restarts: a model it
+    # reports later, even after its stage ended, is still a model of that stage.
+    known = entry.get("stage_ids")
+    entry["stage_ids"] = sorted(
+        {item for item in (known if isinstance(known, list) else []) if isinstance(item, str)}
+        | ({stage_id} if isinstance(stage_id, str) else set())
+    )
     if event.get("hook_event_name") == "SubagentStart":
         # An agent started again (resumed) is not a fresh result of a stage: what it
         # left before is dropped, and the count of starts shows it. The models it

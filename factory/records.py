@@ -32,11 +32,14 @@ What a recorded `merge` rests on is tied together:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import itertools
 import json
+import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -243,6 +246,8 @@ def opened() -> tuple[dict[str, object], Policy, str, int, dict[str, object]]:
     data = load(rules, run)
     if data.get("outcome") is not None:
         fail(f"run {run} already has its outcome ({data['outcome']}); 'finish' closes it")
+    if late_models(run, data):
+        save(rules, run, data)
     recorded = latest(data, "decisions", round_number)
     if recorded is not None and recorded.get("recorded") == "return":
         # The record says the round was returned, the marker was not moved on: the
@@ -344,6 +349,28 @@ def sha256_of(path: Path) -> str | None:
     if path.is_symlink() or not path.is_file():
         return None
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def append_record(path: Path, header: str, addition: str) -> None:
+    """Add `addition` to a record file (verify.md, decision.md), starting it with
+    `header`. The file is read only when it is an ordinary file with one name, and the
+    new text replaces it as a whole: nothing is written through a link or a hard link
+    into another file, such as one of the inputs the record was checked against."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        existing = header
+    else:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            fail(
+                f"{path.name} is not an ordinary file of its own (a link or a hard link); "
+                f"nothing is recorded. Restore it (git checkout HEAD -- {path.name}) or "
+                "remove it if it was never committed, and run this again."
+            )
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(descriptor, encoding="utf-8") as handle:
+            existing = handle.read()
+    state.write_atomically(path, existing + addition)
 
 
 def write_work(run: str, name: str, text: str) -> Path:
@@ -641,6 +668,57 @@ def hook_records(run: str, stage_id: str) -> list[dict[str, object]]:
         if isinstance(entry, dict) and stage_id in (entry.get("stage_id"), entry.get("stopped_in")):
             found.append(entry)
     return found
+
+
+def models_of(entries_: Sequence[dict[str, object]]) -> set[str]:
+    """Every model the given hook records name, whatever became of their agents."""
+    lists = [field(entry.get("usage"), "models") for entry in entries_]
+    lists += [entry.get("models_seen") for entry in entries_]
+    return {
+        model
+        for names in lists
+        if isinstance(names, list)
+        for model in names
+        if isinstance(model, str) and model
+    }
+
+
+def late_models(run: str, data: dict[str, object]) -> bool:
+    """Add to each ended stage the models its agents reported after it ended: an agent
+    started again inside the stage can stop after the stage was recorded. Independence
+    of builder and verifier is then judged on every model known. Returns whether the
+    record changed."""
+    changed = False
+    folder = state.run_work(run) / "agents"
+    agents: list[dict[str, object]] = []
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(entry, dict):
+            agents.append(entry)
+    for stage in dicts(data, "stages"):
+        stage_id = stage.get("stage_id")
+        if not isinstance(stage_id, str):
+            continue
+        took_part = [
+            entry
+            for entry in agents
+            if stage_id in (entry.get("stage_id"), entry.get("stopped_in"))
+            or (isinstance(entry.get("stage_ids"), list) and stage_id in entry["stage_ids"])  # type: ignore[operator]
+        ]
+        reported = stage.get("models_reported")
+        known = {m for m in reported if isinstance(m, str)} if isinstance(reported, list) else set()
+        if late := sorted(models_of(took_part) - known):
+            stage["models_reported"] = sorted(known | set(late))
+            earlier = stage.get("models_late")
+            stage["models_late"] = sorted(
+                set(earlier if isinstance(earlier, list) else []) | set(late)
+            )
+            stage.pop("models_note", None)
+            changed = True
+    return changed
 
 
 def complete(entry: dict[str, object], stage_id: str) -> bool:
@@ -1146,15 +1224,7 @@ def cmd_end(args: argparse.Namespace) -> None:
     # Every model an agent of the stage reported, in this run of it or before it was
     # started again, whether or not it stopped inside the stage and whatever its
     # counts: a model that ran is known whatever happened after.
-    lists = [field(entry.get("usage"), "models") for entry in involved]
-    lists += [entry.get("models_seen") for entry in involved]
-    models = {
-        model
-        for names in lists
-        if isinstance(names, list)
-        for model in names
-        if isinstance(model, str) and model
-    }
+    models = models_of(involved)
     if models:
         stage["models_reported"] = sorted(models)
     elif involved:
@@ -1351,22 +1421,20 @@ def cmd_record_verify(args: argparse.Namespace) -> None:
     message, source, eligible = stage_result(run, stage)
     verdict = keyword(message, "VERDICT", VERDICTS) or "unreadable"
     path = run_folder(rules, run) / "verify.md"
-    if not path.exists():
-        path.write_text(
-            f"# Verification of run {run}\n\n"
-            "The verifier's final message for each round, word for word, except that "
-            "anything shaped like a contact detail or a credential is replaced with "
-            "[removed] and a message is cut at 20,000 characters. The verifier starts "
-            "from the spec and the diff only.\n",
-            encoding="utf-8",
-        )
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(
-            f"\n## Round {round_number}: {verdict}\n\n"
-            f"Recorded at {state.now()}; {source}.\n\n"
-            + public.redact(message.strip())[:_MAX_MESSAGE]
-            + "\n"
-        )
+    append_record(
+        path,
+        f"# Verification of run {run}\n\n"
+        "The verifier's final message for each round, word for word, except that "
+        "anything shaped like a contact detail or a credential is replaced with "
+        "[removed] and a message is cut at 20,000 characters. The verifier starts "
+        "from the spec and the diff only.\n",
+        f"\n## Round {round_number}: {verdict}\n\n"
+        f"Recorded at {state.now()}; {source}.\n\n"
+        + public.redact(message.strip())[:_MAX_MESSAGE]
+        + "\n",
+    )
+    if verifier_inputs(rules, run, round_number) != inputs:
+        fail("the files the verifier was given changed while the verdict was written")
     entries(data, "verify").append(
         {
             "round": round_number,
@@ -1781,17 +1849,59 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
     return judged
 
 
+def note_poll_in_record(poll: str) -> None:
+    """The record says that the checks are being read, written when the note of this
+    poll could be neither removed nor written over, and before the stop file, the
+    policy or anything else can refuse the command. It only takes the standing away
+    from an earlier poll, so it is written even while factory/STOP exists. When this
+    cannot be written either, nothing records the request: the earlier poll stands
+    (the limit the README names)."""
+    active = state.active_run()
+    rules = load_policy(state.ROOT)
+    run = active.get("run") if active else None
+    round_number = active.get("round") if active else None
+    if (
+        rules is None
+        or not isinstance(run, str)
+        or not RUN_ID.fullmatch(run)
+        or isinstance(round_number, bool)
+        or not isinstance(round_number, int)
+    ):
+        return
+    path = run_folder(rules, run) / RUN_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict) or data.get("outcome") is not None:
+        return
+    if not isinstance(data.setdefault("checks", []), list):
+        return
+    entries(data, "checks").append(
+        {
+            "round": round_number,
+            "at": state.now(),
+            "poll": poll,
+            "passed": False,
+            "error": "being read (the note of this request could not be written)",
+        }
+    )
+    with contextlib.suppress(OSError):
+        save(rules, run, data)
+
+
 def cmd_checks(args: argparse.Namespace) -> None:
     poll = secrets.token_hex(8)
     # Noted before the stop file, the policy or the record is read: a poll refused for
-    # any reason leaves no earlier poll that counts. If the note cannot be written, the
-    # earlier one is gone first, and the record below still says the checks are being
-    # read; if neither can be written, nothing at all can, and nothing is recorded.
+    # any reason leaves no earlier poll that counts. The note is written over where it
+    # cannot be replaced; where it can be neither, the record says so before anything
+    # can refuse; if that cannot be written either, nothing records the request.
     noted: OSError | None = None
     try:
         state.request_poll(poll)
     except OSError as error:
         noted = error
+        note_poll_in_record(poll)
     active, rules, run, round_number, data = opened()
     # Before anything can refuse, the latest entry of the round says that the checks are
     # being read: whatever stops this command, an earlier green poll does not stand in
@@ -1899,11 +2009,25 @@ def write_decision_input(
     gates, verify = latest(data, "gates", round_number), latest(data, "verify", round_number)
     checks = latest(data, "checks", round_number)
     impl = implementation(rules, run)
+    pull = data.get("pull_request")
     lines = [
         f"# Inputs for the decision on run {run}, round {round_number}",
         "",
         f"- Returns used: {data.get('returns')} of {rules.max_returns}",
         f"- Verifier's verdict: {verify.get('verdict') if verify else 'none recorded'}",
+        "",
+        "## What this decision is about",
+        "",
+        "Your proposal counts for exactly these; if any of them changes, it is void.",
+        "",
+        f"- Repository: {data.get('repository')}",
+        f"- Pull request: #{field(pull, 'number')} ({field(pull, 'url')})",
+        f"- Published commit: {field(data.get('published'), 'head')}",
+        f"- Base commit of the run: {data.get('base_commit')}",
+        f"- Implementation digest: {impl}",
+        f"- Commit the gates judged: {field(gates, 'head_commit')}",
+        f"- Poll of the checks: {field(checks, 'poll')}, read for commit "
+        f"{field(checks, 'head_commit')}",
         "",
         "## Gates (local run)",
         "",
@@ -1947,16 +2071,13 @@ def write_decision_input(
 def append_decision(
     rules: Policy, run: str, round_number: object, recorded: str, body: Sequence[str]
 ) -> None:
-    path = run_folder(rules, run) / "decision.md"
-    if not path.exists():
-        path.write_text(
-            f"# Decision on run {run}\n\n"
-            "What the approver proposed and what the record tool recorded after holding the "
-            "proposal to its rules. `merge` means accepted for merging: a person merges.\n",
-            encoding="utf-8",
-        )
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(f"\n## Round {round_number}: {recorded}\n\n" + "\n".join(body) + "\n")
+    append_record(
+        run_folder(rules, run) / "decision.md",
+        f"# Decision on run {run}\n\n"
+        "What the approver proposed and what the record tool recorded after holding the "
+        "proposal to its rules. `merge` means accepted for merging: a person merges.\n",
+        f"\n## Round {round_number}: {recorded}\n\n" + "\n".join(body) + "\n",
+    )
 
 
 def cmd_record_decision(args: argparse.Namespace) -> None:
@@ -2007,6 +2128,8 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
     body += [f"- Changed by rule: {blocker}" for blocker in blockers]
     body += ["", "### The approver's message", "", public.redact(message.strip())[:_MAX_MESSAGE]]
     append_decision(rules, run, round_number, recorded, body)
+    if approver_inputs(rules, run) != inputs:
+        fail("the files the approver was given changed while the decision was written")
     entries(data, "decisions").append(
         {
             "round": round_number,
@@ -2136,6 +2259,10 @@ def close(*, stopped: bool) -> None:
         fail("the marker of the active run cannot be read; 'abort' removes it")
     rules, run = policy(), str(active["run"])
     data = load(rules, run)
+    if not stopped and late_models(run, data):
+        # A model reported after its stage ended counts before the acceptance is held
+        # up again below.
+        save(rules, run, data)
     branch = str(data.get("branch"))
     decisions = dicts(data, "decisions")
     if not stopped:

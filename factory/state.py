@@ -7,10 +7,13 @@ the verifier, and the records the subagent hooks write.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fcntl
 import json
 import os
 import secrets
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
@@ -142,16 +145,42 @@ POLL_REQUESTED = WORK / "poll-requested.json"
 def request_poll(poll: str) -> None:
     """Note a new poll of the checks, before the policy, the stop file or the marker of
     the active run is read: whatever stops the command after this, no earlier poll
-    stands in for this one. The earlier note is removed first, so that a note that
-    cannot be written leaves none (and a decision then needs a new poll). The note
-    names the run the marker names, or none when the marker cannot be read."""
-    POLL_REQUESTED.unlink(missing_ok=True)
+    stands in for this one. The note names the run the marker names, or none when the
+    marker cannot be read.
+
+    The earlier note is removed first and the new one written as a whole. Where the
+    folder cannot be changed, the earlier note is written over where it stands (only if
+    it is an ordinary file with one name; never through a link), so that it no longer
+    names an earlier poll. If neither works, this raises, and the caller records the
+    request in the run's record instead. Leftovers of an interrupted note are removed
+    afterwards; while one remains, no poll counts."""
     active = active_run()
     run = active.get("run") if active else None
-    write_atomically(
-        POLL_REQUESTED,
-        json.dumps({"poll": poll, "run": run if isinstance(run, str) else None}) + "\n",
-    )
+    text = json.dumps({"poll": poll, "run": run if isinstance(run, str) else None}) + "\n"
+    try:
+        POLL_REQUESTED.unlink(missing_ok=True)
+    except OSError:
+        _write_over(POLL_REQUESTED, text)
+    else:
+        write_atomically(POLL_REQUESTED, text)
+    for partial in WORK.glob(f".{POLL_REQUESTED.name}.*.partial"):
+        with contextlib.suppress(OSError):
+            partial.unlink()
+
+
+def _write_over(path: Path, text: str) -> None:
+    """Write `text` over an ordinary file with a single name, in place."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(errno.EPERM, f"{path.name} is not an ordinary file of its own")
+        os.ftruncate(descriptor, 0)
+        data = text.encode("utf-8")
+        while data:
+            data = data[os.write(descriptor, data) :]
+    finally:
+        os.close(descriptor)
 
 
 def last_requested_poll() -> dict[str, object] | None:
