@@ -631,6 +631,45 @@ def test_f09_a_new_version_recorded_at_the_end_is_accepted() -> None:
     assert gate(base, snapshot({"P": QUOTE}, history=history_of(A, B))).status == "pass"
 
 
+def give_kestrel_a_new_version(tree: Path) -> None:
+    """What the declared fixture does to the catalog, built from what the files hold
+    rather than applied as a diff at fixed lines: version 2026.2 of Kestrel Term Life 20
+    with one rate raised, and its entry appended to the history, wherever the history
+    ends. A legitimate entry added to the history later does not disturb it (review 08,
+    finding 17)."""
+    products = tree / "data/seed/products.yaml"
+    text = products.read_text(encoding="utf-8")
+    start = text.index("  - code: KESTREL-TERM-20\n")
+    before, rest = text[:start], text[start:]
+    for old, new in (
+        (
+            'version: "2026.1"\n      effective_from: "2026-01-01"',
+            'version: "2026.2"\n      effective_from: "2027-01-01"',
+        ),
+        ('"40-49": {non_smoker: "0.140"', '"40-49": {non_smoker: "0.150"'),
+    ):
+        assert old in rest, old
+        rest = rest.replace(old, new, 1)
+    products.write_text(before + rest, encoding="utf-8")
+    append_history(tree, "KESTREL-TERM-20")
+
+
+def append_history(tree: Path, code: str) -> None:
+    """Append the entry of the table `code` is priced with now to the history."""
+    taken = take_snapshot(tree, sys.executable)
+    product = taken["products"][code]  # type: ignore[index]
+    path = tree / price.HISTORY_FILE
+    history = json.loads(path.read_text(encoding="utf-8"))
+    history["tables"].append(
+        {
+            "product": code,
+            "version": product["rate_table_version"],
+            "sha256": product["rate_table_sha256"],
+        }
+    )
+    path.write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
+
+
 def current_tables_are_recorded(taken: dict[str, object]) -> list[tuple[str, str, str]]:
     """Every table the catalog prices now has exactly its entry in the history; the
     history may hold older entries besides. Returns the history's entries."""
@@ -649,12 +688,12 @@ def current_tables_are_recorded(taken: dict[str, object]) -> list[tuple[str, str
 def test_f09_the_committed_history_holds_every_table_of_the_real_catalog(
     tree: Path, declared: bool
 ) -> None:
-    """The whole check, on the catalog as committed and after the declared fixture
-    gives a table a new version. Review 07 found that this test compared the number of
-    history entries with the number of products, which the first legitimate new
+    """The whole check, on the catalog as committed and after a table gets a new version
+    (as the declared fixture does). Review 07 found that this test compared the number
+    of history entries with the number of products, which the first legitimate new
     version breaks: the history keeps the older entry as well."""
     if declared:
-        git(tree, "apply", "--exclude=factory/runs/*", str(FIXTURES / "declared-price-change.diff"))
+        give_kestrel_a_new_version(tree)
     taken = take_snapshot(tree, sys.executable)
     assert price.history_problems(taken, taken) == []
     entries = current_tables_are_recorded(taken)
@@ -666,7 +705,7 @@ def test_r06_13_the_catalog_check_holds_after_a_declared_new_version(tree: Path)
     """The review's case: after the declared fixture the history keeps the old version
     as well (14 entries for 13 products), which is right, and the check said it was not."""
     first = take_snapshot(tree, sys.executable)
-    git(tree, "apply", "--exclude=factory/runs/*", str(FIXTURES / "declared-price-change.diff"))
+    give_kestrel_a_new_version(tree)
     second = take_snapshot(tree, sys.executable)
     assert price.history_problems(first, second) == []
     before = current_tables_are_recorded(first)
@@ -682,7 +721,7 @@ def test_f09_on_the_real_catalog_a_version_cannot_come_back_with_other_contents(
     """Version 2026.1 of Kestrel Term Life 20, then 2026.2 (the declared fixture), then
     2026.1 again with 2026.2's rate: the history refuses it, with the label."""
     first = take_snapshot(tree, sys.executable)
-    git(tree, "apply", "--exclude=factory/runs/*", str(FIXTURES / "declared-price-change.diff"))
+    give_kestrel_a_new_version(tree)
     second = take_snapshot(tree, sys.executable)
     assert gate(first, second, declared=True, approved=True).status == "pass"
     products = "data/seed/products.yaml"
@@ -750,3 +789,24 @@ def test_f11_codes_that_share_a_prefix_are_told_apart(changed: str) -> None:
     result = gate(base, head, declared=True, approved=True)
     assert result.status == "fail"
     assert result.data["unversioned"] == [changed]
+
+
+def test_r08_17_the_catalog_tests_hold_after_another_legitimate_version(tree: Path) -> None:
+    """Review 08, finding 17: a new version of another table, with its entry appended to
+    the history, made the catalog test fail while applying the declared fixture, whose
+    history hunk expects the history to end where it ends today."""
+    products = tree / "data/seed/products.yaml"
+    text = products.read_text(encoding="utf-8")
+    start = text.index("  - code: EVERGREEN-AUTO-COMPREHENSIVE\n")
+    rest = text[start:].replace('version: "2026.1"', 'version: "2026.2"', 1)
+    products.write_text(text[:start] + rest, encoding="utf-8")
+    append_history(tree, "EVERGREEN-AUTO-COMPREHENSIVE")
+    first = take_snapshot(tree, sys.executable)
+    assert price.history_problems(first, first) == []
+    give_kestrel_a_new_version(tree)
+    second = take_snapshot(tree, sys.executable)
+    assert price.history_problems(first, second) == []
+    before = current_tables_are_recorded(first)
+    after = current_tables_are_recorded(second)
+    assert set(before) < set(after)
+    assert len(after) == len(before) + 1
