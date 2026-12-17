@@ -792,6 +792,19 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
             "attribute such as eol, text or a filter applies to it); nothing is committed. "
             "Record files are kept byte for byte."
         )
+    if (
+        frozen(data)
+        and not (closing and data.get("outcome") != "accepted")
+        and (problems := contract_problems(rules, run, data))
+    ):
+        # The history check above reads commits only; the spec checked before the build
+        # must also be the one in HEAD, in the index and in the working tree.
+        git("reset", "--quiet", "--", folder)
+        fail(
+            "the run's contract does not hold ("
+            + "; ".join(problems)
+            + "); nothing is committed. Record 'escalate stage-failed'."
+        )
     if not staged:
         return
     message = (
@@ -1431,10 +1444,15 @@ def cmd_begin(args: argparse.Namespace) -> None:
             fail("commit the spec first ('commit')")
         if not isinstance(data.get("contract"), dict):
             # From here on the intent and the spec are the contract: fixed before the
-            # builder is handed its prompt, not when its stage ends.
-            if problems := contract_problems(rules, run, data):
+            # builder is handed its prompt, not when its stage ends. It is checked as
+            # if already fixed at HEAD, so the spec in HEAD, in the index and in the
+            # working tree must be the one 'check-spec' accepted: an index flag that
+            # hides a difference from 'git status' does not hide it here.
+            head = git("rev-parse", "HEAD")
+            probe = {**data, "contract": {"commit": head}}
+            if problems := contract_problems(rules, run, probe):
                 fail("the contract cannot be fixed: " + "; ".join(problems))
-            data["contract"] = {"commit": git("rev-parse", "HEAD"), "at": state.now()}
+            data["contract"] = {"commit": head, "at": state.now()}
             save(rules, run, data)
     elif stage == "verify":
         gates = latest(data, "gates", round_number)

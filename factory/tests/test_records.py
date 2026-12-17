@@ -6046,3 +6046,50 @@ def test_r11_9_validate_refuses_chronology_and_poll_contradictions(factory: Fact
     record.write_text(good)
     assert "well-formed" in factory.tool("validate")
     assert missed == []
+
+
+@pytest.mark.parametrize("flag", ["assume-unchanged", "skip-worktree"])
+def test_r11_13_the_contract_is_fixed_only_on_the_spec_that_was_checked(
+    factory: Factory, flag: str
+) -> None:
+    """Review 11, finding 13: with an index flag hiding a changed working spec from 'git
+    status', 'check-spec' accepted the changed bytes and 'begin build' fixed the contract
+    at a commit whose spec was another; a later record commit kept that contradiction.
+    'begin build' now checks the spec in HEAD, in the index and in the working tree
+    against the one checked, and so does every record commit after it."""
+    factory.start()
+    factory.spec()
+    path = f"factory/runs/{factory.run}/spec.md"
+    spec = factory.folder / "spec.md"
+    committed = spec.read_text()
+    git(factory.tree, "update-index", f"--{flag}", "--", path)
+    spec.write_text(committed + "\nOne more line.\n")
+    factory.tool("check-spec")
+    out = factory.tool("begin", "build", expect=1)
+    assert "the contract cannot be fixed" in out, out
+    assert "spec.md in the HEAD is not the spec checked before the build" in out, out
+    assert "contract" not in factory.record()
+    # Put right, the build begins.
+    git(factory.tree, "update-index", f"--no-{flag}", "--", path)
+    spec.write_text(committed)
+    factory.tool("check-spec")
+    factory.build()
+    factory.tool("gates")
+    tip = git(factory.tree, "rev-parse", "HEAD")
+    # After the contract is fixed, a record commit refuses a record whose checked spec
+    # is not the spec of HEAD, the index and the working tree (the state the review
+    # reached), and a spec that the flag hides.
+    record = factory.folder / "run.json"
+    kept = record.read_text()
+    digest = factory.record()["spec"]["sha256"]  # type: ignore[index]
+    record.write_text(kept.replace(str(digest), "0" * 64))
+    out = factory.tool("commit", "a record commit", expect=1)
+    assert "the run's contract does not hold" in out, out
+    assert "spec.md in the HEAD is not the spec checked before the build" in out, out
+    assert git(factory.tree, "rev-parse", "HEAD") == tip
+    record.write_text(kept)
+    git(factory.tree, "update-index", f"--{flag}", "--", path)
+    spec.write_text(committed + "\nOne more line.\n")
+    out = factory.tool("commit", "a record commit", expect=1)
+    assert "nothing is committed" in out, out
+    assert git(factory.tree, "rev-parse", "HEAD") == tip
