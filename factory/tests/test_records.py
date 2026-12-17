@@ -4103,3 +4103,117 @@ def test_r09_10_text_the_tool_did_not_write_is_not_carried_into_a_record(
         out = factory.tool("record-decision", expect=1)
     assert f"{name} is not what the tool last wrote into it (it should not exist yet)" in out
     assert early.read_text() == "Something no agent said.\n"
+
+
+def test_r09_2_a_builder_still_running_holds_up_the_merge(factory: Factory) -> None:
+    """Review 09, finding 2: a builder that reported model A was resumed before the build
+    ended; its stop, reporting the verifier's model, came while 'finish' ran, after the
+    last reconciliation, and the run closed accepted. A merge no longer stands while an
+    agent of a build or verify stage has been started or resumed and has not stopped:
+    the decision is escalated, whenever the stop arrives."""
+    factory.models = {"builder": "model-a", "verifier": "shared"}
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.work()
+    factory.agent_stops("builder", agent)
+    factory.hook("SubagentStart", "builder", agent)
+    factory.tool("end", "build")
+    assert builder_stage(factory)["agents_running"] == 1
+    factory.tool("gates")
+    factory.verify()
+    factory.publish()
+    assert "decision recorded: escalate" in factory.decide()
+    assert "has not stopped" in (factory.folder / "decision.md").read_text()
+    factory.models["builder"] = "shared"
+    factory.agent_stops("builder", agent)
+    assert "closed: escalated" in factory.tool("finish")
+    assert "well-formed" in factory.tool("validate")
+
+
+def test_r09_2_a_resumed_builder_that_stopped_again_holds_up_nothing(factory: Factory) -> None:
+    """The control: the resumed builder stops on a model of its own before the decision;
+    nothing runs any more, and the merge stands."""
+    factory.models = {"builder": "model-a", "verifier": "model-b"}
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.work()
+    factory.agent_stops("builder", agent)
+    factory.hook("SubagentStart", "builder", agent)
+    factory.tool("end", "build")
+    factory.agent_stops("builder", agent)
+    factory.tool("gates")
+    assert builder_stage(factory)["agents_running"] == 0
+    factory.verify()
+    factory.publish()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+
+
+def refuse_pushes(factory: Factory, refused: bool) -> None:
+    """A receiving repository that refuses every push, or accepts them again."""
+    hook = factory.origin / "hooks/pre-receive"
+    if refused:
+        hook.write_text("#!/bin/sh\necho 'refused for this test' >&2\nexit 1\n")
+        hook.chmod(0o755)
+    else:
+        hook.unlink()
+
+
+@pytest.mark.parametrize("closing", ["abort", "escalate and finish"])
+def test_r09_3_closing_never_publishes_a_branch_whose_publication_failed(
+    factory: Factory, closing: str
+) -> None:
+    """Review 09, finding 3: the first push was refused, so 'publish' failed and origin
+    had no branch, but the record already named the publication; once origin accepted
+    pushes again, 'abort' pushed the verified work and the record for the first time."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.github()
+    refuse_pushes(factory, True)
+    factory.tool("publish", expect=1)
+    assert factory.record()["published"]["confirmed_at"] is None  # type: ignore[index]
+    refuse_pushes(factory, False)
+    if closing == "abort":
+        out = factory.tool("abort")
+    else:
+        factory.tool("escalate", "stage-failed")
+        out = factory.tool("finish")
+    assert "the final record was not pushed" in out
+    assert "its publication failed or never ran" in out
+    assert remote_tree(factory, f"factory/runs/{factory.run}/run.json") is None
+
+
+@pytest.mark.parametrize("closing", ["abort", "finish"])
+def test_r09_3_closing_does_not_bring_back_a_removed_branch(factory: Factory, closing: str) -> None:
+    """The branch was published and confirmed, then removed from origin: closing the
+    run keeps the record local instead of creating the branch again."""
+    factory.up_to_the_decision()
+    assert factory.record()["published"]["confirmed_at"]  # type: ignore[index]
+    assert "decision recorded: merge" in factory.decide()
+    subprocess.run(
+        ["git", "-C", str(factory.origin), "branch", "-D", f"factory/{factory.run}"],
+        check=True,
+        capture_output=True,
+    )
+    out = factory.tool(closing)
+    assert "the final record was not pushed" in out
+    assert remote_tree(factory, f"factory/runs/{factory.run}/run.json") is None
+
+
+def test_r09_3_an_unconfirmed_publication_carries_no_merge(factory: Factory) -> None:
+    """A merge needs a publication that origin confirmed."""
+    factory.up_to_the_decision()
+    record = factory.folder / "run.json"
+    data = factory.record()
+    data["published"]["confirmed_at"] = None  # type: ignore[index]
+    record.write_text(json.dumps(data, indent=2) + "\n")
+    factory.tool("commit", "a record commit")
+    assert "decision recorded: escalate" in factory.decide()
+    assert "was not confirmed on origin" in (factory.folder / "decision.md").read_text()

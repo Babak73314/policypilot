@@ -291,6 +291,22 @@ def merge_blockers(
         blockers.append(
             f"The verifier ran on a model a builder of this run also used ({', '.join(shared)})."
         )
+    if running := sorted(
+        {
+            f"{entry.get('stage')} of round {entry.get('round')}"
+            for entry in dicts(data, "stages")
+            if entry.get("stage") in ("build", "verify")
+            and isinstance(entry.get("round"), int)
+            and isinstance(round_number, int)
+            and int(entry["round"]) <= round_number  # type: ignore[call-overload]
+            and entry.get("agents_running") not in (None, 0)
+        }
+    ):
+        blockers.append(
+            "An agent was started or resumed and has not stopped ("
+            + ", ".join(running)
+            + "), so the models it used are not all known."
+        )
     blockers += checks_blockers(checks, required)
     number = field(field(data, "pull_request"), "number")
     if checks is not None and (not _whole(number) or checks.get("pull_request") != number):
@@ -306,6 +322,8 @@ def merge_blockers(
             "The pull request and its checks are not tied to the repository the run was bound to."
         )
     published = field(data, "published")
+    if not (isinstance(published, dict) and TIME.fullmatch(str(published.get("confirmed_at")))):
+        blockers.append("The publication of the work was not confirmed on origin.")
     head = field(checks, "head_commit")
     if checks is not None and (
         not isinstance(head, str) or not _SHA.fullmatch(head) or field(published, "head") != head

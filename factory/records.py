@@ -817,6 +817,11 @@ def late_models(run: str, data: dict[str, object]) -> bool:
             if stage_id in (entry.get("stage_id"), entry.get("stopped_in"))
             or (isinstance(entry.get("stage_ids"), list) and stage_id in entry["stage_ids"])  # type: ignore[operator]
         ]
+        if stage.get("stage") in ("build", "verify") and (
+            running := running_agents(took_part)
+        ) != stage.get("agents_running"):
+            stage["agents_running"] = running
+            changed = True
         reported = stage.get("models_reported")
         known = {m for m in reported if isinstance(m, str)} if isinstance(reported, list) else set()
         if late := sorted(models_of(took_part) - known):
@@ -828,6 +833,17 @@ def late_models(run: str, data: dict[str, object]) -> bool:
             stage.pop("models_note", None)
             changed = True
     return changed
+
+
+def running_agents(took_part: Sequence[dict[str, object]]) -> int:
+    """How many of these agents were started (or resumed) and have not stopped since: a
+    start removes the stop before it. While one runs, the models it uses are not all
+    known, and no merge stands on its stage."""
+    return sum(
+        1
+        for entry in took_part
+        if isinstance(entry.get("started_at"), str) and entry.get("ended_at") is None
+    )
 
 
 def complete(entry: dict[str, object], stage_id: str) -> bool:
@@ -949,12 +965,20 @@ def bound_repository(data: dict[str, object]) -> str:
     return slug
 
 
-def push_exact(data: dict[str, object], branch: str, commit: str) -> None:
-    """Push one commit, the one checked, to the run's branch on its one destination."""
+def push_exact(
+    data: dict[str, object], branch: str, commit: str, *, expected: str | None = None
+) -> None:
+    """Push one commit, the one checked, to the run's branch on its one destination.
+
+    With `expected`, the push happens only while the branch on origin is still at that
+    commit: a branch that moved or was removed since it was checked is neither moved
+    nor created again. (The caller has checked that `commit` descends from `expected`,
+    so the push only ever moves the branch forward.)"""
     checked_destination(data)
+    lease = [f"--force-with-lease=refs/heads/{branch}:{expected}"] if expected else []
     # Only the one ref: no tag follows it, whatever push.followTags says.
     code, _, err = git_try(
-        "push", "--quiet", "--no-follow-tags", "origin", f"{commit}:refs/heads/{branch}"
+        "push", "--quiet", "--no-follow-tags", *lease, "origin", f"{commit}:refs/heads/{branch}"
     )
     try:
         arrived = remote_head(branch)
@@ -1293,6 +1317,8 @@ def cmd_end(args: argparse.Namespace) -> None:
     involved = hook_records(run, stage_id)
     finished = [entry for entry in involved if complete(entry, stage_id)]
     stage["agents_captured"] = len(involved)
+    if args.stage in ("build", "verify"):
+        stage["agents_running"] = running_agents(involved)
     timed = [
         entry
         for entry in involved
@@ -1598,9 +1624,13 @@ def cmd_publish(args: argparse.Namespace) -> None:
         fail("nothing is published: " + "; ".join(problems))
     # Recorded before the push: closing the run later must know which commit the branch
     # on origin may hold, even if this command stops right after the push.
-    data["published"] = {"branch": branch, "head": head, "at": state.now()}
+    data["published"] = {"branch": branch, "head": head, "at": state.now(), "confirmed_at": None}
     save(rules, run, data)
     push_exact(data, branch, head)
+    # Confirmed only once origin holds the commit: a push that failed, or one that never
+    # ran, leaves a publication that closing the run does not build on.
+    data["published"] = {**data["published"], "confirmed_at": state.now()}  # type: ignore[dict-item]
+    save(rules, run, data)
     known = field(data.get("pull_request"), "number")
     if known is not None:
         found = gh_api(f"repos/{slug}/pulls/{known}")
@@ -2620,7 +2650,7 @@ def close(*, stopped: bool) -> None:
         bound_repository(data)
         kept_local = closing_push_problem(rules, run, data, on_origin)
         if not kept_local:
-            push_exact(data, branch, git("rev-parse", "HEAD"))
+            push_exact(data, branch, git("rev-parse", "HEAD"), expected=str(on_origin))
     state.clear_active()
     print(f"run {run} closed: {data['outcome']}")
     if kept_local:
@@ -2643,14 +2673,21 @@ def closing_push_problem(
     """Why the final record of a published run may not be pushed, or "".
 
     The closing push may only add the record to what the run itself last published: the
-    branch on origin must be at the commit the record says was published (or absent),
+    branch on origin must be at the commit the record says was published,
     that commit must be the verified work of the round verified last, the contract's
     history must be intact, and the commits after it may touch the record files only.
     Anything else keeps the record on this machine."""
     recorded = field(data.get("published"), "head")
     if not isinstance(recorded, str) or git_try("cat-file", "-e", f"{recorded}^{{commit}}")[0]:
         return "the record does not name a commit of this history as the one it published"
-    if on_origin not in (None, recorded):
+    if on_origin is None:
+        # Never pushed (the push failed or did not run), or removed since: the closing
+        # push neither publishes the work for the first time nor brings a branch back.
+        return (
+            "the run's branch is not on origin (its publication failed or never ran, or the "
+            "branch was removed), and closing the run does not create it"
+        )
+    if on_origin != recorded:
         return (
             f"the branch on origin is at {on_origin[:12]}, not at {recorded[:12]}, the "
             "commit the run last published"
