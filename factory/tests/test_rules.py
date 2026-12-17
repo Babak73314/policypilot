@@ -18,6 +18,9 @@ IMPL = "i" * 64
 REQUIRED = ("ci.yml/api", "factory-gates.yml/factory-gates")
 VERDICT_SHA = "e" * 64
 PROPOSAL_SHA = "f" * 64
+DIFF_SHA = "d" * 64
+VERIFY_FILE_SHA = "9" * 64
+INPUTS_SHA = "8" * 64
 PUBLISHED = "c" * 40
 REVIEWED = "a" * 40
 
@@ -28,6 +31,7 @@ def green_checks(impl: str = IMPL, **changed: object) -> dict[str, object]:
         "round": 1,
         "impl": impl,
         "passed": True,
+        "finished": True,
         "complete_list": True,
         "required": list(REQUIRED),
         "missing": [],
@@ -98,7 +102,15 @@ def evidence(
     }
     if gates is not None:
         results = gate_results() if gates == "default" else gates
-        data["gates"] = [{"round": 1, "impl": gates_impl, "passed": True, "gates": results}]
+        data["gates"] = [
+            {
+                "round": 1,
+                "impl": gates_impl,
+                "passed": True,
+                "gates": results,
+                "diff_sha256": DIFF_SHA,
+            }
+        ]
     if verdict is not None:
         data["verify"] = [
             {
@@ -108,6 +120,8 @@ def evidence(
                 "eligible": eligible,
                 "stage_id": "verify-1-0000",
                 "result_sha256": VERDICT_SHA,
+                "diff_sha256": DIFF_SHA,
+                "file_sha256": VERIFY_FILE_SHA,
             }
         ]
     if checks_passed is True:
@@ -608,6 +622,8 @@ def stage(name: str, round_number: int = 1) -> dict[str, object]:
     if name in ("verify", "approve"):
         entry["result"] = rules.CAPTURED
         entry["result_sha256"] = VERDICT_SHA if name == "verify" else PROPOSAL_SHA
+    if name == "approve":
+        entry["inputs_sha256"] = INPUTS_SHA
     return entry
 
 
@@ -621,6 +637,7 @@ MERGE = {
     "head_commit": REVIEWED,
     "model_independence": "not established",
     "impl": IMPL,
+    "inputs_sha256": INPUTS_SHA,
 }
 
 
@@ -889,9 +906,29 @@ def two_rounds() -> dict[str, object]:
             id="one of several builder models",
         ),
         pytest.param(
-            {("build", 1): ["model-a"], ("build", 2): ["model-b"], ("verify", 2): ["model-c"]},
+            {
+                ("build", 1): ["model-a"],
+                ("build", 2): ["model-b"],
+                ("verify", 1): ["model-d"],
+                ("verify", 2): ["model-c"],
+            },
             ("different", []),
             id="every side reported, none shared",
+        ),
+        pytest.param(
+            {("build", 1): ["model-a"], ("build", 2): ["model-b"], ("verify", 2): ["model-c"]},
+            ("not established", []),
+            id="an earlier verifier reported no model",
+        ),
+        pytest.param(
+            {
+                ("build", 1): ["model-a"],
+                ("build", 2): ["model-b"],
+                ("verify", 1): ["model-a"],
+                ("verify", 2): ["model-c"],
+            },
+            ("conflict", ["model-a"]),
+            id="review 06: an earlier verifier shared its builder's model",
         ),
         pytest.param(
             {("build", 1): ["model-a"], ("verify", 2): ["model-c"]},
@@ -953,6 +990,7 @@ def test_f07_an_accepted_second_round_rests_on_both_builders() -> None:
             ("verify", 2): ["model-c"],
         },
     )
+    data["decisions"][-1]["model_independence"] = "different"  # type: ignore[index]
     assert validate_run(data) == []
     with_models(data, {("verify", 2): ["model-a"]})
     assert any("a builder of this run also used (model-a)" in p for p in validate_run(data))
@@ -1116,3 +1154,108 @@ def test_f12_the_evidence_digest_covers_each_input() -> None:
     changed = evidence()
     changed["pull_request"] = {"number": 8, "url": None}
     assert rules.evidence_digest(changed, 1, IMPL) != base
+
+
+# --------------------------------------------------- review 06: contradictions validate finds
+
+
+def event_of(workflow: str) -> str:
+    return "pull_request_target" if workflow == "factory-anchor.yml" else "pull_request"
+
+
+def contradict(data: dict[str, object], change: str) -> None:
+    last = rules.dicts(data, "decisions")[-1]
+    if change == "risk":
+        data["risk"] = "high"
+    elif change == "price change":
+        data["spec"]["price_change"] = True  # type: ignore[index]
+    elif change == "models":
+        with_models(data, {("build", 1): ["model-a"], ("verify", 1): ["model-b"]})
+        last["model_independence"] = "different"
+        bind_evidence(data)
+        assert validate_run(data) == []
+        with_models(data, {("build", 1): None})
+    elif change == "later build":
+        data["stages"].append(stage("build", 2))  # type: ignore[union-attr]
+        data["rounds"] = 2
+    elif change == "unfinished poll":
+        rules.dicts(data, "checks")[-1]["finished"] = False
+    elif change == "diff":
+        rules.dicts(data, "verify")[-1]["diff_sha256"] = "1" * 64
+    elif change == "inputs":
+        last["inputs_sha256"] = "2" * 64
+    elif change == "event":
+        result = rules.dicts(rules.dicts(data, "checks")[-1], "results")[0]
+        result["event"] = "pull_request_target"
+    bind_evidence(data)
+    for entry in rules.dicts(data, "decisions"):
+        entry["evidence_sha256"] = rules.evidence_digest(data, 1, IMPL)
+    for entry in rules.dicts(data, "stages"):
+        if entry.get("stage") == "approve":
+            entry["evidence_sha256"] = rules.evidence_digest(data, 1, IMPL)
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        ("risk", "records a risk other than low"),
+        ("price change", "a build began on a spec that needs a person"),
+        ("models", "do not give the independence the decision recorded"),
+        ("later build", "the accepted round is not the run's last round"),
+        ("unfinished poll", "a poll of the checks that did not finish"),
+        ("diff", "the verifier judged another diff than the one the gates wrote"),
+        ("inputs", "does not name the files its approver was given"),
+        ("event", "came from another event than its workflow runs on"),
+    ],
+)
+def test_r06_7_a_contradiction_validate_used_to_accept_is_named(change: str, problem: str) -> None:
+    """The review's cases, each with the evidence digests recomputed so that only the
+    contradiction itself is left to find."""
+    data = accepted()
+    assert validate_run(data, REQUIRED, event_of) == []
+    contradict(data, change)
+    found = validate_run(data, REQUIRED, event_of)
+    assert any(problem in p for p in found), found
+
+
+MALFORMED: list[object] = [None, [], {}, "x", 1.5, [[1]], {"a": [1]}, -1, True]
+
+
+def test_r06_7_a_malformed_value_anywhere_is_reported_and_never_raised() -> None:
+    """The review's case: a list-valued run id raised TypeError. Every value of the
+    record, at every depth, is replaced in turn with values of other shapes."""
+    base = accepted()
+
+    def paths(node: object, prefix: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+        found: list[tuple[object, ...]] = []
+        items = (
+            node.items()
+            if isinstance(node, dict)
+            else enumerate(node)
+            if isinstance(node, list)
+            else []
+        )
+        for key, child in items:
+            found.append((*prefix, key))
+            found += paths(child, (*prefix, key))
+        return found
+
+    import copy
+
+    checked = 0
+    for path in paths(base):
+        for replacement in MALFORMED:
+            data = copy.deepcopy(base)
+            node: object = data
+            for key in path[:-1]:
+                node = node[key]  # type: ignore[index]
+            node[path[-1]] = replacement  # type: ignore[index]
+            found = validate_run(data, REQUIRED, event_of)
+            assert isinstance(found, list)
+            assert all(isinstance(problem, str) for problem in found)
+            checked += 1
+    assert checked > 500
+    # The review's own case is named, not only caught.
+    data = accepted()
+    rules.dicts(rules.dicts(data, "checks")[-1], "results")[0]["run"] = [1]
+    assert any("not tied to one run, attempt and job" in p for p in validate_run(data, REQUIRED))

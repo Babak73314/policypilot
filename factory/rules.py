@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from factory import public, state
 from factory.gates.spec import RUN_ID
@@ -143,7 +143,8 @@ def checks_blockers(checks: object, required: Sequence[str]) -> list[str]:
             _whole(item.get(key)) for key in ("run", "attempt", "job")
         ):
             problems.append(f"The required check {name} is not tied to one run, attempt and job.")
-        runs.setdefault(workflow, set()).add((item.get("run"), item.get("attempt")))
+        # repr keeps 1 and "1" apart and takes any value, hashable or not.
+        runs.setdefault(workflow, set()).add((repr(item.get("run")), repr(item.get("attempt"))))
     for workflow, seen in sorted(runs.items()):
         if len(seen) > 1:
             problems.append(f"The required jobs of {workflow} come from more than one run.")
@@ -181,24 +182,24 @@ def _models(data: object, stage: str, rounds: set[object]) -> tuple[set[str], bo
 
 
 def model_independence(data: object, round_number: object) -> tuple[str, list[str]]:
-    """Whether the verifier of a round ran on a model that no builder of the run used, up
-    to and including that round: every build so far went into the implementation it
-    judged.
+    """Whether every verifier of the run, up to and including that round, ran on a model
+    that no builder of the run used up to that round: every build went into the
+    implementation, and every verdict shaped what was built next.
 
-    `conflict` when a model is on both sides; `different` when both sides reported
-    their models and none is shared; `not established` when a side reported none.
-    Missing evidence is never taken for independence.
+    `conflict` when a model is on both sides; `different` when every builder and every
+    verifier reported its models and none is shared; `not established` when one
+    reported none. Missing evidence is never taken for independence.
     """
     rounds = {
         entry.get("round")
         for entry in dicts(data, "stages")
-        if entry.get("stage") == "build"
+        if entry.get("stage") in ("build", "verify")
         and isinstance(entry.get("round"), int)
         and isinstance(round_number, int)
         and int(entry["round"]) <= round_number  # type: ignore[call-overload]
     }
     built, built_known = _models(data, "build", rounds)
-    checked, checked_known = _models(data, "verify", {round_number})
+    checked, checked_known = _models(data, "verify", rounds)
     if shared := sorted(built & checked):
         return "conflict", shared
     if built_known and checked_known:
@@ -533,10 +534,78 @@ def _captured(data: dict[str, object], entry: dict[str, object], stage: str) -> 
     )
 
 
-def validate_run(data: object, required: Sequence[str] | None = None) -> list[str]:
+def _accepted_round_problems(
+    data: dict[str, object],
+    last: dict[str, object],
+    event_of: Callable[[str], str] | None,
+) -> list[str]:
+    """What an accepted round's own entries must agree on."""
+    problems: list[str] = []
+    round_number = last.get("round")
+    if data.get("rounds") != round_number or any(
+        isinstance(later := stage.get("round"), int)
+        and isinstance(round_number, int)
+        and later > round_number
+        for stage in dicts(data, "stages")
+    ):
+        problems.append("the accepted round is not the run's last round")
+    if data.get("risk") != "low":
+        problems.append("an accepted run records a risk other than low")
+    gates, verify = latest(data, "gates", round_number), latest(data, "verify", round_number)
+    checks = latest(data, "checks", round_number)
+    if (
+        field(verify, "diff_sha256") != field(gates, "diff_sha256")
+        or field(verify, "impl") != field(gates, "impl")
+        or not _HEX64.fullmatch(str(field(verify, "diff_sha256")))
+    ):
+        problems.append("the verifier judged another diff than the one the gates wrote")
+    if not _HEX64.fullmatch(str(field(verify, "file_sha256"))):
+        problems.append("the verdict does not name the verify.md it left")
+    if field(checks, "finished") is not True:
+        problems.append("the merge rests on a poll of the checks that did not finish")
+    approve = [
+        stage for stage in dicts(data, "stages") if stage.get("stage_id") == last.get("stage_id")
+    ]
+    inputs = last.get("inputs_sha256")
+    if not _HEX64.fullmatch(str(inputs)) or [s.get("inputs_sha256") for s in approve] != [inputs]:
+        problems.append("the merge does not name the files its approver was given")
+    if event_of is not None:
+        for item in dicts(checks, "results"):
+            name = item.get("name")
+            if (
+                item.get("required") is True
+                and isinstance(name, str)
+                and item.get("event") != event_of(name.split("/", 1)[0])
+            ):
+                problems.append(
+                    f"the required check {name} came from another event than its workflow runs on"
+                )
+    return problems
+
+
+def validate_run(
+    data: object,
+    required: Sequence[str] | None = None,
+    event_of: Callable[[str], str] | None = None,
+) -> list[str]:
     """Problems with a `run.json`; an empty list means it is well-formed and that what
     it claims as its outcome is carried by what it holds. With `required`, the checks
-    are read against that list of required checks."""
+    are read against that list of required checks; with `event_of`, each required job
+    must come from the event its workflow runs on.
+
+    This is consistency, not authenticity: a record written by hand to be consistent
+    passes. Malformed values are reported, never raised."""
+    try:
+        return _validate_run(data, required, event_of)
+    except (TypeError, ValueError, KeyError, AttributeError) as error:
+        return [f"the record holds a value of an unexpected shape ({type(error).__name__})"]
+
+
+def _validate_run(
+    data: object,
+    required: Sequence[str] | None,
+    event_of: Callable[[str], str] | None,
+) -> list[str]:
     if not isinstance(data, dict):
         return ["the record is not an object"]
     problems: list[str] = []
@@ -706,6 +775,12 @@ def validate_run(data: object, required: Sequence[str] | None = None) -> list[st
                 )
             if last.get("model_independence") not in ("different", "not established"):
                 problems.append("an accepted run records how its models were checked")
+            elif last.get("model_independence") != model_independence(data, last.get("round"))[0]:
+                problems.append(
+                    "the models the stages reported do not give the independence the "
+                    "decision recorded"
+                )
+            problems += _accepted_round_problems(data, last, event_of)
         staged = {stage.get("stage") for stage in dicts(data, "stages")}
         if missing := sorted(set(AGENT_OF) - staged):
             problems.append(

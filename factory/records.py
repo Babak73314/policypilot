@@ -312,6 +312,23 @@ def sha256_of(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 
+def approver_inputs(rules: Policy, run: str) -> str:
+    """A digest of the three files the approver is told to read, as they are now: its
+    inputs, the spec and the verification record. A decision counts only when these
+    are byte for byte what the approver was given."""
+    digest = hashlib.sha256()
+    for name, path in (
+        ("decision-input.md", state.run_work(run) / "decision-input.md"),
+        (SPEC_FILE, run_folder(rules, run) / SPEC_FILE),
+        ("verify.md", run_folder(rules, run) / "verify.md"),
+    ):
+        content = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
+        marker = b"file" if path.is_file() and not path.is_symlink() else b"none"
+        digest.update(name.encode("ascii") + b"\0" + marker + b"\0")
+        digest.update(str(len(content)).encode("ascii") + b"\0" + content)
+    return digest.hexdigest()
+
+
 def public_problems(rules: Policy, run: str) -> list[str]:
     """What keeps the run folder from being committed to a public repository."""
     problems: list[str] = []
@@ -808,6 +825,12 @@ def approval_evidence(rules: Policy, run: str, round_number: int, data: dict[str
     a verdict, the published work, and a completed poll of its checks for that work."""
     if latest(data, "verify", round_number) is None:
         fail("record the verifier's verdict first ('record-verify')")
+    if problems := contract_problems(rules, run, data):
+        fail("the contract changed: " + "; ".join(problems))
+    refuse_contract_changes(rules, run, data)
+    verified = field(latest(data, "verify", round_number), "file_sha256")
+    if verified != sha256_of(run_folder(rules, run) / "verify.md"):
+        fail("verify.md changed after the verdict was recorded; the approver reads it as recorded")
     number = field(data.get("pull_request"), "number")
     published = data.get("published")
     if isinstance(number, bool) or not isinstance(number, int) or not isinstance(published, dict):
@@ -865,9 +888,15 @@ def cmd_begin(args: argparse.Namespace) -> None:
             for entry in dicts(data, "stages")
             if entry.get("stage") == "approve" and entry.get("round") == round_number
         ]
-        if stage != "approve" or (given and given[-1] == evidence):
+        inputs_kept = [
+            entry.get("inputs_sha256")
+            for entry in dicts(data, "stages")
+            if entry.get("stage") == "approve" and entry.get("round") == round_number
+        ]
+        if stage != "approve" or (given and given[-1] == evidence and inputs_kept[-1] is not None):
             fail(f"round {round_number} already had its {stage} stage")
-        # The evidence changed since the approver last saw it: it decides again.
+        # The evidence changed since the approver last saw it, or the files it was given
+        # changed while it read them: it decides again.
     if stage == "spec":
         if "build" in earlier:
             fail("the spec is settled once a build has begun")
@@ -895,6 +924,12 @@ def cmd_begin(args: argparse.Namespace) -> None:
         if gates.get("impl") != implementation(rules, run):
             fail("the work changed after the gates ran; run 'gates' again")
     prompt = state.prompt(stage, run, round_number, rules.records, again="spec" in earlier)
+    inputs: str | None = None
+    if stage == "approve":
+        # The approver's inputs are written before the stage begins, and what it is
+        # given is fixed with them.
+        write_decision_input(rules, run, data, round_number)
+        inputs = approver_inputs(rules, run)
     active.update(
         {
             "stage": stage,
@@ -904,11 +939,10 @@ def cmd_begin(args: argparse.Namespace) -> None:
             "prompt": prompt,
             # What the approver decides on; a decision counts only for exactly this.
             "evidence": evidence,
+            "inputs": inputs,
         }
     )
     state.write_active(active)
-    if stage == "approve":
-        write_decision_input(rules, run, data, round_number)
     print(f"Start the {AGENT_OF[stage]} agent with exactly this prompt:\n\n{prompt}")
 
 
@@ -955,10 +989,15 @@ def cmd_end(args: argparse.Namespace) -> None:
                     totals[key] += int(count.get(key, 0))
             stage["tokens"] = totals
         # The models are kept whether or not the counts are complete.
+        # Every model an agent of the stage reported, in this run of it or before it was
+        # started again.
+        lists = [field(usage, "models") for usage in usages]
+        lists += [entry.get("models_seen") for entry in involved]
         models = {
             model
-            for usage in usages
-            for model in (field(usage, "models") or [])  # type: ignore[attr-defined]
+            for names in lists
+            if isinstance(names, list)
+            for model in names
             if isinstance(model, str) and model
         }
         stage["models_reported"] = sorted(models)
@@ -981,6 +1020,12 @@ def cmd_end(args: argparse.Namespace) -> None:
         stage["models_note"] = "No hook record was found, so no model is known."
     if args.stage == "approve":
         stage["evidence_sha256"] = active.get("evidence")
+        # The files it was given, if they are still what it was given when it stopped;
+        # a change during the stage leaves none, and no decision can rest on it.
+        same = active.get("inputs") == approver_inputs(rules, run)
+        stage["inputs_sha256"] = active.get("inputs") if same else None
+        if not same:
+            stage["inputs_note"] = "The files the approver reads changed during its stage."
     if args.stage in ("verify", "approve"):
         message = finished[0].get("last_message") if len(finished) == 1 else None
         if len(involved) == 1 and isinstance(message, str) and message.strip():
@@ -998,7 +1043,7 @@ def cmd_end(args: argparse.Namespace) -> None:
             stage["result"] = "no hook record of this stage"
     entries(data, "stages").append(stage)
     save(rules, run, data)
-    for key in ("stage", "stage_id", "stage_started_at", "prompt", "evidence"):
+    for key in ("stage", "stage_id", "stage_started_at", "prompt", "evidence", "inputs"):
         active[key] = None
     state.write_active(active)
     print(f"stage {args.stage} recorded ({stage['started_at']} to {stage['ended_at']})")
@@ -1178,6 +1223,8 @@ def cmd_record_verify(args: argparse.Namespace) -> None:
             "result_sha256": stage.get("result_sha256") if eligible else None,
             "impl": impl,
             "diff_sha256": diff_sha,
+            # verify.md as this verdict left it; the approver reads exactly this.
+            "file_sha256": sha256_of(path),
         }
     )
     save(rules, run, data)
@@ -1693,6 +1740,14 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
         )
     if problem := poll_problem(run, data, round_number):
         fail(problem)
+    if problems := contract_problems(rules, run, data):
+        fail("the contract changed: " + "; ".join(problems))
+    refuse_contract_changes(rules, run, data)
+    if stage.get("inputs_sha256") != approver_inputs(rules, run):
+        fail(
+            "the files the approver was given (its inputs, the spec or verify.md) changed "
+            "after it was given them: nothing is recorded. Run 'begin approve' again."
+        )
     message, source, eligible = stage_result(run, stage)
     proposed = keyword(message, "DECISION", DECISIONS)
     independence, _ = model_independence(data, round_number)
@@ -1727,6 +1782,7 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
             "stage_id": stage.get("stage_id"),
             "result_sha256": stage.get("result_sha256") if eligible else None,
             "evidence_sha256": evidence,
+            "inputs_sha256": stage.get("inputs_sha256"),
             "model_independence": independence,
             "head_commit": head,
             "impl": impl,
@@ -1869,6 +1925,9 @@ def close(*, stopped: bool) -> None:
             blockers.append("The working tree holds work that is not committed.")
         if not accepted or accepted[0].get("impl") != impl:
             blockers.append("The work or its spec changed after the decision was recorded.")
+        verified = field(latest(data, "verify", round_number), "file_sha256")
+        if verified != sha256_of(run_folder(rules, run) / "verify.md"):
+            blockers.append("verify.md is not the record the verdict left.")
         blockers += [
             f"The contract changed: {problem}." for problem in contract_problems(rules, run, data)
         ]
@@ -1892,7 +1951,7 @@ def close(*, stopped: bool) -> None:
     if data.get("ended_at") is None:
         data["ended_at"] = state.now()
     save(rules, run, data)
-    if problems := validate_run(data, rules.required_checks):
+    if problems := validate_run(data, rules.required_checks, rules.event_of):
         fail("the record is not well-formed: " + "; ".join(problems))
     if state.stopped():
         # The stop file freezes everything, the tool's own commits included.
@@ -2000,6 +2059,34 @@ def repository_problems(rules: Policy, run: str, data: object) -> list[str] | No
     reviewed = field(data, "reviewed")
     if implementation(rules, run, str(field(reviewed, "commit"))) != field(reviewed, "impl"):
         problems.append("the reviewed commit does not hold the implementation the record names")
+    # The contract: the base comes before the work, the intent and the spec at the gated
+    # and the reviewed commits are the ones the record names, and the history between
+    # them never touched either.
+    base = field(data, "base_commit")
+    if (
+        not isinstance(base, str)
+        or git_try("cat-file", "-e", f"{base}^{{commit}}")[0]
+        or git_try("merge-base", "--is-ancestor", base, str(chain[0]))[0]
+    ):
+        problems.append(f"the run's base commit ({base}) is not in this repository before the work")
+        return problems
+    folder = f"{rules.records}{run}"
+    head = _INTENT_HEAD.format(run=run).encode("utf-8")
+    for what, commit in (("gated", chain[0]), ("reviewed", chain[-1])):
+        spec = git_bytes("show", f"{commit}:{folder}/{SPEC_FILE}")
+        if spec is None or hashlib.sha256(spec).hexdigest() != field(field(data, "spec"), "sha256"):
+            problems.append(f"the {what} commit does not hold the spec the record checked")
+        intent = git_bytes("show", f"{commit}:{folder}/intent.md")
+        if (
+            intent is None
+            or not intent.startswith(head)
+            or hashlib.sha256(intent.removeprefix(head)).hexdigest() != field(data, "intent_sha256")
+        ):
+            problems.append(f"the {what} commit does not hold the intent the record was made for")
+    problems += [
+        f"the contract's history: {problem}"
+        for problem in contract_history_problems(rules, run, data, str(chain[-1]))  # type: ignore[arg-type]
+    ]
     if implementation(rules, run, str(named["the commit whose checks were read"])) != field(
         checks, "impl"
     ):
@@ -2024,12 +2111,16 @@ def cmd_validate(args: argparse.Namespace) -> None:
             problems.append(f"{folder.name}: {RUN_FILE} is not JSON")
             continue
         problems += [
-            f"{folder.name}: {problem}" for problem in validate_run(data, rules.required_checks)
+            f"{folder.name}: {problem}"
+            for problem in validate_run(data, rules.required_checks, rules.event_of)
         ]
         if field(data, "outcome") == "accepted":
             for name in (SPEC_FILE, "verify.md", "decision.md"):
                 if not (folder / name).is_file():
                     problems.append(f"{folder.name}: an accepted run has its {name}")
+            verdicts = dicts(data, "verify")
+            if not verdicts or sha256_of(folder / "verify.md") != verdicts[-1].get("file_sha256"):
+                problems.append(f"{folder.name}: verify.md is not the record the last verdict left")
             found = repository_problems(rules, folder.name, data)
             if found is None:
                 print(f"{folder.name}: the Git history it names was not checked (shallow clone)")

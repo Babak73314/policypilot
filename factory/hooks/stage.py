@@ -146,7 +146,8 @@ def record(event: dict[str, object]) -> None:
     entry.update({"role": role, "agent_id": shown, "round": active.get("round")})
     if event.get("hook_event_name") == "SubagentStart":
         # An agent started again (resumed) is not a fresh result of a stage: what it
-        # left before is dropped, and the count of starts shows it.
+        # left before is dropped, and the count of starts shows it. The models it
+        # reported stay: a model that ran is known whatever happens after.
         for key in ("ended_at", "stopped_in", "last_message", "usage"):
             entry.pop(key, None)
         starts = entry.get("starts")
@@ -163,6 +164,17 @@ def record(event: dict[str, object]) -> None:
             entry["usage"] = read_usage(Path(transcript))
         else:
             entry["usage"] = {"tokens": None, "note": "The event carried no transcript path."}
+        seen = entry.get("models_seen")
+        usage = entry["usage"]
+        reported = usage.get("models") if isinstance(usage, dict) else None
+        entry["models_seen"] = sorted(
+            {m for m in (seen if isinstance(seen, list) else []) if isinstance(m, str) and m}
+            | {
+                m
+                for m in (reported if isinstance(reported, list) else [])
+                if isinstance(m, str) and m
+            }
+        )
     else:
         return
     state.write_atomically(path, json.dumps(entry, indent=2) + "\n")
