@@ -343,7 +343,7 @@ class Factory:
             "state": "open",
             "html_url": "https://github.com/owner/name/pull/7",
             "head": {"ref": branch, "sha": "@HEAD", "repo": {"full_name": "owner/name"}},
-            "base": {"ref": "main"},
+            "base": {"ref": "main", "repo": {"full_name": "owner/name"}},
         }
         found.update(pull)
         runs = green() if checks is None else checks
@@ -888,11 +888,13 @@ def test_a_recorded_pull_request_is_checked_again_each_time(factory: Factory) ->
 def test_finish_keeps_the_run_open_until_the_final_record_reached_origin(factory: Factory) -> None:
     factory.up_to_the_decision()
     factory.decide()
-    factory.connect(factory.tmp / "nowhere.git")
+    # The same place, unreachable for a moment. (A different place is refused before
+    # it is asked anything: test_r06_3.)
+    factory.origin.rename(factory.tmp / "away.git")
     out = factory.tool("finish", expect=1)
     assert "origin could not be asked" in out
     assert (factory.tree / "factory/.work/active.json").exists()
-    factory.connect()
+    (factory.tmp / "away.git").rename(factory.origin)
     out = factory.tool("finish")
     assert "closed: accepted" in out
     assert "the final record was pushed" in out
@@ -2213,3 +2215,153 @@ def test_f08_validate_reads_the_history_an_accepted_record_names(factory: Factor
     assert f"the commit the decision was recorded for ({'d' * 40}) is not in this" in out
     record.write_text(good)
     assert "well-formed" in factory.tool("validate")
+
+
+# ------------------------------------------------------------- review 06: findings 1 and 2
+
+
+def merge_in(factory: Factory, adds: dict[str, str | None]) -> None:
+    """A merge whose two parents hold the same tree, with changes made only in the merge
+    commit itself: what `git log --name-only` does not list."""
+    branch = f"factory/{factory.run}"
+    git(factory.tree, "switch", "--quiet", "-c", "side")
+    git(factory.tree, "commit", "--quiet", "--allow-empty", "-m", "side")
+    git(factory.tree, "switch", "--quiet", branch)
+    git(factory.tree, "merge", "--quiet", "--no-ff", "--no-commit", "side")
+    for path, text in adds.items():
+        if text is None:
+            git(factory.tree, "rm", "--quiet", "--", path)
+        else:
+            write(factory.tree, path, text)
+            git(factory.tree, "add", "--", path)
+    git(factory.tree, "commit", "--quiet", "-m", "merge side")
+    git(factory.tree, "branch", "--quiet", "-D", "side")
+
+
+@pytest.mark.parametrize("closing", ["escalate and finish", "abort"])
+def test_r06_1_a_merge_after_publication_is_never_pushed(factory: Factory, closing: str) -> None:
+    verified(factory)
+    factory.tool("publish")
+    published = git(factory.origin, "rev-parse", f"factory/{factory.run}")
+    merge_in(factory, {"docs/changed-only-at-merge.md": "Brought in by a merge.\n"})
+    assert "a merge commit" in factory.tool("publish", expect=1)
+    if closing == "abort":
+        out = factory.tool("abort")
+    else:
+        factory.tool("escalate", "stage-failed")
+        out = factory.tool("finish")
+    assert "the final record was not pushed" in out
+    assert git(factory.origin, "rev-parse", f"factory/{factory.run}") == published
+    assert remote_tree(factory, "docs/changed-only-at-merge.md") is None
+
+
+def test_r06_1_merges_that_add_and_remove_a_file_are_not_published(factory: Factory) -> None:
+    """The tree at HEAD is the verified tree again, and a merge in between held a file."""
+    verified(factory)
+    merge_in(factory, {"docs/for-a-moment.md": "Here for one merge.\n"})
+    merge_in(factory, {"docs/for-a-moment.md": None})
+    assert "a merge commit" in factory.tool("publish", expect=1)
+    assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""
+
+
+def test_r06_2_the_contract_is_fixed_when_the_first_build_begins(factory: Factory) -> None:
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    contract = factory.record()["contract"]
+    assert contract["commit"] == git(factory.tree, "rev-parse", "HEAD")  # type: ignore[index]
+    spec = factory.folder / "spec.md"
+    checked = spec.read_text()
+    spec.write_text(checked + "\nWidened while the builder works.\n")
+    # Nothing of the run folder is committed while a stage is open...
+    assert "has not ended" in factory.tool("commit", "widen the spec", expect=1)
+    # ...and abort does not commit a changed contract either.
+    assert "only verify.md, decision.md and run.json may change" in factory.tool("abort", expect=1)
+    assert git(factory.tree, "show", f"HEAD:factory/runs/{factory.run}/spec.md") == checked.rstrip(
+        "\n"
+    )
+    assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""
+
+
+@pytest.mark.parametrize("name", ["intent.md", "spec.md"])
+def test_r06_2_a_contract_changed_and_restored_during_the_build_is_not_published(
+    factory: Factory, name: str
+) -> None:
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    target = factory.folder / name
+    original = target.read_text()
+    target.write_text(original + "\nChanged for one commit.\n")
+    git(factory.tree, "commit", "--quiet", "-m", "change the contract", "--", str(target))
+    target.write_text(original)
+    git(factory.tree, "commit", "--quiet", "-m", "restore it", "--", str(target))
+    factory.work()
+    factory.agent_stops("builder", agent)
+    factory.tool("end", "build")
+    factory.tool("gates")
+    factory.verify()
+    factory.github()
+    out = factory.tool("publish", expect=1)
+    assert f"{name} was changed in a commit after" in out
+    assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""
+
+
+# ------------------------------------------------------------- review 06: findings 3, 10, 15
+
+
+def test_r06_3_checks_are_read_only_from_the_repository_the_run_was_bound_to(
+    factory: Factory,
+) -> None:
+    verified(factory)
+    factory.tool("publish")
+    other = "https://github.com/other/repo.git"
+    git(factory.tree, "remote", "set-url", "origin", other)
+    git(factory.tree, "config", "--add", f"url.{factory.origin}.insteadOf", other)
+    store = json.loads(factory.store.read_text())
+    # The other repository has a pull request 7 at the same branch and commit, all green.
+    store.update(
+        {
+            key.replace("owner/name", "other/repo"): json.loads(
+                json.dumps(value).replace("owner/name", "other/repo")
+            )
+            for key, value in store.items()
+        }
+    )
+    factory.store.write_text(json.dumps(store))
+    out = factory.tool("checks", "--wait", "0", expect=1)
+    assert "another repository" in out
+    log = (factory.tmp / "github.json.log").read_text()
+    assert "other/repo" not in log, "GitHub was asked nothing about the other repository"
+    git(factory.tree, "remote", "set-url", "origin", GITHUB_URL)
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
+    assert factory.record()["checks"][-1]["repository"] == "owner/name"  # type: ignore[index]
+
+
+def test_r06_10_a_place_that_differs_by_a_space_is_another_place(factory: Factory) -> None:
+    verified(factory)
+    spaced = Path(f"{factory.origin} ")
+    subprocess.run(["git", "init", "--quiet", "--bare", str(spaced)], check=True)
+    # Git rewrites pushes to the GitHub address to the other place; fetches still go to
+    # origin. Stripped of the space, the two would look like one place.
+    git(factory.tree, "config", f"url.{spaced}.pushInsteadOf", GITHUB_URL)
+    out = factory.tool("publish", expect=1)
+    assert "space or a control character" in out
+    assert git(spaced, "for-each-ref") == ""
+    assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""
+
+
+def test_r06_15_an_ssh_origin_starts_a_run_and_stays_off_the_record(factory: Factory) -> None:
+    # GitHub's SSH form, put together here because the public-text check of this file
+    # would read it as an e-mail address, which is what the review found the record did.
+    ssh = "git" + "@" + "github.com:owner/name.git"
+    git(factory.tree, "remote", "set-url", "origin", ssh)
+    git(factory.tree, "config", f"url.{factory.origin}.insteadOf", ssh)
+    factory.start()
+    data = factory.record()
+    assert data["repository"] == "owner/name"
+    assert data["destination_sha256"] == records.destination_digest(str(factory.origin))
+    text = (factory.folder / "run.json").read_text()
+    assert "git" + "@" not in text
+    assert str(factory.origin) not in text

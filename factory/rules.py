@@ -28,7 +28,7 @@ from collections.abc import Sequence
 from factory import public, state
 from factory.gates.spec import RUN_ID
 
-SCHEMA = 3
+SCHEMA = 4
 AGENT_OF = state.STAGES
 DECISIONS = ("merge", "return", "escalate")
 VERDICTS = ("pass", "fail", "escalate")
@@ -47,6 +47,8 @@ FETCHED = "fetched"
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+# A GitHub repository, `owner/name`.
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # What `end` writes into a verify or approve stage whose result the hook captured.
 CAPTURED = "captured by the SubagentStop hook"
 
@@ -92,6 +94,7 @@ def evidence_digest(data: object, round_number: object, impl: object) -> str:
         "verify": latest(data, "verify", round_number),
         "checks": latest(data, "checks", round_number),
         "pull_request": number,
+        "repository": field(data, "repository"),
     }
     text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(text.encode("ascii")).hexdigest()
@@ -249,6 +252,16 @@ def merge_blockers(
     number = field(field(data, "pull_request"), "number")
     if checks is not None and (not _whole(number) or checks.get("pull_request") != number):
         blockers.append("The checks were read for another pull request than the run's.")
+    repository = field(data, "repository")
+    if (
+        not isinstance(repository, str)
+        or not REPOSITORY.fullmatch(repository)
+        or field(field(data, "pull_request"), "repository") != repository
+        or (checks is not None and checks.get("repository") != repository)
+    ):
+        blockers.append(
+            "The pull request and its checks are not tied to the repository the run was bound to."
+        )
     published = field(data, "published")
     head = field(checks, "head_commit")
     if checks is not None and (
@@ -338,8 +351,8 @@ def pull_request_problem(
         return "it is not open"
     if field(head_side, "ref") != branch or field(field(head_side, "repo"), "full_name") != slug:
         return f"its head is not the branch {branch} of this repository"
-    if field(base_side, "ref") != base:
-        return f"its base is not {base}"
+    if field(base_side, "ref") != base or field(field(base_side, "repo"), "full_name") != slug:
+        return f"its base is not {base} of this repository"
     if field(head_side, "sha") != head:
         return "its head is not the local commit"
     number = found.get("number")
@@ -543,6 +556,14 @@ def validate_run(data: object, required: Sequence[str] | None = None) -> list[st
     for key in ("branch", "intent_sha256", "base_source"):
         expect(key, (str,))
     expect("risk", (str,), optional=True)
+    repository = data.get("repository")
+    if repository is not None and not (
+        isinstance(repository, str) and REPOSITORY.fullmatch(repository)
+    ):
+        problems.append("'repository' is not a GitHub repository")
+    digest = data.get("destination_sha256")
+    if digest is not None and not (isinstance(digest, str) and _HEX64.fullmatch(digest)):
+        problems.append("'destination_sha256' is not a digest")
     for key in ("rounds", "returns"):
         expect(key, (int,))
     for key in ("stages", "gates", "verify", "checks", "decisions"):
@@ -577,6 +598,17 @@ def validate_run(data: object, required: Sequence[str] | None = None) -> list[st
         problems.append("'rounds' is not the number of build stages")
     if any(stage.get("stage") == "build" for stage in dicts(data, "stages")) and spec is None:
         problems.append("a build began without a checked spec")
+    contract = data.get("contract")
+    if (built or contract is not None) and not (
+        isinstance(contract, dict)
+        and _SHA.fullmatch(str(contract.get("commit")))
+        and TIME.fullmatch(str(contract.get("at")))
+    ):
+        problems.append(
+            "a build began without the record naming the commit that fixed the contract"
+        )
+    if built and (field(spec, "price_change") is not False or field(spec, "high_risk_paths") != []):
+        problems.append("a build began on a spec that needs a person")
     order = {"spec": 0, "build": 1, "verify": 2, "approve": 3}
     previous = (0, -1)
     for stage in dicts(data, "stages"):

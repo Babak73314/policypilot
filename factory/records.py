@@ -88,6 +88,8 @@ _REMOTE = re.compile(
     r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
     r"(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?"
 )
+# Whitespace or a control character anywhere in a URL of 'origin'.
+_UNSAFE_URL = re.compile(r"[\x00-\x20\x7f]")
 _MAX_MESSAGE = 20_000
 _MAX_INTENT = 20_000
 _MAX_CHECK_PAGES = 10
@@ -285,10 +287,25 @@ def implementation(rules: Policy, run: str, commit: str = "HEAD") -> str:
 
 def touched_since(rules: Policy, run: str, commit: str, end: str = "HEAD") -> list[str]:
     """Paths that any commit after `commit` (up to `end`) changed, other than the tool's
-    own files."""
+    own files.
+
+    `commit` must come before `end`, and no commit in between may be a merge: `git log`
+    lists no paths for a merge, so what a merge brings in would go unseen. Either case is
+    reported as a problem of its own instead of a list of paths. (The scope gate refuses
+    merges in a factory branch for the same reason.)
+    """
+    if git_try("merge-base", "--is-ancestor", commit, end)[0]:
+        return [f"(the commit {commit[:12]} does not come before {end[:12]})"]
+    if git("rev-list", "--merges", f"{commit}..{end}"):
+        return ["(a merge commit, whose changes cannot be listed commit by commit)"]
     own = {f"{rules.records}{run}/{name}" for name in MUTABLE}
-    listed = git("log", "--format=", "--name-only", "--no-renames", f"{commit}..{end}")
-    return sorted({path for path in listed.splitlines() if path and path not in own})
+    raw = git_bytes("log", "--format=", "--name-only", "-z", "--no-renames", f"{commit}..{end}")
+    if raw is None:
+        fail("git log failed")
+    listed = {
+        part.strip(b"\n").decode("utf-8", errors="surrogateescape") for part in raw.split(b"\0")
+    }
+    return sorted(path for path in listed if path and path not in own)
 
 
 def sha256_of(path: Path) -> str | None:
@@ -307,9 +324,43 @@ def public_problems(rules: Policy, run: str) -> list[str]:
 
 
 def frozen(data: dict[str, object]) -> bool:
-    """Whether the run's contract is fixed: once a build has begun, the intent and the
-    spec never change again, and only the three files the tool keeps writing may."""
-    return any(stage.get("stage") == "build" for stage in dicts(data, "stages"))
+    """Whether the run's contract is fixed: from the moment the first build is begun,
+    the intent and the spec never change again, and only the three files the tool keeps
+    writing may. `begin build` records the commit that holds the contract before it
+    hands out the builder's prompt."""
+    return isinstance(data.get("contract"), dict) or any(
+        stage.get("stage") == "build" for stage in dicts(data, "stages")
+    )
+
+
+def contract_history_problems(
+    rules: Policy, run: str, data: dict[str, object], end: str = "HEAD"
+) -> list[str]:
+    """What the history up to `end` says about the contract: the intent was committed
+    once and never again, and no commit after the build began touched the spec, not
+    even one undone later. No merge may hide such a change."""
+    folder = f"{rules.records}{run}"
+    base = data.get("base_commit")
+    if (
+        not isinstance(base, str)
+        or git_try("cat-file", "-e", f"{base}^{{commit}}")[0]
+        or git_try("merge-base", "--is-ancestor", base, end)[0]
+    ):
+        return [f"the run's base commit does not come before {end[:12]}"]
+    if git("rev-list", "--merges", f"{base}..{end}"):
+        return ["a merge commit lies between the run's base and the work"]
+    problems: list[str] = []
+    if len(git("log", "--format=%H", f"{base}..{end}", "--", f"{folder}/intent.md").split()) > 1:
+        problems.append("intent.md was changed in a commit after the one that recorded it")
+    contract = field(data.get("contract"), "commit")
+    if isinstance(contract, str):
+        if git_try("merge-base", "--is-ancestor", contract, end)[0]:
+            problems.append("the commit that fixed the contract is not in the history")
+        elif git("log", "--format=%H", f"{contract}..{end}", "--", f"{folder}/{SPEC_FILE}"):
+            problems.append("spec.md was changed in a commit after the build began")
+    elif frozen(data):
+        problems.append("the record does not name the commit that fixed the contract")
+    return problems
 
 
 def pending_paths(pathspec: str) -> list[str]:
@@ -370,7 +421,7 @@ def contract_problems(rules: Policy, run: str, data: dict[str, object]) -> list[
             spec is None or hashlib.sha256(spec).hexdigest() != field(data.get("spec"), "sha256")
         ):
             problems.append(f"spec.md in the {where} is not the spec checked before the build")
-    return problems
+    return problems + contract_history_problems(rules, run, data)
 
 
 def refuse_contract_changes(rules: Policy, run: str, data: dict[str, object]) -> None:
@@ -516,41 +567,76 @@ def stage_result(run: str, stage: dict[str, object]) -> tuple[str, str, bool]:
     return text, source, False
 
 
+def _exact_lines(*args: str, separator: bytes = b"\n") -> list[str]:
+    """A git command's values exactly as git prints them, one per line (or per NUL), with
+    nothing stripped: two places whose names differ only in a space are two places."""
+    raw = git_bytes(*args)
+    if raw is None:
+        fail(f"git {args[0]} failed")
+    values = raw.split(separator)
+    if values and values[-1] == b"":
+        values.pop()
+    try:
+        decoded = [value.decode("utf-8") for value in values]
+    except UnicodeDecodeError:
+        fail("a URL of 'origin' is not UTF-8 text")
+    if any(_UNSAFE_URL.search(value) for value in decoded):
+        fail("a URL of 'origin' holds a space or a control character; nothing is pushed")
+    return decoded
+
+
 def remote_identity() -> tuple[str, str]:
     """The GitHub repository `origin` names, and the one place it fetches from and
-    pushes to, after git's URL rewriting. A remote can list several URLs, and git
-    pushes to every push URL: there must be exactly one of each, the same place."""
-    configured = git("config", "--get-all", "remote.origin.url").splitlines()
+    pushes to, after git's URL rewriting, both read exactly as git uses them. A remote
+    can list several URLs, and git pushes to every push URL: there must be exactly one
+    of each, the same place."""
+    configured = _exact_lines("config", "--null", "--get-all", "remote.origin.url", separator=b"\0")
     found = _REMOTE.fullmatch(configured[0]) if len(configured) == 1 else None
     if found is None:
         fail("the 'origin' remote is not one GitHub repository")
-    fetch = git("remote", "get-url", "--all", "origin").splitlines()
-    push = git("remote", "get-url", "--all", "--push", "origin").splitlines()
+    fetch = _exact_lines("remote", "get-url", "--all", "origin")
+    push = _exact_lines("remote", "get-url", "--all", "--push", "origin")
     if len(fetch) != 1 or push != fetch:
         fail("'origin' must fetch from and push to one and the same place")
     return found.group("slug"), fetch[0]
 
 
-def repository_slug() -> str:
-    return remote_identity()[0]
+def destination_digest(url: str) -> str:
+    """What the record keeps of the place a run pushes to: a digest of the exact URL. The
+    URL itself stays off the public record; it can name a machine or a login."""
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()
 
 
-def checked_destination(data: dict[str, object]) -> str:
-    """The one place a push of this run may go, checked right before it: the place the
-    run was bound to when it started (or when it was first published)."""
-    _, url = remote_identity()
-    bound = data.get("remote")
-    if bound is not None and bound != url:
+def checked_destination(data: dict[str, object]) -> tuple[str, str]:
+    """The GitHub repository and the one place a push of this run may go, checked right
+    before it is used: the ones the run was bound to when it started (or when it was
+    first published). Returns the repository and the URL."""
+    slug, url = remote_identity()
+    repository, digest = data.get("repository"), data.get("destination_sha256")
+    if (repository is not None and repository != slug) or (
+        digest is not None and digest != destination_digest(url)
+    ):
         fail(
-            "'origin' points to another place than when the run started; nothing is "
-            "pushed. Restore the remote, or close the run with its record kept local."
+            "'origin' points to another repository or place than when the run started; "
+            "nothing is pushed or read. Restore the remote, or close the run with its "
+            "record kept local."
         )
-    return url
+    return slug, url
+
+
+def bound_repository(data: dict[str, object]) -> str:
+    """The GitHub repository of the run, as bound when it was published, checked against
+    'origin' before GitHub is asked anything about it."""
+    slug, _ = checked_destination(data)
+    if data.get("repository") != slug:
+        fail("the run is not bound to a GitHub repository yet; run 'publish' first")
+    return slug
 
 
 def push_exact(data: dict[str, object], branch: str, commit: str) -> None:
     """Push one commit, the one checked, to the run's branch on its one destination."""
-    data["remote"] = checked_destination(data)
+    slug, url = checked_destination(data)
+    data["repository"], data["destination_sha256"] = slug, destination_digest(url)
     code, _, err = git_try("push", "--quiet", "origin", f"{commit}:refs/heads/{branch}")
     try:
         arrived = remote_head(branch)
@@ -667,6 +753,11 @@ def cmd_new(args: argparse.Namespace) -> None:
         fail("the intent is too long")
     if found := public.kinds(intent):
         fail(f"this repository is public: the intent holds {', '.join(found)}", EXIT_PUBLIC)
+    # The repository and the place the run will push to are checked before anything is
+    # created: a remote that cannot be used stops the run before its branch exists.
+    destination = (
+        remote_identity() if git_try("config", "--get", "remote.origin.url")[0] == 0 else None
+    )
     if not args.no_fetch:
         code, _, err = git_try("fetch", "--quiet", "origin", rules.protected_branch)
         if code != 0:
@@ -682,13 +773,11 @@ def cmd_new(args: argparse.Namespace) -> None:
     git("switch", "--quiet", "-c", branch, base)
     folder.mkdir(parents=True)
     (folder / "intent.md").write_text(_INTENT_HEAD.format(run=run) + intent, encoding="utf-8")
-    remote = None
-    if git_try("config", "--get", "remote.origin.url")[0] == 0:
-        remote = remote_identity()[1]
     data: dict[str, object] = {
         "schema": SCHEMA,
         "run": run,
-        "remote": remote,
+        "repository": destination[0] if destination else None,
+        "destination_sha256": destination_digest(destination[1]) if destination else None,
         "created_at": state.now(),
         "ended_at": None,
         "base_commit": base,
@@ -772,6 +861,13 @@ def cmd_begin(args: argparse.Namespace) -> None:
             fail("the spec changed after 'check-spec'; check it again")
         if git("status", "--porcelain", "--", path) or not git("ls-files", "--", path):
             fail("commit the spec first ('commit')")
+        if not isinstance(data.get("contract"), dict):
+            # From here on the intent and the spec are the contract: fixed before the
+            # builder is handed its prompt, not when its stage ends.
+            if problems := contract_history_problems(rules, run, data):
+                fail("the contract cannot be fixed: " + "; ".join(problems))
+            data["contract"] = {"commit": git("rev-parse", "HEAD"), "at": state.now()}
+            save(rules, run, data)
     elif stage == "verify":
         gates = latest(data, "gates", round_number)
         if gates is None or not isinstance(gates.get("gates"), dict):
@@ -944,7 +1040,10 @@ def cmd_check_spec(args: argparse.Namespace) -> None:
 
 
 def cmd_commit(args: argparse.Namespace) -> None:
-    _, rules, run, _, _ = opened()
+    active, rules, run, _, _ = opened()
+    # The tool's commits happen between stages; while an agent works, nothing of the
+    # run folder is committed on its behalf.
+    between_stages(active)
     if not _SUBJECT.fullmatch(args.subject):
         fail("the subject must be 3 to 72 plain characters")
     commit_records(rules, run, args.subject)
@@ -1075,8 +1174,7 @@ def cmd_publish(args: argparse.Namespace) -> None:
     if latest(data, "verify", round_number) is None:
         fail("record the verifier's verdict first ('record-verify'); the run is published after it")
     branch = str(data["branch"])
-    slug, _ = remote_identity()
-    checked_destination(data)
+    slug, _ = checked_destination(data)
     if git("rev-parse", "--abbrev-ref", "HEAD") != branch:
         fail(f"the current branch is not {branch}")
     if git("status", "--porcelain", "--", ".", f":(exclude){rules.records}{run}"):
@@ -1123,7 +1221,11 @@ def cmd_publish(args: argparse.Namespace) -> None:
     )
     if problem is not None or not isinstance(found, dict):
         fail(f"the pull request is not this run's: {problem}")
-    data["pull_request"] = {"number": found["number"], "url": found.get("html_url")}
+    data["pull_request"] = {
+        "number": found["number"],
+        "url": found.get("html_url"),
+        "repository": slug,
+    }
     save(rules, run, data)
     print(f"pushed {branch} at {head}; pull request: {data['pull_request']}")
 
@@ -1364,7 +1466,9 @@ def cmd_checks(args: argparse.Namespace) -> None:
         refuse("the run has no pull request yet; run 'publish' first")
     if git("status", "--porcelain", "--", ".", f":(exclude){rules.records}{run}"):
         refuse("the working tree holds uncommitted work; the checks judge commits")
-    slug, branch, head = repository_slug(), str(data["branch"]), git("rev-parse", "HEAD")
+    if field(data.get("pull_request"), "repository") != data.get("repository"):
+        refuse("the pull request was not opened in the run's repository; run 'publish' again")
+    slug, branch, head = bound_repository(data), str(data["branch"]), git("rev-parse", "HEAD")
     # GitHub is asked without the lock: another command may run meanwhile, and this one
     # reads the record again before it writes.
     LOCK.release()
@@ -1396,6 +1500,7 @@ def cmd_checks(args: argparse.Namespace) -> None:
             "round": round_number,
             "at": state.now(),
             "poll": poll,
+            "repository": slug,
             "pull_request": number,
             "head_commit": head,
             "impl": implementation(rules, run, head),
@@ -1711,6 +1816,8 @@ def close(*, stopped: bool) -> None:
             "above. Correct or remove that file and commit the folder by hand."
         )
         raise
+    # Origin is asked nothing before it is known to be the run's own repository.
+    checked_destination(data)
     try:
         on_origin = remote_head(branch)
     except RemoteUnreadableError:
@@ -1718,7 +1825,7 @@ def close(*, stopped: bool) -> None:
     published = on_origin is not None or bool(data.get("published") or data.get("pull_request"))
     kept_local = ""
     if published:
-        checked_destination(data)
+        bound_repository(data)
         start = on_origin or field(data.get("published"), "head")
         # After the last publication, only the record may follow the verified work.
         if touched := unreviewed_since(rules, run, start if isinstance(start, str) else None):

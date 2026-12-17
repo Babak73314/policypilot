@@ -33,6 +33,7 @@ def green_checks(impl: str = IMPL, **changed: object) -> dict[str, object]:
         "missing": [],
         "pending": [],
         "failed": [],
+        "repository": "owner/name",
         "pull_request": 7,
         "head_commit": PUBLISHED,
         "results": [required_result(name) for name in REQUIRED],
@@ -88,7 +89,8 @@ def evidence(
     data: dict[str, object] = {
         "returns": returns,
         "base_source": "fetched",
-        "pull_request": {"number": 7, "url": None},
+        "repository": "owner/name",
+        "pull_request": {"number": 7, "url": None, "repository": "owner/name"},
         "published": {"branch": "factory/20261201-0900-add-note", "head": PUBLISHED},
         "gates": [],
         "verify": [],
@@ -561,7 +563,7 @@ def pull(**changes: object) -> dict[str, object]:
         "number": 7,
         "state": "open",
         "head": {"ref": "factory/run", "sha": "a" * 40, "repo": {"full_name": "owner/name"}},
-        "base": {"ref": "main"},
+        "base": {"ref": "main", "repo": {"full_name": "owner/name"}},
     }
     found.update(changes)
     return found
@@ -634,7 +636,8 @@ def accepted() -> dict[str, object]:
             "base_commit": "b" * 40,
             "branch": "factory/20261201-0900-add-note",
             "intent_sha256": "0" * 64,
-            "spec": {"sha256": "5" * 64},
+            "spec": {"sha256": "5" * 64, "price_change": False, "high_risk_paths": []},
+            "contract": {"commit": "d" * 40, "at": "2026-12-01T09:02:00Z"},
             "risk": "low",
             "rounds": 1,
             "stages": [stage(name) for name in ("spec", "build", "verify", "approve")],
