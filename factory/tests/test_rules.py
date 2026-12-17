@@ -775,7 +775,22 @@ def with_checks(**changed: object) -> dict[str, object]:
         (with_checks(passed=False), "not all green"),
         (with_checks(impl="other"), "another state of the work"),
         (
-            {"checks": [{"round": 1, "impl": IMPL, "passed": True, "results": []}]},
+            {
+                "checks": [
+                    {
+                        "round": 1,
+                        "impl": IMPL,
+                        "passed": True,
+                        "results": [],
+                        # The lists the record tool always writes (review 08: a poll
+                        # without them is refused for its shape first).
+                        "required": list(REQUIRED),
+                        "missing": [],
+                        "pending": [],
+                        "failed": [],
+                    }
+                ]
+            },
             "did not succeed",
         ),
         ({"decisions": [{**MERGE, "proposal_eligible": False}]}, "ends with a 'merge'"),
@@ -1268,6 +1283,13 @@ MAY_HOLD = {
 }
 
 
+GENERIC = "the record holds a value of an unexpected shape"
+DIGEST_ONLY = (
+    "is not bound to the evidence its approver was given",
+    "is not the evidence the merge was decided on",
+)
+
+
 def _at(node: object, path: tuple[object, ...]) -> object:
     for key in path:
         node = node[key]  # type: ignore[index]
@@ -1308,12 +1330,22 @@ def test_r06_7_a_malformed_value_anywhere_is_reported_and_never_raised() -> None
             assert all(isinstance(problem, str) for problem in found)
             checked += 1
             # Review 07: an empty list passed the assertions above. A replacement that
-            # changes the value is named, unless it is one of the values an accepted
-            # record may hold there.
+            # changes the value is refused, unless it is one of the values an accepted
+            # record may hold there. Review 08: refused by a problem of its own, not
+            # only by the catch-all for a value of an unexpected shape and, unless the
+            # value replaced is an evidence digest, not only by the evidence digest no
+            # longer matching. (Whether the problem names the very field is not
+            # checked: the problems name what is wrong with the record, which is not
+            # always one field.)
             original = _at(base, path)
             same = type(replacement) is type(original) and replacement == original
             if not same and (path[-1], repr(replacement)) not in MAY_HOLD:
                 assert found, f"{path} = {replacement!r} passed"
+                assert not all(GENERIC in problem for problem in found), (path, replacement)
+                if path[-1] != "evidence_sha256":
+                    assert not all(
+                        any(text in problem for text in DIGEST_ONLY) for problem in found
+                    ), (path, replacement, found)
     assert checked > 500
     # The review's own case is named, not only caught.
     data = accepted()

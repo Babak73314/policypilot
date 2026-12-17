@@ -544,7 +544,12 @@ def _stage_problems(stages: list[object]) -> list[str]:
         if not isinstance(stage, dict):
             problems.append(f"{where} is not an object")
             continue
-        if stage.get("stage") not in AGENT_OF or stage.get("agent") != AGENT_OF.get(stage["stage"]):
+        name = stage.get("stage")
+        if (
+            not isinstance(name, str)
+            or name not in AGENT_OF
+            or stage.get("agent") != AGENT_OF[name]
+        ):
             problems.append(f"{where}: unknown stage or agent")
         for key in ("started_at", "ended_at"):
             if not isinstance(stage.get(key), str) or not TIME.fullmatch(stage[key]):
@@ -560,9 +565,10 @@ def _stage_problems(stages: list[object]) -> list[str]:
             stage_id.startswith(prefix) and re.fullmatch("[0-9a-f]+", stage_id.removeprefix(prefix))
         ):
             problems.append(f"{where}: 'stage_id' is not the id of this stage and round")
-        if stage.get("stage_id") in seen:
-            problems.append(f"{where}: its stage id is used twice")
-        seen.add(stage.get("stage_id"))
+        if isinstance(stage.get("stage_id"), str):
+            if stage["stage_id"] in seen:
+                problems.append(f"{where}: its stage id is used twice")
+            seen.add(stage["stage_id"])
         started, ended = stage.get("started_at"), stage.get("ended_at")
         if isinstance(started, str) and isinstance(ended, str) and ended < started:
             problems.append(f"{where}: it ended before it started")
@@ -777,6 +783,16 @@ def _validate_run(
         for index, entry in enumerate(entries if isinstance(entries, list) else []):
             if not isinstance(entry, dict) or not _whole(entry.get("round")):
                 problems.append(f"{key}[{index}] does not name its round")
+            elif key == "checks":
+                # A judged poll (one with results) carries the four lists; a poll that
+                # was refused or did not finish carries an error instead.
+                for listed in ("required", "missing", "pending", "failed"):
+                    names = entry.get(listed)
+                    if (names is None and "results" not in entry) or (
+                        isinstance(names, list) and all(isinstance(n, str) for n in names)
+                    ):
+                        continue
+                    problems.append(f"checks[{index}]: '{listed}' is not a list of check names")
     pull = data.get("pull_request")
     url = field(pull, "url")
     if (
