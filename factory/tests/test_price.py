@@ -651,29 +651,49 @@ def give_kestrel_a_new_version(tree: Path) -> None:
     end = text.find("\n  - code: ", start + 1)
     end = len(text) if end < 0 else end
     block = text[start:end]
-    version = re.search(r'\n      version: "(\d{4})\.(\d+)"', block)
+    version = re.search(r'\n      version: "([^"\n]*)"', block)
     effective = re.search(r'\n      effective_from: "(\d{4})-(\d{2}-\d{2})"', block)
     rate = re.search(r'"40-49": \{non_smoker: "(\d+\.\d{3})"', block)
     assert version, "the Kestrel block has no version"
     assert effective, "the Kestrel block has no date"
     assert rate, "the Kestrel block has no rate for 40-49"
-    history = json.loads((tree / price.HISTORY_FILE).read_text(encoding="utf-8"))
-    taken = {
-        entry["version"] for entry in history["tables"] if entry["product"] == "KESTREL-TERM-20"
-    }
-    year, number = version.group(1), int(version.group(2))
-    while f"{year}.{number}" in taken or number == int(version.group(2)):
-        number += 1
+    assert price.TABLE_VERSION.fullmatch(version.group(1)), version.group(1)
+    taken = set(kestrel_versions(tree))
+    following = next_free_version(version.group(1), taken)
     raised = f"{Decimal(rate.group(1)) + Decimal('0.010'):.3f}"
     later = a_year_later(f"{effective.group(1)}-{effective.group(2)}")
     for old, new in (
-        (version.group(0), f'\n      version: "{year}.{number}"'),
+        (version.group(0), f'\n      version: "{following}"'),
         (effective.group(0), f'\n      effective_from: "{later}"'),
         (rate.group(0), f'"40-49": {{non_smoker: "{raised}"'),
     ):
         block = block.replace(old, new, 1)
     products.write_text(text[:start] + block + text[end:], encoding="utf-8")
     append_history(tree, "KESTREL-TERM-20")
+
+
+def next_free_version(current: str, taken: set[str]) -> str:
+    """A version after `current` that `taken` does not hold, in the gate's grammar for
+    a rate-table version (`price.TABLE_VERSION`), whatever form `current` has: a number
+    at its end is counted on ("2026.1" gives "2026.2", "2026.2-rc1" gives "2026.2-rc2"),
+    and a version that does not end in a number gets one ("2026.2-final" gives
+    "2026.2-final-1"). Review 11, finding 15: the helper read only a year and a number."""
+    ending = re.fullmatch(r"(.*?)(\d+)", current)
+    stem, number = (ending.group(1), int(ending.group(2))) if ending else (f"{current}-", 0)
+    number += 1
+    while f"{stem}{number}" in taken or f"{stem}{number}" == current:
+        number += 1
+    following = f"{stem}{number}"
+    assert price.TABLE_VERSION.fullmatch(following), following
+    return following
+
+
+def test_r11_15_the_next_version_keeps_the_form_of_the_current_one() -> None:
+    assert next_free_version("2026.1", {"2026.1"}) == "2026.2"
+    assert next_free_version("2026.1", {"2026.1", "2026.2"}) == "2026.3"
+    assert next_free_version("2026.2-rc1", {"2026.1", "2026.2-rc1"}) == "2026.2-rc2"
+    assert next_free_version("2026.2-final", {"2026.2-final"}) == "2026.2-final-1"
+    assert next_free_version("v9", set()) == "v10"
 
 
 def a_year_later(day: str) -> str:
@@ -887,3 +907,54 @@ def test_r09_17_the_catalog_tests_hold_after_a_legitimate_kestrel_upgrade(
     after = current_tables_are_recorded(second)
     assert set(before) < set(after)
     assert len(after) == len(before) + 1
+
+
+def set_kestrel_version(tree: Path, version: str) -> None:
+    """Give Kestrel Term Life 20 the version `version` and record its table in the
+    history, as a legitimate release of that version would."""
+    products = tree / "data/seed/products.yaml"
+    text = products.read_text(encoding="utf-8")
+    start = text.index("  - code: KESTREL-TERM-20\n")
+    end = text.find("\n  - code: ", start + 1)
+    end = len(text) if end < 0 else end
+    block, found = re.subn(
+        r'\n      version: "[^"\n]*"', f'\n      version: "{version}"', text[start:end], count=1
+    )
+    assert found == 1
+    products.write_text(text[:start] + block + text[end:], encoding="utf-8")
+    append_history(tree, "KESTREL-TERM-20")
+
+
+@pytest.mark.parametrize(
+    ("start", "expected"),
+    [
+        ("2026.2-rc1", ["2026.2-rc2", "2026.2-rc3"]),
+        ("2026.2-final", ["2026.2-final-1", "2026.2-final-2"]),
+    ],
+)
+def test_r11_15_the_catalog_fixture_starts_from_any_version_the_gate_accepts(
+    tree: Path, start: str, expected: list[str]
+) -> None:
+    """Review 11, finding 15: from a Kestrel version that the gate accepts but that is
+    not a year and a number ("2026.2-rc1"), with its history entry, the price gate
+    passed and the catalog fixture failed ("the Kestrel block has no version"). The
+    fixture now reads any version in the gate's grammar; the versions it gives are
+    written out here, not computed by it."""
+    set_kestrel_version(tree, start)
+    first = take_snapshot(tree, sys.executable)
+    assert price.history_problems(first, first) == []
+    known = kestrel_versions(tree)
+    assert known[-1] == start
+    give_kestrel_a_new_version(tree)
+    one = take_snapshot(tree, sys.executable)
+    give_kestrel_a_new_version(tree)
+    two = take_snapshot(tree, sys.executable)
+    versions = [
+        taken["products"]["KESTREL-TERM-20"]["rate_table_version"]  # type: ignore[index]
+        for taken in (one, two)
+    ]
+    assert versions == expected
+    assert kestrel_versions(tree) == [*known, *expected]
+    assert price.history_problems(first, one) == []
+    assert price.history_problems(one, two) == []
+    current_tables_are_recorded(two)
