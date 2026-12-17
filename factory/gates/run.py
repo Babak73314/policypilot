@@ -425,23 +425,25 @@ def _events(pull: ApiSource, repository: str, number: int) -> list[object] | Non
         return None
 
 
-def _stale(pull: ApiSource, repository: str, number: int, label: str, changed: object) -> bool:
-    # Too many events to read: withdrawing is the careful side.
-    return approval.is_stale(_events(pull, repository, number) or [], label, changed)
-
-
 def _after_removal(
-    pull: ApiSource, repository: str, number: int, label: str, looked: list[object] | None
+    pull: ApiSource,
+    repository: str,
+    number: int,
+    label: str,
+    first: list[object] | None,
+    looked: list[object] | None,
 ) -> tuple[Status, str]:
     """Look at the events once more after removing the label. The API removes a label by
     its name: a person who added it again between the last look and the removal lost that
-    addition too, and the job fails so that this shows."""
+    addition too, and the job fails so that this shows. The three listings (the first
+    look, the look just before the removal, the look after it) are reconciled in turn:
+    what could not be told in the first stays untold, however the later two agree."""
     withdrawn = (
         f"The '{label}' label was withdrawn: the head commit changed after it was added. "
         "A person adds it again after reviewing the new commit."
     )
     later = _events(pull, repository, number)
-    if looked is None or later is None:
+    if first is None or looked is None or later is None:
         # What happened cannot be told, so the job does not say all is well: a person
         # looks at the label before merging.
         return "fail", (
@@ -450,12 +452,19 @@ def _after_removal(
             "and adds it again if it was lost."
         )
     added_meanwhile = approval.new_additions(looked, later, label)
-    if added_meanwhile is None:
-        # An event that cannot be read, or one that was listed before and is not now:
-        # what happened to the label cannot be told either.
+    if (
+        added_meanwhile is None
+        or approval.unclear_additions(first, label)
+        or approval.unclear_additions(looked, label)
+        or approval.new_additions(first, looked, label) is None
+    ):
+        # An event that cannot be read in any of the three listings, or one that was
+        # listed before and is not now, or is listed again as another event: what
+        # happened to the label cannot be told either.
         return "fail", (
             f"{withdrawn} The pull request's events could not all be read, or an event "
-            "listed before the removal is missing after it, so this job cannot tell "
+            "listed in an earlier look is missing from a later one or changed in it, so "
+            "this job cannot tell "
             "whether the label was added again while it was being removed, and fails: "
             "a person checks the label and adds it again if it was lost."
         )
@@ -485,7 +494,10 @@ def run_reset(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRes
     elif event.get("action") not in approval.HEAD_CHANGES:
         summary = f"The head commit did not change; the '{label}' label stays."
     else:
-        if _stale(pull, repository, number, label, pull_request.get("updated_at")):
+        # Too many events to read: withdrawing is the careful side. The listing is kept,
+        # and reconciled with the later ones after a removal.
+        first = _events(pull, repository, number)
+        if approval.is_stale(first or [], label, pull_request.get("updated_at")):
             # Look once more just before removing it: a person may have added the label
             # again, to this head, in the meantime.
             now = pull.pull_request()
@@ -500,7 +512,7 @@ def run_reset(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRes
                 # label again, and the removal by name would take that addition too. The
                 # look after the removal makes that show (see approval.py).
                 transport.delete(f"repos/{repository}/issues/{number}/labels/{label}")
-                status, summary = _after_removal(pull, repository, number, label, looked)
+                status, summary = _after_removal(pull, repository, number, label, first, looked)
             else:
                 summary = f"The '{label}' label was added again after this change; it stays."
         else:

@@ -1261,3 +1261,64 @@ def test_r10_13_the_reset_does_not_reconcile_an_unreadable_or_doubled_event(
     )
     assert (code, canned.deleted) == (1, [LABEL_PATH])
     assert "could not all be read" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "an event with a blank type in the first listing",
+        "one id twice in the first listing",
+        "an event whose time changed after the first listing",
+        "the three listings agree",
+    ],
+)
+def test_r11_12_the_reset_keeps_what_its_first_listing_could_not_tell(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    """Review 11, finding 12: the reset reduced its first listing of events to whether
+    the label was stale and dropped it, so an unreadable event, a doubled id or a time
+    that changed in that listing was forgotten once the two later listings agreed: the
+    label was removed and the job passed. The first listing is now reconciled with the
+    look before the removal, and what it could not tell fails the job."""
+    old_approval = {
+        "id": 11,
+        "event": "labeled",
+        "label": {"name": LABEL},
+        "created_at": "2026-12-16T09:00:00Z",
+    }
+    base: list[object] = [
+        {"id": 10, "event": "committed", "created_at": "2026-12-16T08:00:00Z"},
+        old_approval,
+    ]
+    at = "2026-12-16T10:04:00Z"
+    removal = {"id": 13, "event": "unlabeled", "label": {"name": LABEL}, "created_at": at}
+    first: list[object] = base
+    if case.startswith("an event with a blank type"):
+        first = [*base, {"id": 12, "event": "  ", "label": {"name": LABEL}, "created_at": at}]
+    elif case.startswith("one id twice"):
+        first = [*base, old_approval]
+    elif case.startswith("an event whose time changed"):
+        first = [base[0], {**old_approval, "created_at": "2026-12-16T09:30:00Z"}]
+    on, off = {"labels": [{"name": LABEL}]}, {"labels": []}
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(first, base, [*base, removal]),
+        pull=Then(on, on, off),
+    )
+    out = capsys.readouterr().out
+    assert canned.deleted == [LABEL_PATH]
+    if case == "the three listings agree":
+        assert code == 0, out
+        assert "was withdrawn" in out
+    else:
+        assert code == 1, out
+        assert "could not all be read" in out
