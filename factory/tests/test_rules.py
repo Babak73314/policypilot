@@ -22,6 +22,9 @@ DIFF_SHA = "d" * 64
 VERIFY_FILE_SHA = "9" * 64
 INPUTS_SHA = "8" * 64
 PUBLISHED = "c" * 40
+DECISION_FILE_SHA = "7" * 64
+DESTINATION_SHA = "6" * 64
+BASE = "b" * 40
 REVIEWED = "a" * 40
 
 
@@ -94,7 +97,12 @@ def evidence(
         "returns": returns,
         "base_source": "fetched",
         "repository": "owner/name",
-        "pull_request": {"number": 7, "url": None, "repository": "owner/name"},
+        "destination_sha256": DESTINATION_SHA,
+        "pull_request": {
+            "number": 7,
+            "url": "https://github.com/owner/name/pull/7",
+            "repository": "owner/name",
+        },
         "published": {"branch": "factory/20261201-0900-add-note", "head": PUBLISHED},
         "gates": [],
         "verify": [],
@@ -109,6 +117,7 @@ def evidence(
                 "passed": True,
                 "gates": results,
                 "diff_sha256": DIFF_SHA,
+                "base_commit": BASE,
             }
         ]
     if verdict is not None:
@@ -613,7 +622,7 @@ def stage(name: str, round_number: int = 1) -> dict[str, object]:
         "stage_id": f"{name}-{round_number}-0000",
         "started_at": "2026-12-01T09:00:00Z",
         "ended_at": "2026-12-01T09:01:00Z",
-        "time_source": "hooks",
+        "time_source": rules.TIME_SOURCES[0],
         "tokens": None,
         "tokens_note": "none",
         "cost_usd": None,
@@ -639,6 +648,8 @@ MERGE = {
     "model_independence": "not established",
     "impl": IMPL,
     "inputs_sha256": INPUTS_SHA,
+    "changed_by_rule": [],
+    "file_sha256": DECISION_FILE_SHA,
 }
 
 
@@ -651,7 +662,7 @@ def accepted() -> dict[str, object]:
             "run": "20261201-0900-add-note",
             "created_at": "2026-12-01T09:00:00Z",
             "ended_at": "2026-12-01T09:30:00Z",
-            "base_commit": "b" * 40,
+            "base_commit": BASE,
             "branch": "factory/20261201-0900-add-note",
             "intent_sha256": "0" * 64,
             "spec": {"sha256": "5" * 64, "price_change": False, "high_risk_paths": []},
@@ -1222,6 +1233,24 @@ def test_r06_7_a_contradiction_validate_used_to_accept_is_named(change: str, pro
 MALFORMED: list[object] = [None, [], {}, "x", 1.5, [[1]], {"a": [1]}, -1, True]
 
 
+# What an accepted record may hold in these places besides what `accepted()` holds: no
+# time on a run that has its outcome but has not been closed yet, no token or cost
+# figure (left empty, with the reason), and any text as the reason.
+MAY_HOLD = {
+    ("ended_at", "None"),
+    ("tokens", "None"),
+    ("cost_usd", "None"),
+    ("tokens_note", "'x'"),
+    ("cost_note", "'x'"),
+}
+
+
+def _at(node: object, path: tuple[object, ...]) -> object:
+    for key in path:
+        node = node[key]  # type: ignore[index]
+    return node
+
+
 def test_r06_7_a_malformed_value_anywhere_is_reported_and_never_raised() -> None:
     """The review's case: a list-valued run id raised TypeError. Every value of the
     record, at every depth, is replaced in turn with values of other shapes."""
@@ -1255,8 +1284,76 @@ def test_r06_7_a_malformed_value_anywhere_is_reported_and_never_raised() -> None
             assert isinstance(found, list)
             assert all(isinstance(problem, str) for problem in found)
             checked += 1
+            # Review 07: an empty list passed the assertions above. A replacement that
+            # changes the value is named, unless it is one of the values an accepted
+            # record may hold there.
+            original = _at(base, path)
+            same = type(replacement) is type(original) and replacement == original
+            if not same and (path[-1], repr(replacement)) not in MAY_HOLD:
+                assert found, f"{path} = {replacement!r} passed"
     assert checked > 500
     # The review's own case is named, not only caught.
     data = accepted()
     rules.dicts(rules.dicts(data, "checks")[-1], "results")[0]["run"] = [1]
     assert any("not tied to one run, attempt and job" in p for p in validate_run(data, REQUIRED))
+
+
+# ----------------------------------------------------- review 07: finding 10, on the record alone
+
+
+def required_twice(**changed: object) -> dict[str, object]:
+    """A poll whose second required result reuses the first one's job or run."""
+    first, second = (required_result(name) for name in REQUIRED)
+    return green_checks(results=[first, {**second, **changed}])
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        ({"decisions": [{**MERGE, "changed_by_rule": ["x"]}]}, "a rule changed"),
+        ({"decisions": [{**MERGE, "changed_by_rule": None}]}, "a rule changed"),
+        ({"decisions": [{**MERGE, "file_sha256": None}]}, "decision.md it left"),
+        ({"published": None}, "the commit it published on its own branch"),
+        (
+            {"published": {"branch": "factory/other", "head": PUBLISHED}},
+            "the commit it published on its own branch",
+        ),
+        ({"destination_sha256": None}, "the repository and the destination"),
+        ({"repository": None}, "the repository and the destination"),
+        ({"checks": [green_checks(head_commit="1" * 40)]}, "another commit or pull request"),
+        ({"checks": [green_checks(pull_request=8)]}, "another commit or pull request"),
+        ({"checks": [green_checks(), {**green_checks(), "round": 2}]}, "a later round"),
+        ({"checks": [required_twice(job=10001)]}, "name one job"),
+        ({"checks": [required_twice(run=100, job=10002)]}, "name one run"),
+    ],
+)
+def test_r07_10_an_accepted_record_agrees_with_itself(
+    change: dict[str, object], problem: str
+) -> None:
+    """Each change with the evidence digest recomputed, as a record written to look
+    consistent would have it."""
+    data = accepted()
+    data.update(change)
+    for entry in rules.dicts(data, "stages") + rules.dicts(data, "decisions"):
+        entry.pop("evidence_sha256", None)
+    bind_evidence(data)
+    found = validate_run(data, REQUIRED)
+    assert any(problem in item for item in found), found
+
+
+def test_r07_10_the_gates_judged_the_runs_own_base() -> None:
+    data = accepted()
+    gates = rules.dicts(data, "gates")[0]
+    gates["base_commit"] = "1" * 40
+    for entry in rules.dicts(data, "stages") + rules.dicts(data, "decisions"):
+        entry.pop("evidence_sha256", None)
+    bind_evidence(data)
+    assert "the gates judged the work against another base than the run's" in validate_run(data)
+
+
+def test_r07_10_a_shared_job_blocks_the_merge_before_it_is_recorded() -> None:
+    """The same rule holds when the merge is decided, not only when a record is read."""
+    data = evidence(checks_passed=None)
+    data["checks"] = [required_twice(job=10001)]
+    blockers = rules.merge_blockers(data, 1, IMPL, list(REQUIRED))
+    assert any("name one job" in blocker for blocker in blockers), blockers

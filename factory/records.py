@@ -51,11 +51,13 @@ from factory.gates.policy import Policy, load_policy
 from factory.gates.spec import RUN_ID, SPEC_FILE, SpecError, parse_spec
 from factory.rules import (
     AGENT_OF,
+    COMMIT_ID,
     DECISIONS,
     FETCHED,
     OUTCOMES,
     SCHEMA,
     TIME,
+    TIME_SOURCES,
     TOKEN_KEYS,
     VERDICTS,
     decide,
@@ -1070,7 +1072,7 @@ def cmd_end(args: argparse.Namespace) -> None:
     if timed:
         stage["started_at"] = min(str(entry["started_at"]) for entry in timed)
         stage["ended_at"] = max(str(entry["ended_at"]) for entry in timed)
-        stage["time_source"] = "SubagentStart and SubagentStop hooks"
+        stage["time_source"] = TIME_SOURCES[0]
         usages = [entry.get("usage") for entry in involved]
         counted = [field(usage, "tokens") for usage in usages]
         # A total only when every agent of the stage finished inside it and reported
@@ -1091,7 +1093,7 @@ def cmd_end(args: argparse.Namespace) -> None:
     else:
         stage["started_at"] = str(active.get("stage_started_at"))
         stage["ended_at"] = state.now()
-        stage["time_source"] = "the record tool's begin and end calls (no hook record was found)"
+        stage["time_source"] = TIME_SOURCES[1]
         stage["tokens_note"] = (
             "No SubagentStart and SubagentStop record was found for this stage, so no token "
             "count is available."
@@ -1974,6 +1976,7 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
             "model_independence": independence,
             "head_commit": head,
             "impl": impl,
+            "file_sha256": sha256_of(run_folder(rules, run) / "decision.md"),
         }
     )
     if recorded == "return":
@@ -2046,6 +2049,7 @@ def record_escalation(
             "proposal_eligible": False,
             "head_commit": git("rev-parse", "HEAD"),
             "impl": implementation(rules, run),
+            "file_sha256": sha256_of(run_folder(rules, run) / "decision.md"),
         }
     )
     data["outcome"] = "escalated"
@@ -2239,8 +2243,19 @@ def repository_problems(rules: Policy, run: str, data: object) -> list[str] | No
         "the commit the decision was recorded for": field(field(data, "reviewed"), "commit"),
     }
     problems: list[str] = []
-    for what, commit in named.items():
-        if not isinstance(commit, str) or git_try("cat-file", "-e", f"{commit}^{{commit}}")[0]:
+    base = field(data, "base_commit")
+    contract = field(field(data, "contract"), "commit")
+    # Shapes first: no value from the record reaches a Git command unless it is a commit
+    # id, so a malformed one is reported, never raised.
+    for what, commit in {
+        **named,
+        "the run's base commit": base,
+        "the commit that fixed the contract": contract,
+        "the base the gates judged against": field(gates, "base_commit"),
+    }.items():
+        if not isinstance(commit, str) or not COMMIT_ID.fullmatch(commit):
+            problems.append(f"{what} is not a commit id: {json.dumps(commit)[:60]}")
+        elif git_try("cat-file", "-e", f"{commit}^{{commit}}")[0]:
             problems.append(f"{what} ({commit}) is not in this repository")
     if problems:
         return problems
@@ -2256,20 +2271,31 @@ def repository_problems(rules: Policy, run: str, data: object) -> list[str] | No
     reviewed = field(data, "reviewed")
     if implementation(rules, run, str(field(reviewed, "commit"))) != field(reviewed, "impl"):
         problems.append("the reviewed commit does not hold the implementation the record names")
-    # The contract: the base comes before the work, the intent and the spec at the gated
-    # and the reviewed commits are the ones the record names, and the history between
-    # them never touched either.
-    base = field(data, "base_commit")
-    if (
-        not isinstance(base, str)
-        or git_try("cat-file", "-e", f"{base}^{{commit}}")[0]
-        or git_try("merge-base", "--is-ancestor", base, str(chain[0]))[0]
-    ):
-        problems.append(f"the run's base commit ({base}) is not in this repository before the work")
+    # The contract: the base comes before the commit that fixed it, which comes before
+    # the work; nothing between the base and that commit is more than the intent and
+    # the spec; the intent and the spec at the contract, the gated and the reviewed
+    # commits are the ones the record names; and the history never touched either.
+    if field(gates, "base_commit") != base:
+        problems.append("the gates judged the work against another base than the run's")
+    if git_try("merge-base", "--is-ancestor", str(base), str(contract))[0]:
+        problems.append(f"the run's base commit ({base}) does not come before the contract")
+        return problems
+    if git_try("merge-base", "--is-ancestor", str(contract), str(chain[0]))[0]:
+        problems.append("the commit that fixed the contract does not come before the work")
         return problems
     folder = f"{rules.records}{run}"
+    contract_files = {f"{folder}/intent.md", f"{folder}/{SPEC_FILE}"}
+    if early := [
+        path
+        for path in touched_since(rules, run, str(base), str(contract))
+        if path not in contract_files
+    ]:
+        problems.append(
+            "the commits before the contract was fixed change more than the intent and the "
+            "spec: " + ", ".join(early[:10])
+        )
     head = _INTENT_HEAD.format(run=run).encode("utf-8")
-    for what, commit in (("gated", chain[0]), ("reviewed", chain[-1])):
+    for what, commit in (("contract", contract), ("gated", chain[0]), ("reviewed", chain[-1])):
         spec = git_bytes("show", f"{commit}:{folder}/{SPEC_FILE}")
         if spec is None or hashlib.sha256(spec).hexdigest() != field(field(data, "spec"), "sha256"):
             problems.append(f"the {what} commit does not hold the spec the record checked")
@@ -2288,6 +2314,45 @@ def repository_problems(rules: Policy, run: str, data: object) -> list[str] | No
         checks, "impl"
     ):
         problems.append("the commit whose checks were read does not hold their implementation")
+    spec = git_bytes("show", f"{contract}:{folder}/{SPEC_FILE}")
+    existing = git_bytes("ls-tree", "-r", "-z", "--name-only", str(contract))
+    if spec is not None and existing is not None:
+        names = [part.decode("utf-8", "surrogateescape") for part in existing.split(b"\0") if part]
+        text = spec.decode("utf-8", errors="replace")
+        problems += spec_metadata_problems(rules, run, data, text, names)
+    return problems
+
+
+def spec_metadata_problems(
+    rules: Policy, run: str, data: object, text: str, existing: Sequence[str] | None
+) -> list[str]:
+    """Whether what the record says about its checked spec is what the spec says: its
+    run, title, price change and allowed paths, and, given the files that `existing`
+    lists at the commit that fixed the contract, the high-risk paths those reach."""
+    recorded = field(data, "spec")
+    try:
+        spec = parse_spec(text)
+    except SpecError as error:
+        return [f"the checked spec does not parse: {error}"]
+    problems: list[str] = []
+    if spec.run != run:
+        problems.append(f"the checked spec names run {spec.run}")
+    said: list[tuple[str, object]] = [
+        ("title", spec.title),
+        ("price_change", spec.price_change),
+        ("allowed_paths", list(spec.allowed_paths)),
+    ]
+    if existing is not None:
+        high = {
+            entry.path
+            for allowed in spec.allowed_paths
+            for entry in rules.high
+            if patterns.reaches(allowed, entry.path, existing)
+        }
+        said.append(("high_risk_paths", sorted(high)))
+    for key, value in said:
+        if field(recorded, key) != value:
+            problems.append(f"the record's '{key}' of its spec is not what the spec says")
     return problems
 
 
@@ -2318,6 +2383,13 @@ def cmd_validate(args: argparse.Namespace) -> None:
             verdicts = dicts(data, "verify")
             if not verdicts or sha256_of(folder / "verify.md") != verdicts[-1].get("file_sha256"):
                 problems.append(f"{folder.name}: verify.md is not the record the last verdict left")
+            decisions = dicts(data, "decisions")
+            if not decisions or sha256_of(folder / "decision.md") != decisions[-1].get(
+                "file_sha256"
+            ):
+                problems.append(
+                    f"{folder.name}: decision.md is not the record the last decision left"
+                )
             found = repository_problems(rules, folder.name, data)
             if found is None:
                 print(f"{folder.name}: the Git history it names was not checked (shallow clone)")
@@ -2339,6 +2411,12 @@ def cmd_validate(args: argparse.Namespace) -> None:
             not spec_file.is_file() or sha256_of(spec_file) != spec_digest
         ):
             problems.append(f"{folder.name}: spec.md is not the spec the record checked")
+        elif spec_digest is not None:
+            text = spec_file.read_text(encoding="utf-8", errors="replace")
+            problems += [
+                f"{folder.name}: {problem}"
+                for problem in spec_metadata_problems(rules, folder.name, data, text, None)
+            ]
     for problem in problems:
         print(problem)
     if problems:

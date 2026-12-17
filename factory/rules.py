@@ -45,12 +45,18 @@ TOKEN_KEYS = (
 # The run started from the protected branch as fetched from origin.
 FETCHED = "fetched"
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
-_SHA = re.compile(r"[0-9a-f]{40}")
+COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+_SHA = COMMIT_ID
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 # A GitHub repository, `owner/name`.
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # What `end` writes into a verify or approve stage whose result the hook captured.
 CAPTURED = "captured by the SubagentStop hook"
+# Where a stage's times come from: the two values the record tool writes.
+TIME_SOURCES = (
+    "SubagentStart and SubagentStop hooks",
+    "the record tool's begin and end calls (no hook record was found)",
+)
 
 
 def keyword(message: str, name: str, allowed: Sequence[str]) -> str | None:
@@ -148,6 +154,20 @@ def checks_blockers(checks: object, required: Sequence[str]) -> list[str]:
     for workflow, seen in sorted(runs.items()):
         if len(seen) > 1:
             problems.append(f"The required jobs of {workflow} come from more than one run.")
+    # One job, and one run, is never the evidence of two required checks or workflows.
+    jobs: dict[str, list[str]] = {}
+    owners: dict[str, set[str]] = {}
+    for item in dicts(checks, "results"):
+        if item.get("required") is True:
+            name = str(item.get("name"))
+            jobs.setdefault(repr(item.get("job")), []).append(name)
+            owners.setdefault(repr(item.get("run")), set()).add(name.split("/", 1)[0])
+    for names in jobs.values():
+        if len(names) > 1:
+            problems.append(f"The required checks {', '.join(sorted(names))} name one job.")
+    for workflows in owners.values():
+        if len(workflows) > 1:
+            problems.append(f"The workflows {', '.join(sorted(workflows))} name one run.")
     if field(checks, "required") != list(required):
         problems.append("The checks were read against another list of required checks.")
     for name in required:
@@ -486,6 +506,14 @@ def _stage_problems(stages: list[object]) -> list[str]:
         for key in ("stage_id", "time_source", "tokens_note", "cost_note"):
             if not isinstance(stage.get(key), str) or not stage[key]:
                 problems.append(f"{where}: '{key}' is missing")
+        if stage.get("time_source") not in TIME_SOURCES:
+            problems.append(f"{where}: 'time_source' is not one the record tool writes")
+        prefix = f"{stage.get('stage')}-{stage.get('round')}-"
+        stage_id = str(stage.get("stage_id"))
+        if not (
+            stage_id.startswith(prefix) and re.fullmatch("[0-9a-f]+", stage_id.removeprefix(prefix))
+        ):
+            problems.append(f"{where}: 'stage_id' is not the id of this stage and round")
         if stage.get("stage_id") in seen:
             problems.append(f"{where}: its stage id is used twice")
         seen.add(stage.get("stage_id"))
@@ -495,9 +523,7 @@ def _stage_problems(stages: list[object]) -> list[str]:
         if not _whole(stage.get("round")):
             problems.append(f"{where}: 'round' is not a round number")
         captured = stage.get("agents_captured")
-        if captured is not None and not (
-            isinstance(captured, int) and not isinstance(captured, bool) and captured >= 0
-        ):
+        if not (isinstance(captured, int) and not isinstance(captured, bool) and captured >= 0):
             problems.append(f"{where}: 'agents_captured' is not a count")
         if stage.get("stage") in ("verify", "approve"):
             digest = stage.get("result_sha256")
@@ -545,16 +571,43 @@ def _accepted_round_problems(
     problems: list[str] = []
     round_number = last.get("round")
     if data.get("rounds") != round_number or any(
-        isinstance(later := stage.get("round"), int)
-        and isinstance(round_number, int)
-        and later > round_number
-        for stage in dicts(data, "stages")
+        not isinstance(later := entry.get("round"), int)
+        or not isinstance(round_number, int)
+        or later > round_number
+        for key in ("stages", "gates", "verify", "checks", "decisions")
+        for entry in dicts(data, key)
     ):
-        problems.append("the accepted round is not the run's last round")
+        problems.append(
+            "the accepted round is not the run's last round: the record holds evidence of "
+            "a later round"
+        )
+    if last.get("changed_by_rule") != []:
+        problems.append("a merge was recorded although a rule changed the approver's proposal")
+    published = data.get("published")
+    if not (
+        isinstance(published, dict)
+        and _SHA.fullmatch(str(published.get("head")))
+        and published.get("branch") == data.get("branch")
+    ):
+        problems.append("an accepted run names the commit it published on its own branch")
+    if not isinstance(data.get("repository"), str) or not isinstance(
+        data.get("destination_sha256"), str
+    ):
+        problems.append(
+            "an accepted run names the repository and the destination it was published to"
+        )
     if data.get("risk") != "low":
         problems.append("an accepted run records a risk other than low")
     gates, verify = latest(data, "gates", round_number), latest(data, "verify", round_number)
     checks = latest(data, "checks", round_number)
+    if field(gates, "base_commit") != data.get("base_commit"):
+        problems.append("the gates judged the work against another base than the run's")
+    if not _HEX64.fullmatch(str(last.get("file_sha256"))):
+        problems.append("the merge does not name the decision.md it left")
+    if field(checks, "head_commit") != field(published, "head") or field(
+        checks, "pull_request"
+    ) != field(data.get("pull_request"), "number"):
+        problems.append("the checks were read for another commit or pull request than published")
     if (
         field(verify, "diff_sha256") != field(gates, "diff_sha256")
         or field(verify, "impl") != field(gates, "impl")
@@ -654,6 +707,19 @@ def _validate_run(
         problems.append("the run has ended without an outcome")
     stages = data.get("stages")
     problems += _stage_problems(stages if isinstance(stages, list) else [])
+    for key in ("gates", "verify", "checks", "decisions"):
+        entries = data.get(key)
+        for index, entry in enumerate(entries if isinstance(entries, list) else []):
+            if not isinstance(entry, dict) or not _whole(entry.get("round")):
+                problems.append(f"{key}[{index}] does not name its round")
+    pull = data.get("pull_request")
+    url = field(pull, "url")
+    if (
+        pull is not None
+        and url is not None
+        and (url != f"https://github.com/{field(pull, 'repository')}/pull/{field(pull, 'number')}")
+    ):
+        problems.append("the pull request's address is not the one GitHub gives it")
     if problems:
         return problems
 
@@ -789,8 +855,12 @@ def _validate_run(
                 f"an accepted run went through every stage; missing: {', '.join(missing)}"
             )
         number = field(data.get("pull_request"), "number")
-        if isinstance(number, bool) or not isinstance(number, int):
-            problems.append("an accepted run has a pull request")
+        if (
+            isinstance(number, bool)
+            or not isinstance(number, int)
+            or not isinstance(field(data.get("pull_request"), "url"), str)
+        ):
+            problems.append("an accepted run has a pull request, with its address")
     elif outcome == "escalated" and (last is None or last.get("recorded") != "escalate"):
         problems.append("an escalated run ends with a recorded 'escalate'")
     elif (

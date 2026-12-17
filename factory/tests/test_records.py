@@ -20,7 +20,7 @@ import pytest
 from conftest import IDENTITY, REPO, git, spec_text, write
 from factory import records
 from factory.gates.policy import parse_policy
-from factory.rules import AGENT_OF, validate_run
+from factory.rules import AGENT_OF, dicts, evidence_digest, validate_run
 
 REQUIRED = parse_policy((REPO / "factory/policy.yaml").read_text(encoding="utf-8")).required_checks
 GITHUB_URL = "https://github.com/owner/name.git"
@@ -3062,3 +3062,129 @@ def test_r07_15_a_check_run_listed_twice_never_makes_a_complete_list(factory: Fa
     last = factory.record()["checks"][-1]  # type: ignore[index]
     assert last["complete_list"] is False
     assert last["passed"] is False
+
+
+# ------------------------------------------------------------- review 07: findings 10, 11
+
+
+def rebound(data: dict[str, object]) -> dict[str, object]:
+    """What a hand-written record would do to keep the decision bound to its evidence:
+    recompute the evidence digest after changing what it covers."""
+    last = dicts(data, "decisions")[-1]
+    digest = evidence_digest(data, last["round"], last["impl"])
+    last["evidence_sha256"] = digest
+    for stage in dicts(data, "stages"):
+        if stage.get("stage_id") == last.get("stage_id"):
+            stage["evidence_sha256"] = digest
+    return data
+
+
+def contradicted(factory: Factory, case: str, good: str) -> dict[str, object]:
+    data = json.loads(good)
+    gated = data["gates"][-1]["head_commit"]
+    if case == "base is the gated commit":
+        data["base_commit"] = data["gates"][-1]["base_commit"] = gated
+    elif case == "base is the commit before the gated one":
+        data["base_commit"] = data["gates"][-1]["base_commit"] = git(
+            factory.tree, "rev-parse", f"{gated}~1"
+        )
+    elif case == "base differs from the gates' base":
+        data["base_commit"] = gated
+    elif case == "gates judged a base that does not exist":
+        data["base_commit"] = data["gates"][-1]["base_commit"] = "0" * 40
+    elif case == "contract is the reviewed commit":
+        data["contract"]["commit"] = data["reviewed"]["commit"]
+    elif case == "spec title":
+        data["spec"]["title"] = "Another title"
+    elif case == "spec allowed paths":
+        data["spec"]["allowed_paths"] = ["docs/", "apps/"]
+    elif case == "a check of a later round":
+        data["checks"].append({**data["checks"][-1], "round": data["rounds"] + 1})
+    elif case == "a rule changed the merge":
+        data["decisions"][-1]["changed_by_rule"] = ["The verifier did not pass."]
+    elif case == "no destination digest":
+        data["destination_sha256"] = None
+    elif case == "checks of another pull request":
+        data["checks"][-1]["pull_request"] = 8
+    return rebound(data)
+
+
+CONTRADICTIONS = [
+    ("base is the gated commit", "does not come before the contract"),
+    ("base is the commit before the gated one", "does not come before the contract"),
+    ("base differs from the gates' base", "another base than the run's"),
+    ("gates judged a base that does not exist", "is not in this repository"),
+    ("contract is the reviewed commit", "does not come before the work"),
+    ("spec title", "the record's 'title' of its spec is not what the spec says"),
+    ("spec allowed paths", "the record's 'allowed_paths' of its spec is not what"),
+    ("a check of a later round", "evidence of a later round"),
+    ("a rule changed the merge", "a rule changed the approver's proposal"),
+    ("no destination digest", "names the repository and the destination"),
+    ("checks of another pull request", "another commit or pull request than published"),
+]
+
+
+def test_r07_10_validate_refuses_a_record_that_contradicts_itself_or_its_history(
+    factory: Factory,
+) -> None:
+    """The review's cases, each on its own, from one genuine accepted run: every one of
+    them passed 'validate' in a full clone."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record = factory.folder / "run.json"
+    good = record.read_text()
+    assert "well-formed" in factory.tool("validate")
+    for case, problem in CONTRADICTIONS:
+        record.write_text(json.dumps(contradicted(factory, case, good)))
+        assert problem in factory.tool("validate", expect=1), case
+    record.write_text(good)
+    assert "well-formed" in factory.tool("validate")
+
+
+def test_r07_10_decision_md_is_the_one_the_recorded_decision_left(factory: Factory) -> None:
+    """The review's case: decision.md replaced by an escalation under a recorded merge."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    assert "well-formed" in factory.tool("validate")
+    decision = factory.folder / "decision.md"
+    original = decision.read_text()
+    decision.write_text(original.replace("Recorded: merge", "Recorded: escalate"))
+    assert "decision.md is not the record the last decision left" in factory.tool(
+        "validate", expect=1
+    )
+    decision.write_text(original)
+    assert "well-formed" in factory.tool("validate")
+
+
+MALFORMED_COMMITS = ["a\u0000b", "--output=/tmp/x", "HEAD", 7, None, ["a" * 40]]
+
+
+def test_r07_11_a_malformed_commit_is_reported_not_raised(factory: Factory) -> None:
+    """The review's case: a base commit holding a NUL character made 'validate' raise
+    from subprocess. No value from the record reaches Git unless it is a commit id: a
+    NUL, an option, a ref name, a number, null and a list, in each of the four places
+    the record names a commit."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record = factory.folder / "run.json"
+    good = record.read_text()
+    for key in ("base_commit", "contract", "reviewed", "gates"):
+        for value in MALFORMED_COMMITS:
+            data = json.loads(good)
+            if key == "base_commit":
+                data["base_commit"] = value
+            elif key == "contract":
+                data["contract"]["commit"] = value
+            elif key == "reviewed":
+                data["reviewed"]["commit"] = value
+            else:
+                data["gates"][-1]["head_commit"] = value
+            record.write_text(json.dumps(data))
+            out = factory.tool("validate", expect=1)
+            assert "Traceback" not in out, (key, value)
+            assert "commit" in out, (key, value)
+    record.write_text(good)
+    assert "well-formed" in factory.tool("validate")
