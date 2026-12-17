@@ -3,18 +3,20 @@
 A small loop in which coding agents change this repository from a written intent, while
 deterministic checks decide what is acceptable and a person approves anything risky.
 
-> **Status on 16 December 2026: built and reviewed four times, not yet run.** The
+> **Status on 17 December 2026: built and reviewed five times, not yet run.** The
 > gates, the local guard, the record tool, the four agents and the skill exist, and
 > their unit tests pass. Independent reviews on 16 December 2026 found 24, then 30,
-> then 5, then 16 problems; the reviews and what was changed for each finding are in
+> then 5, then 16 problems, and on 17 December 2026 17 more in the fixes for the
+> fourth; the reviews and what was changed for each finding are in
 > [review 03](../docs/reviews/03-agent-factory-review.md),
-> [review 04](../docs/reviews/04-agent-factory-fixes-review.md) and
+> [review 04](../docs/reviews/04-agent-factory-fixes-review.md),
 > [report 05](../docs/reviews/05-agent-factory-remediation.md), which covers the 13
-> findings of the fourth review to be fixed before merging; three more wait for a later
-> pull request. Report 05 is written by the author of the fixes, not by a reviewer, and
-> the fixes have not been reviewed by anyone else yet. No factory run has taken place,
-> the hooks have not been exercised in a live Claude Code session, and the
-> base-anchored workflow has never run.
+> findings of the fourth review to be fixed before merging (three more wait for a later
+> pull request), and [review 06](../docs/reviews/06-agent-factory-remediation-review.md).
+> Report 05 and the triage of review 06 are written by the author of the fixes, and
+> the fixes for review 06 have not been reviewed by anyone else yet. No factory run
+> has taken place, the hooks have not been exercised in a live Claude Code session,
+> and the base-anchored workflow has never run.
 >
 > **The base-anchored workflow is allowed, and has not run yet.** Since 2 December
 > 2026 GitHub blocks `pull_request_target` in public repositories unless an Actions
@@ -107,9 +109,12 @@ run for another pull request at the same commit is not taken for it.
 `.claude/settings.json` runs `factory/hooks/guard.py` before tool calls. It denies
 reading `.env` files (in any letter case, by name, through a link or as a hard link to
 one), adding labels, pushing to `main` and merging. During a build it denies edits to
-high-risk paths, judged by the name given and by the file it resolves to, and to files
-with a second name (a hard link), and it denies a check or gate run that writes its
-output to a high-risk path. A factory agent pushes nothing, does not use `gh`, does not
+high-risk paths, judged by the name given (taken literally, quote characters included),
+by every name a symbolic link gives the file or a folder above it, and by the file it
+resolves to, and to files with a second name (a hard link); when a folder of the
+working tree cannot be read, a file's names cannot be told and the edit is denied. It
+denies a check or gate run that writes its output to a high-risk path. The spec writer
+may write and rewrite its run's spec, and nothing else. A factory agent pushes nothing, does not use `gh`, does not
 run the record tool and does not rewrite or move its branch, and only the builder runs
 commands. Each agent starts only while the record tool has begun its stage, and only
 with the prompt the tool printed, word for word. While a file named `factory/STOP`
@@ -148,38 +153,57 @@ What a recorded `merge` rests on (`factory/rules.py`):
   failure, not the earlier result.
 - `publish` sends only what the verifier read: it refuses, before pushing, when the
   work or the spec changed after the verdict. Origin must fetch from and push to one
-  and the same place.
+  and the same place, read byte for byte (a URL with a space or a control character
+  is refused). The run is bound to that place when it starts: the record names its
+  GitHub repository and keeps a digest of the URL, not the URL. Every push and every
+  read of the pull request and its checks goes to that repository and place only.
 - The run started from the protected branch as fetched from origin.
-- The verifier did not run on a model any builder of the run used, in any round. A
-  reported model is kept whether or not its token counts were complete; when no model
-  was reported, independence is recorded as "not established", never as confirmed.
-- Once the build has begun, the intent and the spec are fixed: a record commit may
-  change only `verify.md`, `decision.md` and `run.json`, staged or not, and `publish`
-  and `finish` refuse anything else. Every push (`publish`, `finish`, `abort`) goes
-  through one check: the exact commit, to the one place the run is bound to, and
-  nothing whose history since the verified commit touched more than those three
-  files, even if a later commit undid it. A run that cannot be published safely
-  keeps its record local.
-- A poll of the checks has a number and holds the record's lock; an older poll that
-  finishes after a newer one is dropped. A required workflow is resolved once per
-  poll to one run and attempt, with the event its file runs on
+- No verifier of the run ran on a model that a builder of the run used, up to the
+  accepted round. A reported model is kept whether or not its token counts were
+  complete, and when the agent is started again; when a builder or a verifier reported
+  none, independence is recorded as "not established", never as confirmed.
+- From `begin build`, before the builder is given its prompt, the intent and the spec
+  are fixed: the record names the commit that fixed them, a record commit may change
+  only `verify.md`, `decision.md` and `run.json`, staged or not, and no commit after
+  that may touch the spec, nor any commit after the first the intent. Every push
+  (`publish`, `finish`, `abort`) goes through one check: the exact commit, to the one
+  place the run is bound to, and nothing whose history since the verified commit
+  touched more than those three files, even if a later commit undid it. A merge commit
+  in that history is refused, since its own changes are not listed commit by commit.
+  A run that cannot be published safely keeps its record local.
+- `checks` notes a new poll before it reads the stop file, the policy or the record,
+  so a poll refused for any reason leaves no earlier poll that counts: a decision is
+  recorded only on the poll asked for last. A poll holds the record's lock; an older
+  poll that finishes after a newer one is dropped, and none writes to a run that has
+  closed. A required workflow is resolved once per poll to one run and attempt of
+  this pull request's branch into its base, with the event its file runs on
   (`pull_request_target` for the anchor, `pull_request` otherwise), and its jobs are
-  read from that attempt; a run or head that changes while it is read leaves the
-  poll unfinished.
-- The approver starts only on published work with a completed poll, and its
-  proposal is bound to a digest of what it was given: the work, the gate results, the
-  verdict, the pull request and its checks. A decision is recorded only while that
-  evidence is current; otherwise the approver is asked again, or the round ends with
-  the escalation `evidence-incomplete`.
+  read from that attempt. Runs that cannot be ordered (a missing or repeated number
+  or id), two jobs with one id, or a run, head or base commit that changes while it
+  is read leave the poll unfinished.
+- The approver starts only on published work with a poll that finished, green or not,
+  and its proposal is bound to a digest of what it was given: the work, the gate
+  results, the verdict, the pull request and its checks, and the three files it reads
+  (its inputs, the spec and `verify.md`, as written before it starts). A change to
+  them during its stage voids the stage; after it, the decision is not recorded. A
+  decision is recorded only while that evidence is current; otherwise the approver
+  is asked again, or the round ends with the escalation `evidence-incomplete`.
 - A final decision is final: nothing is recorded after it, `finish` checks it once
   more against what is committed, and `abort` withdraws it.
 
 `validate` checks an accepted record against these rules: the checks against their
-summary (each required check once, from one run), the stages and their captured
-results, the digests, and the decision against its evidence; in a full clone also the
-commits the record names and that only record files changed between them. These rules
-show that a record is consistent, not that it is authentic: a record can be written by
-hand, and the files a verdict rests on are local.
+summary (each required check once, from one run, from the event its workflow runs
+on, in a poll that finished), the stages and their captured results, the digests, the
+decision against its evidence and its approver's files, that the accepted round is the
+last, that the risk is low, that the verifier judged the diff the gates wrote, and that
+the recorded independence is the one the reported models give; `verify.md` must be the
+file the last verdict left. In a full clone also the commits the record names and that
+only record files changed between them, that the base commit exists and comes before
+them, that the gated and the reviewed commits hold the intent and the spec the record
+names, and that no commit touched them after the contract was fixed. A value of an
+unexpected shape is reported, not raised. These rules show that a record is
+consistent, not that it is authentic: a record can be written by hand, and the files
+a verdict rests on are local.
 
 Before the tool commits a run folder it looks, in what git stages, for contact details
 and credentials (`factory/public.py`): e-mail addresses, telephone numbers with a
@@ -199,7 +223,9 @@ secret of an unknown shape.
   not a security boundary; the gates are what a change cannot talk its way past.
 - The hook records that make a verdict count are files on the same machine. The guard
   keeps the agents from them by its best-effort rules; an orchestrator that runs its
-  own shell commands could still write them. They show that the tool was used as
+  own shell commands could still write them. The same holds for the files the
+  approver reads: their digests are taken when its stage begins and ends, so a change
+  made and undone in between is not seen. They show that the tool was used as
   designed; they are not proof against someone who controls the machine.
 - The price gate runs the change's code and compares what it returns. It detects a
   changed result, not code written to behave differently when observed, and it sees
@@ -222,8 +248,9 @@ secret of an unknown shape.
 - The approval reset withdraws a label added in the same second as a push: GitHub's
   times cannot order the two. It removes the label by name, so an addition made
   between its last look and the removal is removed too; it looks once more afterwards
-  and fails, which shows red, when it sees that. In both cases a person adds the label
-  again.
+  and fails, which shows red, when it sees that, and also when the events are more
+  than it reads (5,000), since it then cannot tell. It relies on GitHub listing every
+  label event, promptly, with its time. In each case a person adds the label again.
 - An answer about the label is true when it was read. The pull request job does not
   read it again after the pull request's code has run, because that step has no token
   on purpose; the run a withdrawal starts, the anchor and the person who merges do.
@@ -246,9 +273,14 @@ person's. Before pressing it:
 2. Add `human-approved` only after the last push. A push afterwards withdraws it.
 3. Wait for the runs that adding the label starts, for that head: `factory-gates` and
    `factory-anchor <number> <head>` (the anchor's run is listed under the base
-   branch's commit). Both must be green, and `factory-approval-reset` must not be red.
-4. Just before merging, check that the head is still the commit you reviewed and the
-   label is still on. If either changed, start again at step 1.
+   branch's commit). Both must be green, every other required check must be green for
+   the same head, and `factory-approval-reset` must not be red. A run's `finish` pushes
+   the final record as a new head, so its checks are the ones to read.
+4. Just before merging, check that the head is still the commit you reviewed, the
+   label is still on, and `main` has not moved since the checks ran (if it has, the
+   gates compared against the older `main`: run them again). If the head or the label
+   changed, start again at step 1. No label read is atomic with the merge; this look
+   is the last control.
 5. For the bootstrap pull request, which adds the factory, the anchor cannot run and
    `factory-gates` runs the pull request's own gate code. Read the workflows, the gate
    code and the policy yourself; its green check is the pull request's own claim.

@@ -475,3 +475,31 @@ history rules in `factory/gates/price.py` (`history_problems`), the evidence dig
 its use in `begin approve` and `record-decision`, the reset's look after removal in
 `factory/gates/run.py` (`_after_removal`), and whether the README's procedure and limits
 match what the code does.
+
+## Corrections after review 06 (17 December 2026)
+
+[Review 06](06-agent-factory-remediation-review.md) checked this report against the
+code. The text above is kept as written on 16 December 2026; these points correct it.
+
+- The statuses in the summary are the author's. Review 06 judged F09 and F11 fixed and
+  the other eleven partly fixed; its findings and their triage are in that record.
+- F01: "Each checks the bare remote as well" is not true of
+  `test_f01_validate_finds_a_spec_that_is_not_the_one_checked`, which publishes
+  nothing and looks at no remote.
+- F02: `test_f02_abort_after_a_refused_publication_pushes_nothing_unreviewed` did not
+  perform the refused publication its name describes. It does since `c91efb0`.
+- F05: "a pull request cannot add to that list" is wrong. A pull request can name, for
+  `pull_request_target`, a workflow that it adds itself; it cannot move a workflow the
+  base branch already requires. That only makes its own judgement stricter: no
+  `pull_request_target` run of a workflow the base branch does not hold can exist
+  before the merge, so the check stays missing. The wrong-event test served its runs
+  on an endpoint the tool did not read, so it passed without the event comparison; it
+  does not since `6f59c54`.
+- The table of tests run against the code before each fix: for `936f904`, the 14 new
+  tests of `test_records.py` failed during setup, because the canned API answers lacked
+  the endpoint the old code read, not because of the defects. The reviewer reproduced
+  the defects themselves with compatible answers. "28 of 31 fail" therefore counts
+  fixture failures as behaviour.
+- F09: `test_f09_the_committed_history_holds_every_table_of_the_real_catalog` held the
+  history to the current tables only, so the first legitimate new version would have
+  failed it. It was corrected in `c91efb0`.
