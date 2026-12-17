@@ -43,7 +43,6 @@ import stat
 import subprocess
 import sys
 import time
-import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -99,14 +98,15 @@ _REMOTE = re.compile(
     r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
     r"(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?"
 )
-# What a URL of 'origin' may not hold anywhere: whitespace of any script (the
-# no-break space as well as the ASCII space), and control, format, separator, private
-# or unassigned characters, which can make two different places look alike.
-_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp", "Zs"})
 
 
+# What a URL of 'origin' may hold: printable ASCII without the space, and nothing
+# else. Whitespace of any script, controls, and every character outside ASCII (the
+# no-break space, a combining grapheme joiner, a variation selector, a Hangul filler)
+# can make two different places look alike; a URL that needs another character can
+# carry it percent-encoded.
 def unsafe_in_url(value: str) -> bool:
-    return any(char.isspace() or unicodedata.category(char) in _UNSAFE_CATEGORIES for char in value)
+    return not all(0x21 <= ord(char) <= 0x7E for char in value)
 
 
 _MAX_MESSAGE = 20_000
@@ -783,7 +783,7 @@ def _exact_lines(*args: str, separator: bytes = b"\n") -> list[str]:
     if any(unsafe_in_url(value) for value in decoded):
         fail(
             "a URL of 'origin' holds whitespace or a control, format or separator "
-            "character; nothing is pushed"
+            "character, or a character outside printable ASCII; nothing is pushed"
         )
     return decoded
 

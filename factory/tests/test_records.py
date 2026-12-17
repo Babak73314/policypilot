@@ -2387,6 +2387,28 @@ def test_r07_16_a_place_with_an_invisible_character_is_refused_when_the_run_star
     assert git(factory.tree, "branch", "--list", "factory/*") == ""
 
 
+@pytest.mark.parametrize(
+    "mark",
+    ["\u034f", "\ufe0f", "\u3164", "\u00e9"],
+    ids=["combining grapheme joiner", "variation selector-16", "hangul filler", "e acute"],
+)
+def test_r08_16_a_place_with_a_character_outside_ascii_is_refused(
+    factory: Factory, mark: str
+) -> None:
+    """Review 08, finding 16: U+034F, U+FE0F and U+3164 passed the check of categories,
+    and a run fetched from and pushed to a place ending in U+034F. Every character
+    outside printable ASCII is refused now; a letter with an accent is one more case."""
+    marked = Path(f"{factory.origin}{mark}")
+    subprocess.run(["git", "init", "--quiet", "--bare", "-b", "main", str(marked)], check=True)
+    git(factory.tree, "push", "--quiet", str(marked), "main")
+    factory.connect(marked)
+    out = factory.tool("new", "--slug", "add-note", stdin="Add a note.\n", expect=1)
+    assert "or a character outside printable ASCII" in out
+    assert git(marked, "for-each-ref", "--format=%(refname)") == "refs/heads/main"
+    assert not [path for path in (factory.tree / "factory/runs").iterdir() if path.is_dir()]
+    assert git(factory.tree, "branch", "--list", "factory/*") == ""
+
+
 def test_r06_15_an_ssh_origin_starts_a_run_and_stays_off_the_record(factory: Factory) -> None:
     # GitHub's SSH form, put together here because the public-text check of this file
     # would read it as an e-mail address, which is what the review found the record did.

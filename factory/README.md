@@ -161,9 +161,10 @@ What a recorded `merge` rests on (`factory/rules.py`):
   failure, not the earlier result.
 - `publish` sends only what the verifier read: it refuses, before pushing, when the
   work or the spec changed after the verdict. Origin must fetch from and push to one
-  and the same place, read byte for byte (a URL holding whitespace of any script,
-  the no-break space included, or a control, format or separator character is
-  refused). The run is bound to that place when it starts: the record names its
+  and the same place, read byte for byte (a URL holding anything but printable ASCII
+  without the space is refused: whitespace of any script, controls, and every
+  character outside ASCII, such as a combining grapheme joiner or a variation
+  selector). The run is bound to that place when it starts: the record names its
   GitHub repository and keeps a digest of the Git URL, not the URL itself (it keeps
   the pull request's web address, which GitHub gives). Every push and every read of
   the pull request and its checks goes to that repository and place only. A run
