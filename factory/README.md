@@ -377,10 +377,12 @@ results or an error (never both, and an error never passes), so the accepted pol
 judged one. Only a poll that a later poll of its round superseded keeps, in place of its
 results, exactly their count and digest. Every time is a date and time that exist; every
 gate result, verdict, poll and decision (and a withdrawal) is dated within the run; a
-publication gives its time. A judged poll holds together whether it keeps its results
-or only their count: one that passed finished and names nothing missing, pending or
-failed; a finished one has at least as many results as the checks it requires, and a
-result for each when it keeps them; a finished one that did not pass names a failure.
+publication gives its time. A close run again after its push failed can withdraw a merge
+or record an escalation after the end the first attempt wrote; the run's end then moves
+to that step. A judged poll holds together whether it keeps its results or only their
+count: one that passed finished and names nothing missing, pending or failed; a finished
+one has at least as many results as the checks it requires, and a result for each when
+it keeps them; a finished one that did not pass names a failure.
 Each kept result gives a name, a result and whether it is required, and its workflow,
 event, run, attempt and job are of the right kind. What the approver was told the rules
 would do (`rules_shown_sha256`) is a digest, and only on an approve stage. In a full
