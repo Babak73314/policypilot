@@ -124,6 +124,39 @@ def run_work(run: str) -> Path:
     return WORK / run
 
 
+def poll_requested(run: str) -> Path:
+    """Where the `checks` command notes, before anything can refuse it, which poll was
+    asked for last. A poll counts only while it is the one asked for last."""
+    return run_work(run) / "poll-requested.json"
+
+
+def request_poll(poll: str) -> None:
+    """Note a new poll of the checks for the run the marker names, before the policy, the
+    stop file or anything else is read: whatever stops the command after this, no
+    earlier poll stands in for this one. Nothing is noted when no run is active."""
+    active = active_run()
+    run = active.get("run") if active else None
+    if isinstance(run, str) and run and "/" not in run and not run.startswith("."):
+        write_atomically(
+            poll_requested(run),
+            json.dumps({"poll": poll, "round": active.get("round") if active else None}) + "\n",
+        )
+
+
+def last_requested_poll(run: str) -> str | None:
+    """The poll asked for last, or None when none was noted. An unreadable note counts
+    as a poll no record holds."""
+    path = poll_requested(run)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unreadable"
+    poll = data.get("poll") if isinstance(data, dict) else None
+    return poll if isinstance(poll, str) else "unreadable"
+
+
 class RecordLock:
     """One record tool at a time changes the factory's records.
 

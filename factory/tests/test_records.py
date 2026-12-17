@@ -35,6 +35,9 @@ if args[:1] != ["api"]:
     sys.exit("fake gh: only 'api' is known")
 fields = dict(value.split("=", 1) for value in args[3::2])
 head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+branch = subprocess.run(
+    ["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True
+).stdout.strip()
 hold = os.environ.get("FAKE_GH_HOLD")
 if hold and not os.path.exists(hold):
     # The test holds this process here until it creates the file: it says so first.
@@ -57,7 +60,7 @@ if isinstance(answer, dict) and "__sequence__" in answer:
     counts[key] = seen + 1
     json.dump(counts, open(counts_file, "w"))
     answer = answer["__sequence__"][min(seen, len(answer["__sequence__"]) - 1)]
-print(json.dumps(answer).replace("@HEAD", head))
+print(json.dumps(answer).replace("@HEAD", head).replace("@BRANCH", branch))
 '''
 
 
@@ -97,7 +100,10 @@ def listed_run(
         "head_sha": "b" * 40 if target else "@HEAD",
         "display_title": f"factory-anchor {number} @HEAD" if target else "a commit",
         "event": "pull_request_target" if target else "pull_request",
-        "pull_requests": [] if target else [{"number": number}],
+        "head_branch": "main" if target else "@BRANCH",
+        "pull_requests": []
+        if target
+        else [{"number": number, "head": {"ref": "@BRANCH"}, "base": {"ref": "main"}}],
         "run_number": 1,
         "run_attempt": attempt,
         "status": "completed" if conclusion else "in_progress",
@@ -343,7 +349,7 @@ class Factory:
             "state": "open",
             "html_url": "https://github.com/owner/name/pull/7",
             "head": {"ref": branch, "sha": "@HEAD", "repo": {"full_name": "owner/name"}},
-            "base": {"ref": "main", "repo": {"full_name": "owner/name"}},
+            "base": {"ref": "main", "sha": "d" * 40, "repo": {"full_name": "owner/name"}},
         }
         found.update(pull)
         runs = green() if checks is None else checks
@@ -694,7 +700,10 @@ def test_a_recorded_summary_flag_does_not_make_the_checks_green(factory: Factory
     factory.verify()
     factory.publish(jobs={})
     data = factory.record()
+    # Both summary flags set by hand: the approver is started, and the rules read the
+    # individual results, not the flags.
     data["checks"][-1]["passed"] = True  # type: ignore[index]
+    data["checks"][-1]["finished"] = True  # type: ignore[index]
     (factory.folder / "run.json").write_text(json.dumps(data, indent=2) + "\n")
     out = factory.decide()
     assert "decision recorded: escalate (proposed: merge)" in out
@@ -1875,7 +1884,9 @@ def test_f05_jobs_of_two_failed_runs_are_never_combined(factory: Factory) -> Non
     assert last["passed"] is False
     required = [item for item in last["results"] if item["required"]]  # type: ignore[index]
     assert {item["run"] for item in required if item["workflow"] == "ci.yml"} == {300}
-    assert "escalate (proposed: merge)" in factory.decide()
+    # A poll that saw the runs move did not finish; the approver is not started on it.
+    assert last["finished"] is False
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
 
 
 def test_f05_a_new_attempt_during_the_poll_leaves_it_unfinished(factory: Factory) -> None:
@@ -1913,32 +1924,24 @@ def test_f05_a_run_of_another_file_or_event_is_not_the_required_one(
         store[runs_key("ci.yml")] = {"workflow_runs": [listed]}
         missing = "ci.yml/api"
     elif change == "the anchor from pull_request":
-        # A `pull_request` run of the anchor's file, at the head, listing this PR.
-        listed = listed_run(
-            "factory-anchor.yml", event="pull_request", head_sha="@HEAD",
-            pull_requests=[{"number": 7}],
-        )  # fmt: skip
-        store[runs_key("factory-anchor.yml")] = {"workflow_runs": []}
-        store[
-            "GET repos/owner/name/actions/workflows/factory-anchor.yml/runs"
-            "?head_sha=@HEAD&per_page=100"
-        ] = {"workflow_runs": [listed]}
+        # A run of the anchor's file from another event, in the very list the tool reads
+        # for the anchor, named like the anchor's run for this pull request and head.
+        # (Review 06, finding 17: the run used to sit on an endpoint nobody asked.)
+        store[runs_key("factory-anchor.yml")] = {
+            "workflow_runs": [listed_run("factory-anchor.yml", event="pull_request")]
+        }
         missing = "factory-anchor.yml/factory-anchor"
     else:
-        listed = listed_run(
-            "ci.yml", event="pull_request_target", display_title="x 7 @HEAD", pull_requests=[]
-        )
-        store[runs_key("ci.yml")] = {"workflow_runs": []}
-        store[
-            "GET repos/owner/name/actions/workflows/ci.yml/runs"
-            "?event=pull_request_target&per_page=100"
-        ] = {"workflow_runs": [listed]}
+        # A `pull_request_target` run of ci.yml in the list the tool reads for ci.yml.
+        store[runs_key("ci.yml")] = {
+            "workflow_runs": [listed_run("ci.yml", event="pull_request_target")]
+        }
         missing = "ci.yml/api"
     factory.store.write_text(json.dumps(store))
     factory.tool("checks", "--wait", "0")
     last = factory.record()["checks"][-1]  # type: ignore[index]
     assert missing in last["missing"]  # type: ignore[operator]
-    assert "escalate (proposed: merge)" in factory.decide()
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
 
 
 @pytest.mark.parametrize("damage", ["a job left out", "a job twice", "a job of another attempt"])
@@ -2365,3 +2368,155 @@ def test_r06_15_an_ssh_origin_starts_a_run_and_stays_off_the_record(factory: Fac
     text = (factory.folder / "run.json").read_text()
     assert "git" + "@" not in text
     assert str(factory.origin) not in text
+
+
+# ------------------------------------------------------------- review 06: findings 8, 9, 11, 16
+
+
+@pytest.mark.parametrize("refusal", ["the policy cannot be read", "the stop file"])
+def test_r06_8_a_poll_refused_before_it_reads_the_record_still_ends_the_green(
+    factory: Factory, refusal: str
+) -> None:
+    factory.up_to_the_decision()
+    factory.tool("begin", "approve")
+    factory.agent_stops("approver", factory.agent_starts("approver"), MERGE)
+    policy = factory.tree / "factory/policy.yaml"
+    stop = factory.tree / "factory/STOP"
+    if refusal == "the stop file":
+        stop.touch()
+        factory.tool("checks", "--wait", "0", expect=3)
+        stop.unlink()
+    else:
+        policy.rename(factory.tmp / "policy.yaml")
+        factory.tool("checks", "--wait", "0", expect=1)
+        (factory.tmp / "policy.yaml").rename(policy)
+    factory.tool("end", "approve")
+    out = factory.tool("record-decision", expect=1)
+    assert "asked for again" in out
+    assert factory.record()["decisions"] == []
+    # A poll that is recorded makes the evidence current again; the approver decides on it.
+    factory.tool("checks", "--wait", "0")
+    approver_proposes_merge(factory)
+    assert "decision recorded: merge" in factory.tool("record-decision")
+
+
+def test_r06_8_a_poll_refused_after_the_run_closed_writes_nothing(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    hold = factory.tmp / "release"
+    poll = held_poll(factory, hold)
+    factory.tool("abort")
+    closed = (factory.folder / "run.json").read_text()
+    factory.github(state="closed")
+    hold.touch()
+    out, _ = poll.communicate(timeout=120)
+    assert poll.returncode == 1, out
+    assert (factory.folder / "run.json").read_text() == closed
+    assert git(factory.tree, "status", "--porcelain") == ""
+
+
+def ci_jobs_answer(run_id: int, jobs: list[dict[str, object]]) -> dict[str, object]:
+    return {"total_count": len(jobs), "jobs": jobs}
+
+
+def test_r06_9_a_run_without_a_number_makes_the_workflow_ambiguous(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    newer, newer_jobs = ci_run(301, dict.fromkeys(CI_JOBS, "failure"))
+    older, older_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    del newer["run_number"]
+    store_update(
+        factory,
+        **{
+            runs_key("ci.yml"): {"workflow_runs": [newer, older]},
+            jobs_key(300): older_jobs,
+            jobs_key(301): newer_jobs,
+        },
+    )
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert last["passed"] is False
+    results = {item["name"]: item["result"] for item in last["results"]}  # type: ignore[index]
+    assert results["ci.yml/api"].startswith("ambiguous")
+    assert "escalate (proposed: merge)" in factory.decide()
+
+
+def test_r06_9_two_required_jobs_with_one_id_never_count(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    listed, jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    assert len(jobs["jobs"]) >= 2  # type: ignore[arg-type]
+    jobs["jobs"][1]["id"] = jobs["jobs"][0]["id"]  # type: ignore[index]
+    store_update(factory, **{runs_key("ci.yml"): {"workflow_runs": [listed]}, jobs_key(300): jobs})
+    factory.tool("checks", "--wait", "0")
+    assert factory.record()["checks"][-1]["passed"] is False  # type: ignore[index]
+    assert "escalate (proposed: merge)" in factory.decide()
+
+
+def test_r06_9_a_base_that_moves_during_the_poll_leaves_it_unfinished(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    store = json.loads(factory.store.read_text())
+    found = store["GET repos/owner/name/pulls/7"]
+    moved = json.loads(json.dumps(found))
+    moved["base"]["sha"] = "e" * 40
+    store["GET repos/owner/name/pulls/7"] = {"__sequence__": [found, moved]}
+    factory.store.write_text(json.dumps(store))
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert last["finished"] is False
+    assert any("the base branch" in item for item in last["failed"])  # type: ignore[union-attr]
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
+
+
+def test_r06_9_a_run_for_a_pull_request_into_another_branch_is_not_this_ones(
+    factory: Factory,
+) -> None:
+    factory.up_to_the_decision()
+    listed, jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    listed["pull_requests"] = [
+        {"number": 7, "head": {"ref": "@BRANCH"}, "base": {"ref": "release"}}
+    ]
+    store_update(factory, **{runs_key("ci.yml"): {"workflow_runs": [listed]}, jobs_key(300): jobs})
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert "ci.yml/api" in last["missing"]  # type: ignore[operator]
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
+
+
+def test_r06_11_the_approver_starts_on_a_finished_poll_green_or_not(factory: Factory) -> None:
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.publish(jobs={})
+    assert factory.record()["checks"][-1]["finished"] is False  # type: ignore[index]
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
+    # A poll that finished with a failure is what the approver can return.
+    factory.github(jobs=all_green_but({"ci.yml/api": "failure"}))
+    factory.tool("checks", "--wait", "0")
+    assert "decision recorded: return" in factory.decide("DECISION: return\n\nFix ci.")
+
+
+def test_r06_16_check_runs_without_whole_ids_never_make_a_complete_list(factory: Factory) -> None:
+    factory.up_to_the_decision()
+    runs = [
+        {"id": 1, "name": "lint", "status": "completed", "conclusion": "failure"},
+        {
+            "id": "1",
+            "name": "lint",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-02T09:00:00Z",
+        },
+    ]
+    store_update(
+        factory,
+        **{
+            "GET repos/owner/name/commits/@HEAD/check-runs?per_page=100&page=1": {
+                "total_count": 2,
+                "check_runs": runs,
+            }
+        },
+    )
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert last["complete_list"] is False
+    assert last["passed"] is False

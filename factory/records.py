@@ -814,11 +814,18 @@ def approval_evidence(rules: Policy, run: str, round_number: int, data: dict[str
         fail("publish the round first ('publish'), then read its checks ('checks')")
     checks = latest(data, "checks", round_number)
     impl = implementation(rules, run)
-    if checks is None or "results" not in checks or checks.get("error"):
+    if (
+        checks is None
+        or "results" not in checks
+        or checks.get("error")
+        or checks.get("finished") is not True
+    ):
         fail(
             "read the checks of the pull request first ('checks'); the approver decides "
-            "on a completed poll"
+            "on a poll that finished, green or not"
         )
+    if problem := poll_problem(run, data, round_number):
+        fail(problem)
     if (
         checks.get("impl") != impl
         or checks.get("pull_request") != number
@@ -829,6 +836,19 @@ def approval_evidence(rules: Policy, run: str, round_number: int, data: dict[str
             "run 'publish' and 'checks' again"
         )
     return evidence_digest(data, round_number, impl)
+
+
+def poll_problem(run: str, data: dict[str, object], round_number: object) -> str | None:
+    """Why the latest recorded poll of the checks is not the one asked for last: a later
+    `checks` began and was refused, stopped or is still running."""
+    asked = state.last_requested_poll(run)
+    recorded = field(latest(data, "checks", round_number), "poll")
+    if asked is not None and recorded != asked:
+        return (
+            "the checks were asked for again after the poll recorded last, and that poll "
+            "was not recorded; run 'checks' until a poll is recorded"
+        )
+    return None
 
 
 def cmd_begin(args: argparse.Namespace) -> None:
@@ -1248,23 +1268,27 @@ def check_runs(slug: str, commit: str) -> tuple[list[dict[str, object]], bool]:
     complete: as many different runs as GitHub says there are."""
     runs: dict[object, dict[str, object]] = {}
     total: object = None
+    malformed = False
     for page in range(1, _MAX_CHECK_PAGES + 1):
         listed = gh_api(f"repos/{slug}/commits/{commit}/check-runs?per_page=100&page={page}")
         batch = field(listed, "check_runs")
         if not isinstance(batch, list):
             fail("the check runs could not be read")
         for item in batch:
-            if isinstance(item, dict) and item.get("id") is not None:
-                runs[item["id"]] = item
+            identity = field(item, "id")
+            if _positive(identity) is None:
+                # A run that cannot be told apart from another is never counted as one.
+                malformed = True
+                continue
+            runs[identity] = item
         total = field(listed, "total_count")
         if len(batch) < 100:
             break
-    complete = isinstance(total, int) and not isinstance(total, bool) and total == len(runs)
+    complete = (
+        not malformed and isinstance(total, int) and not isinstance(total, bool)
+        and total == len(runs)
+    )  # fmt: skip
     return list(runs.values()), complete
-
-
-def _number(value: object) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def _positive(value: object) -> int | None:
@@ -1272,16 +1296,17 @@ def _positive(value: object) -> int | None:
 
 
 def workflow_runs(
-    slug: str, workflow: str, event: str, head: str, number: int
+    slug: str, workflow: str, event: str, head: str, number: int, branch: str, base: str
 ) -> list[dict[str, object]]:
     """The runs of one required workflow that belong to pull request `number` at `head`,
     from the one event the policy names for it.
 
-    A `pull_request` run is for the pull request's head and lists the pull request it
-    ran for. A `pull_request_target` run is for the base branch's commit; its run name
-    ends with the number of the pull request and the head it judged. A run of another
-    event, of another workflow file, or for another pull request at the same commit is
-    not one of them.
+    A `pull_request` run is for the pull request's head, on the run's branch, and lists
+    the pull request it ran for, from that branch into the protected one; every entry
+    for that number must say so. A `pull_request_target` run is for the base branch's
+    commit; its run name ends with the number of the pull request and the head it
+    judged. A run of another event, of another workflow file, or for another pull
+    request at the same commit is not one of them.
     """
     path = f".github/workflows/{workflow}"
     if event == "pull_request":
@@ -1297,9 +1322,19 @@ def workflow_runs(
         if item.get("event") != event or str(item.get("path") or "").split("@")[0] != path:
             continue
         if event == "pull_request":
-            ours = item.get("head_sha") == head and number in [
-                field(pull, "number") for pull in dicts(item, "pull_requests")
+            associated = [
+                pull for pull in dicts(item, "pull_requests") if field(pull, "number") == number
             ]
+            ours = (
+                item.get("head_sha") == head
+                and item.get("head_branch") == branch
+                and bool(associated)
+                and all(
+                    field(field(pull, "head"), "ref") == branch
+                    and field(field(pull, "base"), "ref") == base
+                    for pull in associated
+                )
+            )
         else:
             ours = str(item.get("display_title") or "").split()[-2:] == [str(number), head]
         if ours:
@@ -1307,8 +1342,24 @@ def workflow_runs(
     return found
 
 
+def newest_run(runs: list[dict[str, object]]) -> dict[str, object] | None:
+    """The newest of a workflow's runs, by run number, or None when that cannot be told:
+    a run without a whole id, number or attempt, or two runs with one id."""
+    keys = [
+        (
+            _positive(item.get("run_number")),
+            _positive(item.get("id")),
+            _positive(item.get("run_attempt")),
+        )
+        for item in runs
+    ]
+    if any(None in key for key in keys) or len({key[1] for key in keys}) != len(keys):
+        return None
+    return max(runs, key=lambda item: (item["run_number"], item["id"]))
+
+
 def resolve_workflow(
-    slug: str, workflow: str, event: str, head: str, number: int
+    slug: str, workflow: str, event: str, head: str, number: int, branch: str, base: str
 ) -> dict[str, object] | None:
     """The newest run of a required workflow for this pull request and head, with the
     jobs of its current attempt, or None when there is none yet.
@@ -1318,10 +1369,19 @@ def resolve_workflow(
     what it should be makes the whole workflow `ambiguous`, which never counts as
     success.
     """
-    runs = workflow_runs(slug, workflow, event, head, number)
+    runs = workflow_runs(slug, workflow, event, head, number, branch, base)
     if not runs:
         return None
-    newest = max(runs, key=lambda item: (_number(item.get("run_number")), _number(item.get("id"))))
+    newest = newest_run(runs)
+    if newest is None:
+        return {
+            "workflow": workflow,
+            "run": None,
+            "attempt": None,
+            "event": event,
+            "ambiguous": "its runs cannot be ordered (an id, number or attempt is missing)",
+            "jobs": [],
+        }
     run_id, attempt = _positive(newest.get("id")), _positive(newest.get("run_attempt"))
     identity: dict[str, object] = {
         "workflow": workflow,
@@ -1338,8 +1398,14 @@ def resolve_workflow(
     total = field(listed, "total_count")
     if isinstance(total, bool) or total != len(jobs):
         return {**identity, "ambiguous": "the jobs could not be read completely", "jobs": []}
-    if any(item.get("run_id") != run_id or item.get("run_attempt") != attempt for item in jobs):
+    if any(
+        _positive(item.get("run_id")) != run_id or _positive(item.get("run_attempt")) != attempt
+        for item in jobs
+    ):
         return {**identity, "ambiguous": "a job belongs to another run or attempt", "jobs": []}
+    ids = [_positive(item.get("id")) for item in jobs]
+    if None in ids or len(set(ids)) != len(ids):
+        return {**identity, "ambiguous": "a job has no whole id, or two jobs share one", "jobs": []}
     return {**identity, "jobs": jobs}
 
 
@@ -1378,17 +1444,24 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
     runs and statuses, then the pull request and the runs once more. If anything moved
     while it was read, the poll is not finished and says so."""
 
-    def pull_request_now() -> str | None:
-        return pull_request_problem(
-            gh_api(f"repos/{slug}/pulls/{number}"),
-            slug=slug, branch=branch, base=rules.protected_branch, head=head,
-        )  # fmt: skip
+    def pull_request_now() -> tuple[str | None, object]:
+        found = gh_api(f"repos/{slug}/pulls/{number}")
+        problem = pull_request_problem(
+            found, slug=slug, branch=branch, base=rules.protected_branch, head=head
+        )
+        return problem, field(field(found, "base"), "sha")
 
-    if problem := pull_request_now():
+    problem, base_then = pull_request_now()
+    if problem:
         return {"refused": f"the pull request is not at the local commit ({problem})"}
+    if not isinstance(base_then, str) or not re.fullmatch(r"[0-9a-f]{40}", base_then):
+        return {"refused": "the pull request's base commit could not be read"}
+    protected = rules.protected_branch
     workflows = sorted({check.split("/", 1)[0] for check in rules.required_checks})
     resolved = {
-        workflow: resolve_workflow(slug, workflow, rules.event_of(workflow), head, number)
+        workflow: resolve_workflow(
+            slug, workflow, rules.event_of(workflow), head, number, branch, protected
+        )
         for workflow in workflows
     }
     runs, complete = check_runs(slug, head)
@@ -1399,18 +1472,25 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
     moved: list[str] = []
     for workflow in workflows:
         before = resolved[workflow]
-        again = workflow_runs(slug, workflow, rules.event_of(workflow), head, number)
-        newest = (
-            max(again, key=lambda item: (_number(item.get("run_number")), _number(item.get("id"))))
-            if again
-            else None
+        again = workflow_runs(
+            slug, workflow, rules.event_of(workflow), head, number, branch, protected
         )
-        now = (field(newest, "id"), field(newest, "run_attempt")) if newest else None
+        newest = newest_run(again) if again else None
+        # Runs that cannot be ordered read as no run and no attempt, as before.
+        now = (
+            (field(newest, "id"), field(newest, "run_attempt"))
+            if newest
+            else ((None, None) if again else None)
+        )
         then = (before.get("run"), before.get("attempt")) if before else None
         if now != then:
             moved.append(f"{workflow} (run {then} became {now})")
-    if problem := pull_request_now():
+    problem, base_now = pull_request_now()
+    if problem:
         moved.append(f"the pull request ({problem})")
+    elif base_now != base_then:
+        moved.append(f"the base branch (from {base_then[:12]} to {str(base_now)[:12]})")
+    judged["base_commit"] = base_then
     if moved:
         earlier = judged["failed"]
         judged.update(
@@ -1425,8 +1505,11 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
 
 
 def cmd_checks(args: argparse.Namespace) -> None:
-    active, rules, run, round_number, data = opened()
     poll = secrets.token_hex(8)
+    # Noted before the stop file, the policy or the record is read: a poll refused for
+    # any reason leaves no earlier poll that counts.
+    state.request_poll(poll)
+    active, rules, run, round_number, data = opened()
     # Before anything can refuse, the latest entry of the round says that the checks are
     # being read: whatever stops this command, an earlier green poll does not stand in
     # for this one.
@@ -1442,11 +1525,20 @@ def cmd_checks(args: argparse.Namespace) -> None:
     save(rules, run, data)
 
     def refuse(reason: str) -> NoReturn:
-        # Recorded only while this poll is still the latest of the round.
+        # Recorded only while this poll is still the latest of the round, and the run
+        # is still open in that round: a closed record is never written again.
         LOCK.acquire()
         fresh = load(rules, run)
         mine = latest(fresh, "checks", round_number)
-        if mine is not None and mine.get("poll") == poll:
+        now = state.active_run()
+        if (
+            mine is not None
+            and mine.get("poll") == poll
+            and fresh.get("outcome") is None
+            and now is not None
+            and now.get("run") == run
+            and now.get("round") == round_number
+        ):
             entries(fresh, "checks").append(
                 {
                     "round": round_number,
@@ -1599,6 +1691,8 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
             "a new publication, or a change to the work): nothing is recorded. Run 'checks' "
             "if it is not current, then 'begin approve' again."
         )
+    if problem := poll_problem(run, data, round_number):
+        fail(problem)
     message, source, eligible = stage_result(run, stage)
     proposed = keyword(message, "DECISION", DECISIONS)
     independence, _ = model_independence(data, round_number)
@@ -1768,6 +1862,9 @@ def close(*, stopped: bool) -> None:
         round_number = accepted[0].get("round") if accepted else None
         impl = implementation(rules, run)
         blockers = merge_blockers(data, round_number, impl, rules.required_checks)
+        # The poll asked for last is checked when the decision is recorded. Once the run
+        # has its outcome no poll is recorded and 'checks' is refused, so a request made
+        # after the decision cannot change the evidence the decision stands on.
         if git("status", "--porcelain", "--", ".", f":(exclude){rules.records}{run}"):
             blockers.append("The working tree holds work that is not committed.")
         if not accepted or accepted[0].get("impl") != impl:
