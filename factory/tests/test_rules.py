@@ -49,6 +49,7 @@ def green_checks(impl: str = IMPL, **changed: object) -> dict[str, object]:
         "poll": "0123456789abcdef",
         "base_commit": BASE,
         "results": [required_result(name) for name in REQUIRED],
+        "at": "2026-12-01T09:22:00Z",
     }
     entry.update(changed)
     return entry
@@ -119,6 +120,8 @@ def evidence(
         "published": {
             "branch": "factory/20261201-0900-add-note",
             "head": PUBLISHED,
+            # Written with the push (review 11, finding 9: 'validate' requires it).
+            "at": "2026-12-01T09:10:00Z",
             # Written once the push is confirmed on origin (review 09, finding 3).
             "confirmed_at": "2026-12-01T09:20:00Z",
         },
@@ -136,6 +139,7 @@ def evidence(
                 "gates": results,
                 "diff_sha256": DIFF_SHA,
                 "base_commit": BASE,
+                "at": "2026-12-01T09:05:00Z",
             }
         ]
     if verdict is not None:
@@ -150,6 +154,7 @@ def evidence(
                 "diff_sha256": DIFF_SHA,
                 "inputs_sha256": VERIFY_INPUTS_SHA,
                 "file_sha256": VERIFY_FILE_SHA,
+                "at": "2026-12-01T09:08:00Z",
             }
         ]
     if checks_passed is True:
@@ -674,6 +679,7 @@ MERGE = {
     "inputs_sha256": INPUTS_SHA,
     "changed_by_rule": [],
     "file_sha256": DECISION_FILE_SHA,
+    "at": "2026-12-01T09:25:00Z",
 }
 
 
@@ -751,13 +757,24 @@ def with_checks(**changed: object) -> dict[str, object]:
                         "eligible": True,
                         "stage_id": "verify-1-0000",
                         "result_sha256": VERDICT_SHA,
+                        "at": "2026-12-01T09:08:00Z",
                     }
                 ]
             },
             "verifier did not pass",
         ),
         (
-            {"verify": [{"round": 1, "impl": IMPL, "verdict": "pass", "eligible": False}]},
+            {
+                "verify": [
+                    {
+                        "round": 1,
+                        "impl": IMPL,
+                        "verdict": "pass",
+                        "eligible": False,
+                        "at": "2026-12-01T09:08:00Z",
+                    }
+                ]
+            },
             "not captured",
         ),
         # A verdict marked as captured that no verify stage holds.
@@ -771,14 +788,31 @@ def with_checks(**changed: object) -> dict[str, object]:
                         "eligible": True,
                         "stage_id": "verify-1-0000",
                         "result_sha256": "x" * 64,
+                        "at": "2026-12-01T09:08:00Z",
                     }
                 ]
             },
             "marked as captured, but no verify stage holds it",
         ),
-        # The review's case: the summary flag set by hand, the results unchanged.
-        (with_checks(missing=list(REQUIRED)), "Checks missing"),
-        (with_checks(passed=False), "not all green"),
+        # The review's case: the summary flag set by hand, the results unchanged. Since
+        # review 11 (finding 9) the poll's own consistency check names it first.
+        (with_checks(missing=list(REQUIRED)), "a finished poll names a check that is missing"),
+        # The same checks missing in a poll the record tool could write.
+        (
+            with_checks(finished=False, passed=False, missing=list(REQUIRED), results=[]),
+            "Checks missing",
+        ),
+        # A poll that did not pass but names no failure, named since review 11 ...
+        (with_checks(passed=False), "a finished poll that did not pass names no failed check"),
+        # ... and a failed poll the record tool could write.
+        (
+            with_checks(
+                passed=False,
+                failed=[REQUIRED[0]],
+                results=[required_result(REQUIRED[0], "failure"), required_result(REQUIRED[1])],
+            ),
+            "not all green",
+        ),
         (with_checks(impl="other"), "another state of the work"),
         (
             {
@@ -787,6 +821,7 @@ def with_checks(**changed: object) -> dict[str, object]:
                         "round": 1,
                         "impl": IMPL,
                         "passed": True,
+                        "finished": True,
                         "results": [],
                         # The lists the record tool always writes (review 08: a poll
                         # without them is refused for its shape first).
@@ -794,16 +829,21 @@ def with_checks(**changed: object) -> dict[str, object]:
                         "missing": [],
                         "pending": [],
                         "failed": [],
+                        "at": "2026-12-01T09:22:00Z",
                     }
                 ]
             },
-            "did not succeed",
+            # Since review 11 (finding 9) the poll's own consistency check names it.
+            "a finished poll has fewer results than the checks it requires",
         ),
         ({"decisions": [{**MERGE, "proposal_eligible": False}]}, "ends with a 'merge'"),
         ({"decisions": [{**MERGE, "proposed": "escalate"}]}, "ends with a 'merge'"),
-        ({"decisions": [{**MERGE, "withdrawn_at": "2026-12-01T09:31:00Z"}]}, "ends with a 'merge'"),
+        ({"decisions": [{**MERGE, "withdrawn_at": "2026-12-01T09:29:00Z"}]}, "ends with a 'merge'"),
         ({"decisions": [{**MERGE, "result_sha256": "x" * 64}]}, "does not rest on a proposal"),
-        ({"decisions": [{"round": 1, "recorded": "escalate"}]}, "ends with a 'merge'"),
+        (
+            {"decisions": [{"round": 1, "recorded": "escalate", "at": "2026-12-01T09:25:00Z"}]},
+            "ends with a 'merge'",
+        ),
         ({"reviewed": None}, "names the commit and implementation its decision was recorded for"),
         (
             {"reviewed": {"commit": "x", "impl": IMPL}},
@@ -851,14 +891,20 @@ def test_a_record_that_does_not_carry_its_outcome_is_reported(
 
 def test_a_final_decision_is_the_last_one() -> None:
     data = accepted()
-    data["decisions"] = [MERGE, {"round": 2, "recorded": "return"}, MERGE]
+    data["decisions"] = [
+        MERGE,
+        {"round": 2, "recorded": "return", "at": "2026-12-01T09:25:00Z"},
+        MERGE,
+    ]
     data["returns"] = 1
     assert "a decision was recorded after a final decision" in validate_run(data)
 
     escalated = accepted()
     escalated.update({"outcome": "escalated", "reviewed": None})
     assert "an escalated run ends with a recorded 'escalate'" in validate_run(escalated)
-    escalated["decisions"] = [{"round": 1, "recorded": "escalate", "head_commit": REVIEWED}]
+    escalated["decisions"] = [
+        {"round": 1, "recorded": "escalate", "head_commit": REVIEWED, "at": "2026-12-01T09:25:00Z"}
+    ]
     assert validate_run(escalated) == []
 
     unfinished = accepted()
@@ -873,7 +919,7 @@ def test_a_stopped_run_withdraws_a_merge_it_had_recorded() -> None:
     stopped = accepted()
     stopped.update({"outcome": "stopped", "reviewed": None})
     assert "a stopped run withdraws the merge it had recorded" in validate_run(stopped)
-    stopped["decisions"] = [{**stopped["decisions"][0], "withdrawn_at": "2026-12-01T09:31:00Z"}]  # type: ignore[index]
+    stopped["decisions"] = [{**stopped["decisions"][0], "withdrawn_at": "2026-12-01T09:29:00Z"}]  # type: ignore[index]
     assert validate_run(stopped) == []
 
 
@@ -1077,7 +1123,8 @@ def corrupt(data: dict[str, object], change: str) -> str:
         return "The commit status deploy is failure."
     if change == "a missing required result":
         del results[0]
-        return f"The required check {REQUIRED[0]} did not succeed (None)."
+        # Since review 11 (finding 9) the poll's own consistency check names it.
+        return "a finished poll has no result for a check it requires"
     if change == "duplicate contradictory results":
         results.append(required_result(REQUIRED[0], "failure"))
         return f"The required check {REQUIRED[0]} was recorded more than once."
@@ -1235,6 +1282,11 @@ def contradict(data: dict[str, object], change: str) -> None:
         data["stages"].append(stage("build", 2))  # type: ignore[union-attr]
         data["rounds"] = 2
     elif change == "unfinished poll":
+        # A poll that did not finish and did not pass, as the record tool writes one;
+        # one that says it passed is named by its own consistency check (below).
+        rules.dicts(data, "checks")[-1]["finished"] = False
+        rules.dicts(data, "checks")[-1]["passed"] = False
+    elif change == "unfinished poll that passed":
         rules.dicts(data, "checks")[-1]["finished"] = False
     elif change == "diff":
         rules.dicts(data, "verify")[-1]["diff_sha256"] = "1" * 64
@@ -1259,6 +1311,7 @@ def contradict(data: dict[str, object], change: str) -> None:
         ("models", "do not give the independence the decision recorded"),
         ("later build", "the accepted round is not the run's last round"),
         ("unfinished poll", "a poll of the checks that did not finish"),
+        ("unfinished poll that passed", "a poll that did not finish passed"),
         ("diff", "the verifier judged another diff than the one the gates wrote"),
         ("inputs", "does not name the files its approver was given"),
         ("event", "came from another event than its workflow runs on"),
@@ -1356,7 +1409,10 @@ def test_r06_7_a_malformed_value_anywhere_is_reported_and_never_raised() -> None
     # The review's own case is named, not only caught.
     data = accepted()
     rules.dicts(rules.dicts(data, "checks")[-1], "results")[0]["run"] = [1]
-    assert any("not tied to one run, attempt and job" in p for p in validate_run(data, REQUIRED))
+    # Since review 11 (finding 9) the result's own shape check names the field first.
+    assert any(
+        "results[0] has a 'run' that is not an id" in p for p in validate_run(data, REQUIRED)
+    )
 
 
 # ----------------------------------------------------- review 07: finding 10, on the record alone
@@ -1376,7 +1432,14 @@ def required_twice(**changed: object) -> dict[str, object]:
         ({"decisions": [{**MERGE, "file_sha256": None}]}, "decision.md it left"),
         ({"published": None}, "the commit it published on its own branch"),
         (
-            {"published": {"branch": "factory/other", "head": PUBLISHED}},
+            {
+                "published": {
+                    "branch": "factory/other",
+                    "head": PUBLISHED,
+                    "at": "2026-12-01T09:10:00Z",
+                    "confirmed_at": "2026-12-01T09:20:00Z",
+                }
+            },
             "the commit it published on its own branch",
         ),
         ({"destination_sha256": None}, "the repository and the destination"),
