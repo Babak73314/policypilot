@@ -92,6 +92,9 @@ MAX_POLL_BYTES = 250_000
 MUTABLE = ("verify.md", "decision.md", RUN_FILE)
 EXIT_ESCALATE = 4
 EXIT_PUBLIC = 5
+# 'validate' in a shallow clone: the records' own rules were checked and none failed,
+# but the history they name was not, so this is not a pass.
+EXIT_UNCHECKED = 3
 # Commands that only read; every other one holds the record lock while it runs.
 UNLOCKED = ("preflight", "status", "validate")
 LOCK = state.RecordLock()
@@ -3000,6 +3003,7 @@ def cmd_validate(args: argparse.Namespace) -> None:
         path for path in (state.ROOT / rules.records).glob("*") if path.is_dir()
     )
     problems: list[str] = []
+    unchecked: list[str] = []
     for folder in folders:
         record = folder / RUN_FILE
         if not record.is_file():
@@ -3016,6 +3020,7 @@ def cmd_validate(args: argparse.Namespace) -> None:
             # read: the folder is reported, never a traceback.
             found, checked = [f"could not be checked ({type(error).__name__})"], True
         if not checked:
+            unchecked.append(folder.name)
             print(
                 printable(
                     f"{folder.name}: the Git history it names was not checked (shallow clone)"
@@ -3026,6 +3031,21 @@ def cmd_validate(args: argparse.Namespace) -> None:
         print(printable(problem))
     if problems:
         raise SystemExit(1)
+    if unchecked and not args.shape_only:
+        # Only the records' own rules ran; a shallow clone cannot show the history they
+        # name, so this is reported as unchecked, not as well-formed.
+        print(
+            f"{len(unchecked)} run record(s) were checked without their Git history (a "
+            "shallow clone): fetch the whole history, or pass --shape-only to check the "
+            "records alone"
+        )
+        raise SystemExit(EXIT_UNCHECKED)
+    if unchecked:
+        print(
+            f"{len(folders)} run record(s) are well-formed as records; their Git history was "
+            "not checked (--shape-only, shallow clone)"
+        )
+        return
     print(f"{len(folders)} run record(s) are well-formed")
 
 
@@ -3127,7 +3147,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     add("finish", cmd_finish, "check the outcome once more, commit and push the final record")
     add("abort", cmd_abort, "stop the run and record that it was stopped")
     add("status", cmd_status, "show the stop file and the active run")
-    add("validate", cmd_validate, "check committed run records").add_argument("folders", nargs="*")
+    validate = add("validate", cmd_validate, "check committed run records")
+    validate.add_argument("folders", nargs="*")
+    validate.add_argument(
+        "--shape-only",
+        action="store_true",
+        help="in a shallow clone, accept records whose Git history cannot be checked",
+    )
     args = parser.parse_args(argv)
     if args.command not in UNLOCKED:
         LOCK.acquire()

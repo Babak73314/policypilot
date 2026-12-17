@@ -4603,3 +4603,47 @@ def test_r09_16_a_push_url_is_checked_as_configured(factory: Factory) -> None:
     )
     git(factory.tree, "config", "remote.origin.pushurl", GITHUB_URL)
     factory.start()
+
+
+# ------------------------------------------------------------------ review 09: finding 13
+
+
+def test_r09_13_validate_in_a_shallow_clone_is_not_a_pass(factory: Factory, tmp_path: Path) -> None:
+    """Review 09, finding 13: in clones of depth one and four, 'validate' printed that the
+    history was not checked and exited 0, even with both base fields moved to the
+    contract commit (which a full clone refuses). It now exits with its own status,
+    unless the caller asks for the records' own rules only."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record = factory.folder / "run.json"
+    data = json.loads(record.read_text())
+    data["base_commit"] = data["gates"][-1]["base_commit"] = data["contract"]["commit"]
+    record.write_text(json.dumps(rebound(data)))
+    git(factory.tree, "commit", "--quiet", "-am", "a base moved by hand")
+    assert "does not come before the contract" in factory.tool("validate", expect=1)
+    for depth in (1, 4):
+        shallow = tmp_path / f"depth-{depth}"
+        subprocess.run(
+            ["git", "clone", "--quiet", f"--depth={depth}", f"file://{factory.tree}", str(shallow)],
+            check=True,
+        )
+
+        def validate(*extra: str, where: Path = shallow) -> tuple[int, str]:
+            done = subprocess.run(
+                [sys.executable, str(where / "factory/bin/run_record.py"), "validate", *extra],
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=where,
+                env=factory.env,
+            )
+            return done.returncode, done.stdout + done.stderr
+
+        code, out = validate()
+        assert code == records.EXIT_UNCHECKED, out
+        assert "was not checked (shallow clone)" in out
+        assert "well-formed" not in out
+        code, out = validate("--shape-only")
+        assert code == 0, out
+        assert "their Git history was not checked" in out

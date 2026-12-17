@@ -123,6 +123,12 @@ class GitSource:
 
     def history(self) -> History:
         span = f"{self.base}..{self.history_tip}"
+        # A shallow clone lists only the commits it holds: a history read from it would
+        # look complete and be short.
+        if _git(self.repo, "rev-parse", "--is-shallow-repository").strip() != b"false":
+            return History(
+                (), "the clone is shallow, so its history is incomplete; fetch the whole history"
+            )
         if _git(self.repo, "rev-list", "--merges", "--max-count=1", span).strip():
             return History((), "it contains a merge commit; rebase the branch instead")
         shas = _git(self.repo, "rev-list", "--reverse", "--topo-order", span).decode().split()

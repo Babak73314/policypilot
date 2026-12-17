@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import subprocess
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -421,3 +422,27 @@ def test_the_transport_deletes_one_address_and_reports_what_happened() -> None:
 
     with pytest.raises(SourceError):
         UrllibTransport("http://api.example.com", "not-a-real-token")
+
+
+def test_r09_13_git_history_refuses_a_shallow_clone(
+    small: Callable[[], Path], tmp_path: Path
+) -> None:
+    """Review 09, finding 13: in clones of depth one and four, the history listed one and
+    four commits where the full clone had seven, and no problem was reported."""
+    repo = small()
+    base = git(repo, "rev-parse", "HEAD")
+    for number in range(6):
+        write(repo, f"docs/{number}.md", f"{number}\n")
+        commit(repo, f"work {number}")
+    assert len(GitSource(repo, base, "HEAD").history().commits) == 6
+    for depth in (1, 4):
+        shallow = tmp_path / f"depth-{depth}"
+        subprocess.run(
+            ["git", "clone", "--quiet", f"--depth={depth}", f"file://{repo}", str(shallow)],
+            check=True,
+        )
+        tip = git(shallow, "rev-parse", "HEAD")
+        history = GitSource(shallow, f"{tip}~{depth - 1}", "HEAD").history()
+        assert history.commits == ()
+        assert history.problem is not None
+        assert "shallow" in history.problem
