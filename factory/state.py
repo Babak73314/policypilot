@@ -102,7 +102,7 @@ def active_run() -> dict[str, object] | None:
         return None
     try:
         data = json.loads(ACTIVE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {"run": None}
     return data if isinstance(data, dict) else {"run": None}
 
@@ -193,7 +193,7 @@ def last_requested_poll() -> dict[str, object] | None:
         return None
     try:
         data = json.loads(POLL_REQUESTED.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("poll"), str):
         return None

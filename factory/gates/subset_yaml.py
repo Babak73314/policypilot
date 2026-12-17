@@ -60,7 +60,10 @@ def _scalar(text: str, line: int) -> Scalar:
     if text in ("true", "false"):
         return text == "true"
     if _INT.fullmatch(text):
-        return int(text)
+        try:
+            return int(text)
+        except ValueError:  # more digits than Python converts
+            raise SubsetYamlError(line, "the number is too long") from None
     if not _PLAIN.fullmatch(text):
         raise SubsetYamlError(line, f"unsupported value {text!r}; put it in double quotes")
     lowered = text.lower()

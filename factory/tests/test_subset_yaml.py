@@ -172,3 +172,10 @@ def typed(value: object) -> object:
     if isinstance(value, list):
         return ("list", [typed(item) for item in value])
     return (type(value).__name__, value)
+
+
+def test_r10_6_a_number_too_long_to_convert_is_a_parse_error() -> None:
+    """Review 10, finding 6: Python refuses to convert an integer of more than 4,300
+    digits; the parser raised ValueError, which the poll fallback did not expect."""
+    with pytest.raises(SubsetYamlError, match="the number is too long"):
+        parse("max_returns: " + "9" * 5000 + "\n")

@@ -5141,3 +5141,52 @@ def test_r10_5_statuses_over_two_pages_for_this_commit_are_green(factory: Factor
         ),
     )
     assert "checks: all green" in factory.tool("checks", "--wait", "0")
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "a deeply nested marker",
+        "a policy number too long to convert",
+        "a marker naming another run",
+        "a record lock that cannot be taken",
+    ],
+)
+def test_r10_6_the_poll_request_is_noted_whatever_refuses_the_command(
+    factory: Factory, refusal: str
+) -> None:
+    """Review 10, finding 6: 'checks' failed on a deeply nested marker before the earlier
+    poll was invalidated; so did the fallback, with the note unwritable, on a policy
+    whose number Python does not convert, and on a marker naming another run; and a
+    record lock that could not be taken failed the command before the note was touched.
+    Each time the earlier green poll carried a merge. Each is now invalidated first."""
+    factory.up_to_the_decision()
+    factory.tool("begin", "approve")
+    factory.agent_stops("approver", factory.agent_starts("approver"), MERGE)
+    policy = factory.tree / "factory/policy.yaml"
+    marker = factory.tree / "factory/.work/active.json"
+    lock = factory.tree / "factory/.work/record.lock"
+    kept_policy, kept_marker = policy.read_text(), marker.read_text()
+    if refusal == "a deeply nested marker":
+        marker.write_text("[" * 200_000 + "]" * 200_000)
+    elif refusal.startswith("a policy number"):
+        note_cannot_be_removed(factory, nor_written=True)
+        policy.write_text(kept_policy.replace("max_returns: 2", "max_returns: " + "9" * 5000))
+        assert policy.read_text() != kept_policy
+    elif refusal.startswith("a marker naming"):
+        note_cannot_be_removed(factory, nor_written=True)
+        marker.write_text(json.dumps({"run": "20000101-0000-another", "round": 1}))
+    else:
+        lock.unlink(missing_ok=True)
+        lock.mkdir()
+    refused = factory.tool("checks", "--wait", "0", expect=1)
+    policy.write_text(kept_policy)
+    marker.write_text(kept_marker)
+    note_trouble_over(factory)
+    if lock.is_dir():
+        lock.rmdir()
+    factory.tool("end", "approve")
+    out = factory.tool("record-decision", expect=1)
+    assert "not the one asked for last" in out or "the evidence changed" in out, out
+    assert factory.record()["decisions"] == []
+    assert "Traceback" not in refused, refused

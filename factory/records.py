@@ -2297,12 +2297,13 @@ def fallback_record_folders() -> list[Path]:
     policy: the folder it names, the folder the committed policy names, and the default.
     A policy that is missing or cannot be read names none."""
     names = {DEFAULT_RECORDS}
-    with contextlib.suppress(PolicyError, UnicodeDecodeError, OSError):
+    # Any failure to read a policy names no folder; it never stops the fallback.
+    with contextlib.suppress(Exception):
         if (working := load_policy(state.ROOT)) is not None:
             names.add(working.records)
     committed = git_bytes("show", f"HEAD:{POLICY_PATH}")
     if committed is not None:
-        with contextlib.suppress(PolicyError, UnicodeDecodeError):
+        with contextlib.suppress(Exception):
             names.add(parse_policy(committed.decode("utf-8")).records)
     return [state.ROOT / name for name in sorted(names)]
 
@@ -2314,10 +2315,14 @@ def note_poll_in_record(poll: str) -> None:
     from an earlier poll, so it is written even while factory/STOP exists.
 
     The record is found without the policy and without trusting the marker: the run the
-    marker names when it can be read, otherwise every open run (no outcome yet) in the
-    folders `fallback_record_folders` gives. Writing the entry into more than one open
-    run would only take standing away. When no record can be written either, nothing
-    records the request: the earlier poll stands (the limit the README names)."""
+    marker names, and every open run (no outcome yet) in the folders
+    `fallback_record_folders` gives, whatever the marker says. Writing the entry into
+    more than one open run only takes standing away. It is written under the record
+    lock when the lock can be taken, and without it when it cannot. When no record can
+    be written either, nothing records the request: the earlier poll stands (the limit
+    the README names)."""
+    with contextlib.suppress(OSError):
+        LOCK.acquire()
     active = state.active_run()
     named = active.get("run") if active else None
     marked = named if isinstance(named, str) and RUN_ID.fullmatch(named) else None
@@ -2326,8 +2331,8 @@ def note_poll_in_record(poll: str) -> None:
     for folder in fallback_record_folders():
         if marked is not None:
             paths[folder / marked / RUN_FILE] = None
-        elif folder.is_dir():
-            for run_dir in sorted(folder.iterdir()):
+        with contextlib.suppress(OSError):
+            for run_dir in sorted(folder.iterdir()) if folder.is_dir() else []:
                 if RUN_ID.fullmatch(run_dir.name) and not run_dir.is_symlink():
                     paths[run_dir / RUN_FILE] = None
     for path in paths:
@@ -2336,7 +2341,7 @@ def note_poll_in_record(poll: str) -> None:
         data, unreadable = load_record(path)
         if unreadable or not isinstance(data, dict) or data.get("outcome") is not None:
             continue
-        round_number = round_named
+        round_number = round_named if path.parent.name == marked else None
         if isinstance(round_number, bool) or not isinstance(round_number, int):
             rounds = data.get("rounds")
             round_number = rounds if _whole_number(rounds) else 1
@@ -2361,18 +2366,23 @@ def _whole_number(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def cmd_checks(args: argparse.Namespace) -> None:
+def request_this_poll() -> tuple[str, OSError | None]:
+    """Note a new poll before the record lock, the stop file, the policy or the record is
+    read: a poll refused for any reason, the lock included, leaves no earlier poll that
+    counts. The note is written over where it cannot be replaced; where it can be
+    neither, the record says so; if that cannot be written either, nothing records the
+    request."""
     poll = secrets.token_hex(8)
-    # Noted before the stop file, the policy or the record is read: a poll refused for
-    # any reason leaves no earlier poll that counts. The note is written over where it
-    # cannot be replaced; where it can be neither, the record says so before anything
-    # can refuse; if that cannot be written either, nothing records the request.
-    noted: OSError | None = None
     try:
         state.request_poll(poll)
     except OSError as error:
-        noted = error
         note_poll_in_record(poll)
+        return poll, error
+    return poll, None
+
+
+def cmd_checks(args: argparse.Namespace) -> None:
+    poll, noted = args.requested
     active, rules, run, round_number, data = opened()
     # Before anything can refuse, the latest entry of the round says that the checks are
     # being read: whatever stops this command, an earlier green poll does not stand in
@@ -3364,8 +3374,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="in a shallow clone, accept records whose Git history cannot be checked",
     )
     args = parser.parse_args(argv)
+    if args.command == "checks":
+        # Before the lock: a lock that cannot be taken still leaves no earlier poll.
+        args.requested = request_this_poll()
     if args.command not in UNLOCKED:
-        LOCK.acquire()
+        try:
+            LOCK.acquire()
+        except OSError as error:
+            # The boundary: no command changes a record without the lock; only the note
+            # of a new poll (and its fallback into the open records) comes before it.
+            fail(f"the record lock could not be taken ({error.strerror}); no record was changed")
     try:
         args.handler(args)
     finally:
