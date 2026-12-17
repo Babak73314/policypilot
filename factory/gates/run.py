@@ -407,9 +407,12 @@ def _after_removal(
     )
     later = _events(pull, repository, number)
     if looked is None or later is None:
-        return "pass", (
+        # What happened cannot be told, so the job does not say all is well: a person
+        # looks at the label before merging.
+        return "fail", (
             f"{withdrawn} There were too many events to tell whether it was added again "
-            "while it was being removed."
+            "while it was being removed, so this job fails: a person checks the label "
+            "and adds it again if it was lost."
         )
     added_meanwhile = approval.additions(later, label) > approval.additions(looked, label)
     if added_meanwhile and label not in approval.labels(pull.pull_request()):

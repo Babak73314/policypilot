@@ -721,7 +721,8 @@ def test_the_reset_withdraws_when_it_cannot_tell_and_fails_when_it_cannot_read(
     # No record of the label being added: withdrawn.
     code, canned = reset(small, tmp_path, monkeypatch, "synchronize", labels=[LABEL], added_at=[])
     assert (code, canned.deleted) == (0, [LABEL_PATH])
-    # More events than the reset reads: withdrawn.
+    # More events than the reset reads: withdrawn, and the job fails, since it cannot
+    # tell what the removal took (review 06, finding 14).
     monkeypatch.setattr(run, "MAX_EVENTS", 1)
     code, canned = reset(
         small,
@@ -731,7 +732,7 @@ def test_the_reset_withdraws_when_it_cannot_tell_and_fails_when_it_cannot_read(
         labels=[LABEL],
         added_at=["2026-12-16T10:03:00Z"],
     )
-    assert (code, canned.deleted) == (0, [LABEL_PATH])
+    assert (code, canned.deleted) == (1, [LABEL_PATH])
     monkeypatch.undo()
     # The list of events cannot be read: the job fails, and the anchor does not run.
     capsys.readouterr()
@@ -903,10 +904,26 @@ def test_f10_an_approval_added_during_the_removal_does_not_vanish_silently(
     )
     assert (code, canned.deleted) == (0, [LABEL_PATH])
     assert "was withdrawn" in capsys.readouterr().out
-    # Too many events to tell: withdrawn, and the result says it could not tell.
+    # Too many events to tell: withdrawn, and the job fails, because it cannot say
+    # whether a new approval was taken with it (review 06, finding 14).
     monkeypatch.setattr(run, "MAX_EVENTS", 1)
     code, canned = reset(
         small, tmp_path, monkeypatch, "synchronize", labels=[LABEL], added_at=[], events=old
     )
-    assert (code, canned.deleted) == (0, [LABEL_PATH])
+    assert (code, canned.deleted) == (1, [LABEL_PATH])
+    assert "too many events to tell" in capsys.readouterr().out
+    # The review's case: the first listing is readable, only the one after the removal
+    # is too long; it holds a new addition and its removal.
+    monkeypatch.setattr(run, "MAX_EVENTS", 2)
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(old, old, meanwhile),
+        pull=Then(on, on, off),
+    )
+    assert (code, canned.deleted) == (1, [LABEL_PATH])
     assert "too many events to tell" in capsys.readouterr().out
