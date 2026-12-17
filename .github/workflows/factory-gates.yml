@@ -51,6 +51,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # The whole history: the committed run records are validated against it.
+          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@v10.3.3  # no moving major tag is published
         with:

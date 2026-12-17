@@ -381,11 +381,14 @@ def test_the_factorys_own_files_hold_nothing_that_must_not_be_public() -> None:
 
 def test_committed_run_records_are_well_formed() -> None:
     """Every committed run folder passes what 'validate' checks: the record, the files
-    beside it and their digests (and the history, where the checkout has it)."""
+    beside it and their digests, and, for an accepted run, the Git history it names. A
+    checkout without that history fails here instead of passing unchecked (CI checks
+    out the whole history; review 10, finding 14)."""
     for folder in sorted(path for path in (REPO / POLICY.records).glob("*") if path.is_dir()):
         data, unreadable = records.load_record(folder / records.RUN_FILE)
         assert unreadable is None, folder.name
         assert isinstance(data, dict)
         assert data["run"] == folder.name
-        found, _ = records.folder_problems(POLICY, folder, data)
+        found, checked = records.folder_problems(POLICY, folder, data)
         assert found == [], (folder.name, found)
+        assert checked, f"{folder.name}: the history it names could not be checked here"
