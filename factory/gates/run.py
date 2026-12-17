@@ -429,16 +429,16 @@ def _after_removal(
             "while it was being removed, so this job fails: a person checks the label "
             "and adds it again if it was lost."
         )
-    if approval.unclear_additions(later, label) or len(later) < len(looked):
-        # An addition that cannot be read, or events that were there before and are not
-        # now: what happened to the label cannot be told either.
+    added_meanwhile = approval.new_additions(looked, later, label)
+    if added_meanwhile is None:
+        # An event that cannot be read, or one that was listed before and is not now:
+        # what happened to the label cannot be told either.
         return "fail", (
-            f"{withdrawn} The pull request's events could not all be read, or fewer were "
-            "listed after the removal than before it, so this job cannot tell whether "
-            "the label was added again while it was being removed, and fails: a person "
-            "checks the label and adds it again if it was lost."
+            f"{withdrawn} The pull request's events could not all be read, or an event "
+            "listed before the removal is missing after it, so this job cannot tell "
+            "whether the label was added again while it was being removed, and fails: "
+            "a person checks the label and adds it again if it was lost."
         )
-    added_meanwhile = approval.additions(later, label) > approval.additions(looked, label)
     if added_meanwhile and label not in approval.labels(pull.pull_request()):
         return "fail", (
             f"The '{label}' label was added again while this run removed it, and the "

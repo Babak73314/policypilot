@@ -20,12 +20,18 @@ The reset reads the events, looks once more, and then removes the label by name.
 person who adds the label again between that last look and the removal loses that
 addition too: the API removes a label by name, not one particular addition. The reset
 reads the events once more after removing it and fails, so that its workflow shows red,
-when it sees such an addition and the label gone; a person then adds it again.
+when it sees such an addition and the label gone; a person then adds it again. It tells
+the events of the two listings apart by GitHub's event id (by their whole content where
+an event has none), so a new approval cannot stand in for an old event that went
+missing, and it also fails when the listings cannot be reconciled: an event that cannot
+be read, or one listed before and missing after.
 """
 
 from __future__ import annotations
 
+import json
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 
 HEAD_CHANGES = ("opened", "reopened", "synchronize")
@@ -93,24 +99,70 @@ def additions(events: Sequence[object], label: str) -> int:
     return len(_added_at(events, label))
 
 
+def _named(entry: Mapping[str, object]) -> str | None:
+    label = entry.get("label")
+    name = label.get("name") if isinstance(label, Mapping) else None
+    return name if isinstance(name, str) and name else None
+
+
 def unclear_additions(events: Sequence[object], label: str) -> int:
-    """How many events look like an addition of `label` but cannot be read as one: no
-    label object, or no time in GitHub's form. Such an event cannot be placed before or
-    after anything."""
+    """How many events cannot be read as what they are: an entry that is not an object,
+    an addition of a label whose name cannot be read (no label object, or no non-empty
+    name), or an addition of `label` without a time in GitHub's form. Such an event
+    cannot be placed before or after anything, nor told apart from an approval."""
     return sum(
         1
         for entry in events
         if not isinstance(entry, Mapping)
         or (
             entry.get("event") == "labeled"
-            and (not isinstance(entry.get("label"), Mapping) or entry["label"].get("name") == label)
-            and not (
-                isinstance(entry.get("label"), Mapping)
-                and isinstance(entry.get("created_at"), str)
-                and _TIME.fullmatch(entry["created_at"])
+            and (
+                _named(entry) is None
+                or (
+                    _named(entry) == label
+                    and not (
+                        isinstance(entry.get("created_at"), str)
+                        and _TIME.fullmatch(entry["created_at"])
+                    )
+                )
             )
         )
     )
+
+
+def _identity(entry: object) -> str:
+    """An event's identity: GitHub's id where it has one, otherwise all of its content."""
+    if isinstance(entry, Mapping):
+        number = entry.get("id")
+        if type(number) is int and number > 0:
+            return f"id {number}"
+    return "content " + json.dumps(entry, sort_keys=True, default=repr)
+
+
+def new_additions(earlier: Sequence[object], later: Sequence[object], label: str) -> int | None:
+    """How many additions of `label` the later listing holds that the earlier one did
+    not, telling events apart by identity, not by count. None when the two listings
+    cannot be reconciled: an event of the earlier listing (counted as often as it was
+    listed) is missing from the later one, or the later one holds an event that cannot
+    be read (`unclear_additions`). A count of events alone would let a new approval
+    stand in for an old event that went missing."""
+    if unclear_additions(later, label):
+        return None
+    remaining = Counter(_identity(entry) for entry in earlier)
+    added = 0
+    for entry in later:
+        identity = _identity(entry)
+        if remaining[identity] > 0:
+            remaining[identity] -= 1
+        elif (
+            isinstance(entry, Mapping)
+            and entry.get("event") == "labeled"
+            and _named(entry) == label
+        ):
+            added += 1
+    if any(count > 0 for count in remaining.values()):
+        return None
+    return added
 
 
 def is_stale(events: Sequence[object], label: str, head_changed_at: object) -> bool:

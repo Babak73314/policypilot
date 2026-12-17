@@ -986,3 +986,126 @@ def test_r07_14_the_reset_fails_when_the_events_after_the_removal_cannot_be_read
     )
     assert (code, canned.deleted) == (1, [LABEL_PATH])
     assert "could not all be read" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "an addition whose label has no name",
+        "an addition whose label name is null",
+        "an addition whose label name is empty",
+        "a new approval in place of the old one",
+        "an earlier event listed twice, then once",
+    ],
+)
+def test_r08_13_the_reset_tells_events_apart_by_identity(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    after: str,
+) -> None:
+    """Review 08, finding 13: an addition whose label had an empty object or a null name
+    was neither an approval nor unreadable, and a new approval in the later listing could
+    stand in for the old event that went missing, since only the counts were compared.
+    Either way the reset deleted the label and reported success."""
+    old_approval = {
+        "id": 11,
+        "event": "labeled",
+        "label": {"name": LABEL},
+        "created_at": "2026-12-16T09:00:00Z",
+    }
+    earlier: list[object] = [
+        {"id": 10, "event": "committed", "created_at": "2026-12-16T08:00:00Z"},
+        old_approval,
+    ]
+    at = "2026-12-16T10:04:00Z"
+    later: list[object] = {
+        "an addition whose label has no name": [
+            *earlier,
+            {"id": 12, "event": "labeled", "label": {}, "created_at": at},
+        ],
+        "an addition whose label name is null": [
+            *earlier,
+            {"id": 12, "event": "labeled", "label": {"name": None}, "created_at": at},
+        ],
+        "an addition whose label name is empty": [
+            *earlier,
+            {"id": 12, "event": "labeled", "label": {"name": ""}, "created_at": at},
+        ],
+        "a new approval in place of the old one": [
+            earlier[0],
+            {**old_approval, "id": 12, "created_at": at},
+            {
+                "id": 13,
+                "event": "unlabeled",
+                "label": {"name": LABEL},
+                "created_at": "2026-12-16T10:04:01Z",
+            },
+        ],
+        "an earlier event listed twice, then once": earlier,
+    }[after]
+    if after == "an earlier event listed twice, then once":
+        earlier = [*earlier, old_approval]
+    on, off = {"labels": [{"name": LABEL}]}, {"labels": []}
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(earlier, earlier, later),
+        pull=Then(on, on, off),
+    )
+    assert (code, canned.deleted) == (1, [LABEL_PATH])
+    assert "could not all be read" in capsys.readouterr().out
+
+
+def test_r08_13_events_with_ids_still_reconcile(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The ordinary cases with GitHub's event ids: another label added meanwhile is not an
+    approval, and a new approval taken by the removal fails the job."""
+    approval_ = {
+        "id": 11,
+        "event": "labeled",
+        "label": {"name": LABEL},
+        "created_at": "2026-12-16T09:00:00Z",
+    }
+    earlier: list[object] = [approval_]
+    other = {
+        "id": 12,
+        "event": "labeled",
+        "label": {"name": "documentation"},
+        "created_at": "2026-12-16T10:04:00Z",
+    }
+    on, off = {"labels": [{"name": LABEL}]}, {"labels": []}
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(earlier, earlier, [*earlier, other]),
+        pull=Then(on, on, off),
+    )
+    assert (code, canned.deleted) == (0, [LABEL_PATH])
+    assert "was withdrawn" in capsys.readouterr().out
+    again = {**approval_, "id": 13, "created_at": "2026-12-16T10:04:00Z"}
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(earlier, earlier, [*earlier, again]),
+        pull=Then(on, on, off),
+    )
+    assert (code, canned.deleted) == (1, [LABEL_PATH])
+    assert "took that addition too" in capsys.readouterr().out
