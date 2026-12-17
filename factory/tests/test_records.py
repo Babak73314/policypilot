@@ -3850,7 +3850,10 @@ def _spoil(case: str, record: Path, intent: Path) -> str:
         record.write_text(json.dumps({**data, "extra": _deep(records.MAX_RECORD_DEPTH + 1)}))
         return "run.json is nested deeper than"
     if case == "a record larger than the bound":
-        record.write_bytes(b" " * (records.MAX_RECORD_BYTES + 1))
+        # A valid record padded past the bound (review 09, finding 18: the earlier
+        # fixture was spaces only, which is not JSON, so it showed the bound nothing).
+        padded = json.dumps({**data, "padding": "x" * records.MAX_RECORD_BYTES})
+        record.write_text(padded)
         return "run.json is larger than"
     assert case == "a record that is not UTF-8"
     record.write_bytes(good.encode("utf-8") + b"\xff")
