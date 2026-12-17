@@ -116,7 +116,12 @@ def evidence(
             "url": "https://github.com/owner/name/pull/7",
             "repository": "owner/name",
         },
-        "published": {"branch": "factory/20261201-0900-add-note", "head": PUBLISHED},
+        "published": {
+            "branch": "factory/20261201-0900-add-note",
+            "head": PUBLISHED,
+            # Written once the push is confirmed on origin (review 09, finding 3).
+            "confirmed_at": "2026-12-01T09:20:00Z",
+        },
         "gates": [],
         "verify": [],
         "checks": [],
@@ -483,7 +488,8 @@ def test_one_unrelated_check_does_not_make_the_checks_green() -> None:
             True,
             # The combined state disagrees with the statuses: unresolved (finding 12).
             "pending",
-            "commit statuses (the combined state, failure, disagrees with the statuses listed)",
+            "commit statuses (the combined state, failure, disagrees with the statuses listed, "
+            "which make it success)",
         ),
         (GREEN_JOBS, [], {}, True, "pending", "commit statuses (not listed completely)"),
         (GREEN_JOBS, [], None, True, "pending", "commit statuses (not listed completely)"),
