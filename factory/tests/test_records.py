@@ -3889,3 +3889,217 @@ def test_r08_14_validate_reports_unreadable_values_without_a_traceback(
     record.write_bytes(good)
     intent.write_bytes(good_intent)
     assert "well-formed" in factory.tool("validate")
+
+
+# --------------------------------------------------------------------------- review 09
+
+
+def fresh_clone_validates(factory: Factory, where: Path) -> str:
+    """'validate' in a new clone of what origin holds for the run's branch."""
+    subprocess.run(
+        [
+            "git",
+            "clone",
+            "--quiet",
+            "--branch",
+            f"factory/{factory.run}",
+            str(factory.origin),
+            str(where),
+        ],
+        check=True,
+    )
+    done = subprocess.run(
+        [sys.executable, str(where / "factory/bin/run_record.py"), "validate"],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=where,
+        env=factory.env,
+    )
+    return f"{done.returncode}: {done.stdout}{done.stderr}"
+
+
+@pytest.mark.parametrize("ignored", ["decision.md", "verify.md"])
+def test_r09_1_an_ignore_rule_keeps_no_record_file_out_of_the_commit(
+    factory: Factory, tmp_path: Path, ignored: str
+) -> None:
+    """Review 09, finding 1: a spec that allows `.gitignore`, and a builder that adds a
+    rule for decision.md (or verify.md). 'git add -- <folder>' left the file out, the run
+    closed accepted, and a fresh clone of origin failed 'validate'. Every record file is
+    now staged whatever an ignore rule says, and origin holds all five."""
+    factory.start()
+    factory.spec(("docs/", ".gitignore"))
+    factory.tool("begin", "build")
+    agent_id = factory.agent_starts("builder")
+    rules = (factory.tree / ".gitignore").read_text() + f"factory/runs/*/{ignored}\n"
+    write(factory.tree, ".gitignore", rules)
+    write(factory.tree, "docs/note.md", "A note.\n")
+    git(factory.tree, "add", "--", ".gitignore", "docs/note.md")
+    git(factory.tree, "commit", "--quiet", "-m", "ignore a record file")
+    factory.agent_stops("builder", agent_id)
+    factory.tool("end", "build")
+    factory.tool("gates")
+    factory.verify()
+    factory.publish()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    for name in records.RECORD_FILES:
+        on_origin = remote_tree(factory, f"factory/runs/{factory.run}/{name}")
+        assert on_origin == (factory.folder / name).read_text(), name
+    assert fresh_clone_validates(factory, tmp_path / "clone").startswith("0: "), ignored
+
+
+def test_r09_10_a_spec_hidden_by_an_index_flag_is_never_committed(factory: Factory) -> None:
+    """Review 09, finding 10: with Git's assume-unchanged flag on spec.md, 'git status'
+    shows nothing and a record commit with a pathspec took the changed spec in. The
+    commit now holds the index, and the index must hold every record file as the file
+    holds it."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    path = f"factory/runs/{factory.run}/spec.md"
+    committed = git(factory.tree, "show", f"HEAD:{path}")
+    git(factory.tree, "update-index", "--assume-unchanged", path)
+    spec = factory.folder / "spec.md"
+    spec.write_text(spec.read_text() + "\nOne more line.\n")
+    record = factory.folder / "run.json"
+    record.write_text(record.read_text().replace('"outcome": null', '"outcome": null '))
+    tip = git(factory.tree, "rev-parse", "HEAD")
+    out = factory.tool("commit", "a record commit", expect=1)
+    assert "spec.md: git would store other bytes than the file holds" in out
+    assert "assume-unchanged" in out
+    assert git(factory.tree, "rev-parse", "HEAD") == tip
+    assert git(factory.tree, "show", f"HEAD:{path}") == committed
+
+
+def test_r09_10_no_verdict_or_decision_comes_before_the_build(factory: Factory) -> None:
+    """Review 09, finding 10: verify.md or decision.md committed before the contract
+    was fixed went unseen, because the history check left the tool's own files out.
+    The tool refuses to commit them that early, and a commit made by hand keeps the
+    contract from being fixed."""
+    factory.start()
+    factory.spec()
+    for name in ("verify.md", "decision.md"):
+        early = factory.folder / name
+        early.write_text("Verdict: pass\n")
+        out = factory.tool("commit", "an early record", expect=1)
+        assert f"factory/runs/{factory.run}/{name}" in out
+        assert "may change only intent.md, run.json, spec.md" in out
+        git(factory.tree, "add", "--", str(early))
+        git(factory.tree, "commit", "--quiet", "-m", f"an early {name}")
+        out = factory.tool("begin", "build", expect=1)
+        assert "the contract cannot be fixed" in out
+        assert f"factory/runs/{factory.run}/{name}" in out
+        git(factory.tree, "reset", "--quiet", "--hard", "HEAD~1")
+
+
+def test_r09_10_a_commit_with_other_work_staged_is_refused(factory: Factory) -> None:
+    """The record commit holds the index; something staged outside the run folder
+    would ride along, so it is refused and nothing is committed."""
+    factory.start()
+    factory.spec()
+    write(factory.tree, "docs/elsewhere.md", "Not a record.\n")
+    git(factory.tree, "add", "--", "docs/elsewhere.md")
+    tip = git(factory.tree, "rev-parse", "HEAD")
+    out = factory.tool("commit", "a record commit", expect=1)
+    assert "outside the run folder is staged" in out
+    assert "docs/elsewhere.md" in out
+    assert git(factory.tree, "rev-parse", "HEAD") == tip
+
+
+def many_statuses(factory: Factory, name: str = "context {i}") -> None:
+    """Ten full pages of successful commit statuses, each with its own context."""
+    pages = {
+        f"GET repos/owner/name/commits/@HEAD/status?per_page=100&page={page}": {
+            "state": "success",
+            "total_count": 1000,
+            "statuses": [
+                {"context": name.format(i=(page - 1) * 100 + i), "state": "success"}
+                for i in range(100)
+            ],
+        }
+        for page in range(1, 11)
+    }
+    store_update(factory, **pages)
+
+
+def test_r09_4_many_polls_of_many_statuses_keep_the_record_within_its_bound(
+    factory: Factory, tmp_path: Path
+) -> None:
+    """Review 09, finding 4: ten pages of 100 successful statuses and six more polls made
+    a 2.1 MB record that 'finish' published and 'validate' then refused. The latest poll
+    of each round keeps its results; an earlier one keeps their count and digest."""
+    factory.up_to_the_decision()
+    many_statuses(factory)
+    for _ in range(7):
+        assert "checks: all green" in factory.tool("checks", "--wait", "0")
+    data = factory.record()
+    polls = [entry for entry in data["checks"] if "poll" in entry]
+    judged = [entry for entry in polls if "results" in entry or "superseded_results" in entry]
+    assert [("results" in entry) for entry in judged] == [False] * (len(judged) - 1) + [True]
+    assert all(entry["superseded_results"]["count"] for entry in judged[:-1][1:])
+    statuses = [item for item in judged[-1]["results"] if item["name"].startswith("status: ")]
+    assert len(statuses) == 1000
+    assert (factory.folder / "run.json").stat().st_size < 400_000
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    assert "well-formed" in factory.tool("validate")
+    assert fresh_clone_validates(factory, tmp_path / "clone").startswith("0: ")
+
+
+def test_r09_4_a_poll_too_large_to_record_counts_for_nothing(factory: Factory) -> None:
+    """A single poll whose results would take more than a poll may is refused: the
+    record says so, and the earlier green poll does not stand in for it."""
+    factory.up_to_the_decision()
+    many_statuses(factory, "context {i} " + "with a long name " * 16)
+    out = factory.tool("checks", "--wait", "0", expect=1)
+    assert "a person reads them on GitHub" in out
+    last = factory.record()["checks"][-1]
+    assert last["passed"] is False
+    assert "more than the" in last["error"]
+    assert "the approver decides on a poll that finished" in factory.tool(
+        "begin", "approve", expect=1
+    )
+
+
+def test_r09_4_save_refuses_a_record_that_validate_would_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'save' applies the reader of 'validate' to the exact bytes it writes."""
+    folder = tmp_path / "run"
+    folder.mkdir()
+    monkeypatch.setattr(records, "run_folder", lambda _rules, _run: folder)
+    monkeypatch.setattr(records, "MAX_RECORD_BYTES", 2_000)
+    rules = parse_policy((REPO / "factory/policy.yaml").read_text(encoding="utf-8"))
+    with pytest.raises(SystemExit):
+        records.save(rules, "run", {"stages": [], "note": "x" * 3_000})
+    assert not (folder / "run.json").exists()
+    records.save(rules, "run", {"stages": [], "note": "x" * 100})
+    assert json.loads((folder / "run.json").read_text())["note"] == "x" * 100
+
+
+@pytest.mark.parametrize("name", ["verify.md", "decision.md"])
+def test_r09_10_text_the_tool_did_not_write_is_not_carried_into_a_record(
+    factory: Factory, name: str
+) -> None:
+    """Review 09, finding 10: verify.md or decision.md written before the first verdict
+    or decision was carried into the record ahead of it. A verdict or a decision is
+    appended only to the file as the tool last left it, or to no file at all."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    if name == "decision.md":
+        factory.verify()
+        factory.publish()
+    early = factory.folder / name
+    early.write_text("Something no agent said.\n")
+    if name == "verify.md":
+        factory.stage("verify", PASS)
+        out = factory.tool("record-verify", expect=1)
+    else:
+        factory.stage("approve", MERGE)
+        out = factory.tool("record-decision", expect=1)
+    assert f"{name} is not what the tool last wrote into it (it should not exist yet)" in out
+    assert early.read_text() == "Something no agent said.\n"

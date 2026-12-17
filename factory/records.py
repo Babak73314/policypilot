@@ -84,6 +84,9 @@ RECORD_FILES = ("intent.md", SPEC_FILE, "verify.md", "decision.md", RUN_FILE)
 # few kilobytes deep in a handful of levels.
 MAX_RECORD_BYTES = 2_000_000
 MAX_RECORD_DEPTH = 64
+# One poll's results, as the record keeps them. A commit with more checks than this is
+# read by a person; three rounds of full polls stay far below the record's bound.
+MAX_POLL_BYTES = 250_000
 # The files the tool keeps writing during a run. Everything else (the intent, the spec
 # and the work) is covered by the implementation digest.
 MUTABLE = ("verify.md", "decision.md", RUN_FILE)
@@ -231,8 +234,41 @@ def load(rules: Policy, run: str) -> dict[str, object]:
 
 
 def save(rules: Policy, run: str, data: dict[str, object]) -> None:
+    """Write the record, only as one that 'validate' can read: within its size and depth.
+
+    The results of a poll that a later poll of the same round superseded are kept as
+    their count and digest, so the record does not grow with every poll; the latest poll
+    of each round, the one a decision stands on, keeps them all."""
     data["rounds"] = sum(1 for stage in dicts(data, "stages") if stage.get("stage") == "build")
-    state.write_atomically(run_folder(rules, run) / RUN_FILE, json.dumps(data, indent=2) + "\n")
+    compact_superseded_polls(data)
+    text = json.dumps(data, indent=2) + "\n"
+    _, problem = parse_record(text.encode("utf-8"))
+    if problem:
+        fail(f"run.json would be a record 'validate' refuses: it {problem}; nothing is saved")
+    state.write_atomically(run_folder(rules, run) / RUN_FILE, text)
+
+
+def compact_superseded_polls(data: dict[str, object]) -> None:
+    checks = data.get("checks")
+    if not isinstance(checks, list):
+        return
+    last: dict[object, int] = {}
+    for index, entry in enumerate(checks):
+        if isinstance(entry, dict):
+            last[repr(entry.get("round"))] = index
+    for index, entry in enumerate(checks):
+        if (
+            isinstance(entry, dict)
+            and "results" in entry
+            and last.get(repr(entry.get("round"))) != index
+        ):
+            results = entry.pop("results")
+            entry["superseded_results"] = {
+                "count": len(results) if isinstance(results, list) else None,
+                "sha256": hashlib.sha256(
+                    json.dumps(results, sort_keys=True).encode("utf-8")
+                ).hexdigest(),
+            }
 
 
 def entries(data: dict[str, object], key: str) -> list[dict[str, object]]:
@@ -308,9 +344,11 @@ def implementation(rules: Policy, run: str, commit: str = "HEAD") -> str:
     return hashlib.sha256(b"\0".join(kept)).hexdigest()
 
 
-def touched_since(rules: Policy, run: str, commit: str, end: str = "HEAD") -> list[str]:
+def touched_since(
+    rules: Policy, run: str, commit: str, end: str = "HEAD", *, every: bool = False
+) -> list[str]:
     """Paths that any commit after `commit` (up to `end`) changed, other than the tool's
-    own files.
+    own files (with `every`, the tool's own files too).
 
     `commit` must come before `end`, and no commit in between may be a merge: `git log`
     lists no paths for a merge, so what a merge brings in would go unseen. Either case is
@@ -323,7 +361,7 @@ def touched_since(rules: Policy, run: str, commit: str, end: str = "HEAD") -> li
         return [f"(the commit {commit[:12]} does not come before {end[:12]})"]
     if git("rev-list", "--merges", f"{commit}..{end}"):
         return ["(a merge commit, whose changes cannot be listed commit by commit)"]
-    own = {f"{rules.records}{run}/{name}".encode() for name in MUTABLE}
+    own = set() if every else {f"{rules.records}{run}/{name}".encode() for name in MUTABLE}
     listed: set[bytes] = set()
     for each in git("rev-list", f"{commit}..{end}").split():
         # Each commit on its own, its paths exactly as git stores them: a name that ends
@@ -355,11 +393,30 @@ def sha256_of(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def append_record(path: Path, header: str, addition: str) -> None:
+class Unchecked:
+    """What an escalation passes for the earlier state of decision.md: it is written
+    whatever the file holds, because it only ever stops a run."""
+
+
+UNCHECKED = Unchecked()
+
+
+def append_record(path: Path, header: str, addition: str, *, prior: str | Unchecked | None) -> None:
     """Add `addition` to a record file (verify.md, decision.md), starting it with
     `header`. The file is read only when it is an ordinary file with one name, and the
     new text replaces it as a whole: nothing is written through a link or a hard link
-    into another file, such as one of the inputs the record was checked against."""
+    into another file, such as one of the inputs the record was checked against.
+
+    `prior` is the digest the record says the file has now, or None where the record
+    holds no entry for it yet and the file must not exist: text the tool did not write
+    is never carried into a verdict or a decision."""
+    if not isinstance(prior, Unchecked) and sha256_of(path) != prior:
+        fail(
+            f"{path.name} is not what the tool last wrote into it"
+            + (" (it should not exist yet)" if prior is None else "")
+            + f"; nothing is recorded. Restore it (git checkout HEAD -- {path.name}), or "
+            "remove it if it was never committed, and run this again."
+        )
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -468,13 +525,17 @@ def contract_history_problems(
     # (and the record) and nothing else: no work comes in ahead of the builder.
     fixed_at = contract if isinstance(contract, str) else (None if frozen(data) else end)
     if isinstance(fixed_at, str) and not git_try("merge-base", "--is-ancestor", fixed_at, end)[0]:
-        contract_files = {f"{folder}/intent.md", f"{folder}/{SPEC_FILE}"}
+        # No verdict and no decision comes before the build either: run.json is the only
+        # record file besides the contract.
+        contract_files = {f"{folder}/{name}" for name in ("intent.md", SPEC_FILE, RUN_FILE)}
         if early := [
-            path for path in touched_since(rules, run, base, fixed_at) if path not in contract_files
+            path
+            for path in touched_since(rules, run, base, fixed_at, every=True)
+            if path not in contract_files
         ]:
             problems.append(
-                "the commits before the contract was fixed change more than the intent and "
-                "the spec: " + ", ".join(early[:10])
+                "the commits before the contract was fixed change more than the intent, "
+                "the spec and run.json: " + ", ".join(early[:10])
             )
     if isinstance(contract, str):
         if git_try("merge-base", "--is-ancestor", contract, end)[0]:
@@ -565,11 +626,33 @@ def refuse_contract_changes(rules: Policy, run: str, data: dict[str, object]) ->
         )
 
 
+def staged_paths(*pathspec: str) -> list[bytes]:
+    """Paths whose staged content differs from HEAD, byte for byte as git names them."""
+    raw = git_bytes("diff", "--cached", "--name-only", "--no-renames", "-z", "--", *pathspec)
+    if raw is None:
+        fail("git diff --cached failed")
+    return [part for part in raw.split(b"\0") if part]
+
+
+def record_names_to_commit(data: dict[str, object], *, closing: bool) -> set[str]:
+    """The record files a commit of the run folder may change. Before the contract is
+    fixed: the intent, the spec and run.json (and the decision of a run closed before its
+    build). After: the three files the tool keeps writing."""
+    if frozen(data):
+        return set(MUTABLE)
+    return {"intent.md", SPEC_FILE, RUN_FILE} | ({"decision.md"} if closing else set())
+
+
 def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = False) -> None:
     """Commit the run folder, and only the run folder, as one commit. Once the build
     has begun, only the three files the tool keeps writing may be part of it, and no
     commit is added on top of a history that changed the contract: only the final
-    record of a run that is not accepted may be, and it is never pushed."""
+    record of a run that is not accepted may be, and it is never pushed.
+
+    The commit holds the index, and the index is checked first: every record file in
+    the folder is staged as itself, whatever an ignore rule says, and git must store
+    the bytes the file holds (an index flag such as assume-unchanged, a filter or an
+    encoding setting would make it store others). The commit is read back afterwards."""
     data = load(rules, run)
     refuse_contract_changes(rules, run, data)
     if (
@@ -588,37 +671,48 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
             + "\n  ".join(problems),
             EXIT_PUBLIC,
         )
+    _, unreadable = load_record(run_folder(rules, run) / RUN_FILE)
+    if unreadable:
+        fail(f"run.json {unreadable}; 'validate' would refuse it, so nothing is committed")
     folder = f"{rules.records}{run}"
-    git("add", "--", folder)
-    staged = [
-        path
-        for path in git("diff", "--cached", "--name-only", "-z", "--", folder).split("\0")
-        if path
-    ]
-    if not staged:
-        return
-    # Scan what git will store, not the working file: a filter or an encoding setting
-    # can make the two differ.
+    if elsewhere := staged_paths(".", f":(exclude){folder}"):
+        fail(
+            "something outside the run folder is staged, and a record commit holds the run "
+            "folder only: " + ", ".join(shown(path) for path in elsewhere[:10])
+        )
+    # '--force': an ignore rule does not keep a record file out of the commit.
+    git("add", "--force", "--all", "--", folder)
+    staged = staged_paths(folder)
+    allowed = {
+        f"{folder}/{name}".encode() for name in record_names_to_commit(data, closing=closing)
+    }
+    if other := [path for path in staged if path not in allowed]:
+        git("reset", "--quiet", "--", folder)
+        fail(
+            "a record commit at this point may change only "
+            + ", ".join(sorted(record_names_to_commit(data, closing=closing)))
+            + "; it would change: "
+            + ", ".join(shown(path) for path in other[:10])
+        )
     found: list[str] = []
     differs: list[str] = []
-    for path in staged:
-        done = subprocess.run(  # noqa: S603
-            ["git", "-C", str(state.ROOT), "show", f":{path}"],  # noqa: S607
-            capture_output=True,
-            check=False,
-            env=git_environment(),
-        )
+    for name in RECORD_FILES:
+        working = run_folder(rules, run) / name
+        held = working.read_bytes() if working.is_file() and not working.is_symlink() else None
+        stored = git_bytes("show", f":{folder}/{name}")
+        if held != stored:
+            differs.append(name)
+            continue
+        if stored is None or f"{folder}/{name}".encode() not in staged:
+            continue
+        # Scan what git will store, not the working file.
         try:
-            text = done.stdout.decode("utf-8") if done.returncode == 0 else None
+            kinds = public.kinds(stored.decode("utf-8"))
         except UnicodeDecodeError:
-            text = None
-        if text is None:
-            found.append(f"{path}: not readable as UTF-8 text")
-        elif kinds := public.kinds(text):
-            found.append(f"{path}: {', '.join(kinds)}")
-        working = state.ROOT / path
-        if working.is_file() and not working.is_symlink() and working.read_bytes() != done.stdout:
-            differs.append(path)
+            found.append(f"{name}: not readable as UTF-8 text")
+        else:
+            if kinds:
+                found.append(f"{name}: {', '.join(kinds)}")
     if found:
         git("reset", "--quiet", "--", folder)
         fail(
@@ -630,15 +724,26 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
         # The digests in the record are of the files; the commit must hold the same.
         git("reset", "--quiet", "--", folder)
         fail(
-            f"{differs[0]}: git would store other bytes than the file holds (a filter or "
-            "an encoding setting); nothing is committed"
+            f"{differs[0]}: git would store other bytes than the file holds (a filter, an "
+            "encoding setting or an index flag such as assume-unchanged); nothing is committed"
         )
+    if not staged:
+        return
     message = (
         f"factory({run}): {subject}\n\n"
         f"Factory-Run: {run}\n"
         "Co-Authored-By: Claude <noreply@anthropic.com>"
     )
-    git("commit", "--quiet", "-m", message, "--", folder)
+    # The index, as checked above: no pathspec, which would read the files again.
+    git("commit", "--quiet", "-m", message)
+    for name in RECORD_FILES:
+        working = run_folder(rules, run) / name
+        held = working.read_bytes() if working.is_file() and not working.is_symlink() else None
+        if git_bytes("show", f"HEAD:{folder}/{name}") != held:
+            fail(
+                f"the record commit does not hold {name} as the file holds it; nothing more "
+                "is done. Look at the last commit before going on."
+            )
 
 
 def settle(rules: Policy, run: str, subject: str) -> None:
@@ -1425,6 +1530,7 @@ def cmd_record_verify(args: argparse.Namespace) -> None:
     message, source, eligible = stage_result(run, stage)
     verdict = keyword(message, "VERDICT", VERDICTS) or "unreadable"
     path = run_folder(rules, run) / "verify.md"
+    earlier = dicts(data, "verify")
     append_record(
         path,
         f"# Verification of run {run}\n\n"
@@ -1436,6 +1542,7 @@ def cmd_record_verify(args: argparse.Namespace) -> None:
         f"Recorded at {state.now()}; {source}.\n\n"
         + public.redact(message.strip())[:_MAX_MESSAGE]
         + "\n",
+        prior=last_file_digest(earlier),
     )
     if verifier_inputs(rules, run, round_number) != inputs:
         fail("the files the verifier was given changed while the verdict was written")
@@ -2103,6 +2210,11 @@ def cmd_checks(args: argparse.Namespace) -> None:
         fail("the run moved on while the checks were read; this poll is not recorded")
     if mine is None or mine.get("poll") != poll:
         fail("a newer poll of the checks began while this one ran; this one is not recorded")
+    if (size := len(json.dumps(judged, indent=2).encode("utf-8"))) > MAX_POLL_BYTES:
+        refuse(
+            f"the checks of this commit take {size} bytes to record, more than the "
+            f"{MAX_POLL_BYTES} a poll may; a person reads them on GitHub"
+        )
     entries(data, "checks").append(
         {
             "round": round_number,
@@ -2189,8 +2301,23 @@ def write_decision_input(
     write_work(run, "decision-input.md", "\n".join(lines) + "\n")
 
 
+def last_file_digest(earlier: Sequence[dict[str, object]]) -> str | None:
+    """The digest the last entry says its record file was left with, or None when there
+    is no entry yet. An entry without one makes the file one the tool cannot vouch for."""
+    if not earlier:
+        return None
+    digest = earlier[-1].get("file_sha256")
+    return digest if isinstance(digest, str) else "(not recorded)"
+
+
 def append_decision(
-    rules: Policy, run: str, round_number: object, recorded: str, body: Sequence[str]
+    rules: Policy,
+    run: str,
+    round_number: object,
+    recorded: str,
+    body: Sequence[str],
+    *,
+    prior: str | Unchecked | None,
 ) -> None:
     append_record(
         run_folder(rules, run) / "decision.md",
@@ -2198,6 +2325,7 @@ def append_decision(
         "What the approver proposed and what the record tool recorded after holding the "
         "proposal to its rules. `merge` means accepted for merging: a person merges.\n",
         f"\n## Round {round_number}: {recorded}\n\n" + "\n".join(body) + "\n",
+        prior=prior,
     )
 
 
@@ -2248,7 +2376,9 @@ def cmd_record_decision(args: argparse.Namespace) -> None:
     ]
     body += [f"- Changed by rule: {blocker}" for blocker in blockers]
     body += ["", "### The approver's message", "", public.redact(message.strip())[:_MAX_MESSAGE]]
-    append_decision(rules, run, round_number, recorded, body)
+    append_decision(
+        rules, run, round_number, recorded, body, prior=last_file_digest(dicts(data, "decisions"))
+    )
     if approver_inputs(rules, run) != inputs:
         fail("the files the approver was given changed while the decision was written")
     entries(data, "decisions").append(
@@ -2328,6 +2458,7 @@ def record_escalation(
             "",
             *[f"- {reason}" for reason in reasons],
         ],
+        prior=UNCHECKED,
     )
     entries(data, "decisions").append(
         {
@@ -2782,6 +2913,12 @@ def load_record(path: Path) -> tuple[object, str | None]:
         raw = path.read_bytes()
     except OSError as error:
         return None, f"cannot be read ({type(error).__name__})"
+    return parse_record(raw)
+
+
+def parse_record(raw: bytes) -> tuple[object, str | None]:
+    """The record these bytes hold, or why 'validate' would refuse them. 'save' applies
+    the same test to what it is about to write."""
     if len(raw) > MAX_RECORD_BYTES:
         return None, f"is larger than {MAX_RECORD_BYTES} bytes"
     try:
