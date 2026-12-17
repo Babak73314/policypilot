@@ -711,12 +711,6 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
     _, unreadable = load_record(run_folder(rules, run) / RUN_FILE)
     if unreadable:
         fail(f"run.json {unreadable}; 'validate' would refuse it, so nothing is committed")
-    if problems := evidence_problems(rules, run, data):
-        fail(
-            "; ".join(problems)
-            + "; nothing is committed. Restore it (git checkout HEAD -- <file>), or remove it "
-            "if it was never committed, and run this again."
-        )
     folder = f"{rules.records}{run}"
     if elsewhere := staged_paths(".", f":(exclude){folder}"):
         fail(
@@ -736,6 +730,15 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
             + ", ".join(sorted(record_names_to_commit(data, closing=closing)))
             + "; it would change: "
             + ", ".join(shown(path) for path in other[:10])
+        )
+    if problems := evidence_problems(rules, run, data):
+        # Checked once the files a commit may change at this point are known, so a file
+        # that may not be committed yet is reported as that.
+        git("reset", "--quiet", "--", folder)
+        fail(
+            "; ".join(problems)
+            + "; nothing is committed. Restore it (git checkout HEAD -- <file>), or remove it "
+            "if it was never committed, and run this again."
         )
     if odd := record_modes_problems(folder, index=True):
         # The bytes alone do not say what a checkout writes: an index entry can hold a
