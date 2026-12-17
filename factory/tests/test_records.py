@@ -4898,3 +4898,76 @@ def test_r10_7_a_proposal_counts_only_for_the_rules_it_was_shown(factory: Factor
     assert "decision recorded: merge" in factory.decide()
     given = (factory.tree / "factory/.work" / factory.run / "decision-input.md").read_text()
     assert "- `merge` stands as things are." in given
+
+
+def confirmation_fails(factory: Factory, failing: bool) -> None:
+    """Pushes reach origin, but origin cannot be asked afterwards whether they arrived."""
+    flag = factory.tmp / "origin-unreadable"
+    hook = factory.origin / "hooks/post-receive"
+    if failing:
+        reader = factory.tmp / "upload-pack"
+        reader.write_text(f'#!/bin/sh\n[ -e "{flag}" ] && exit 1\nexec git upload-pack "$@"\n')
+        reader.chmod(0o755)
+        git(factory.tree, "config", "remote.origin.uploadpack", str(reader))
+        hook.write_text(f'#!/bin/sh\ntouch "{flag}"\n')
+        hook.chmod(0o755)
+    else:
+        hook.unlink()
+        flag.unlink()
+
+
+def on_origin(factory: Factory) -> str:
+    return subprocess.run(
+        ["git", "-C", str(factory.origin), "rev-parse", f"refs/heads/factory/{factory.run}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize("closing", ["abort", "escalate and finish"])
+def test_r10_8_closing_does_not_build_on_an_unconfirmed_publication(
+    factory: Factory, closing: str
+) -> None:
+    """Review 10, finding 8: the push of 'publish' arrived, but asking origin afterwards
+    failed, so the record kept the publication unconfirmed. Once origin answered again,
+    'abort' (or an escalation and 'finish') pushed the closing record on top of it."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.github()
+    confirmation_fails(factory, True)
+    factory.tool("publish", expect=1)
+    published = factory.record()["published"]
+    assert published["confirmed_at"] is None  # type: ignore[index]
+    assert on_origin(factory) == published["head"]  # type: ignore[index]
+    confirmation_fails(factory, False)
+    if closing == "abort":
+        out = factory.tool("abort")
+    else:
+        factory.tool("escalate", "stage-failed")
+        out = factory.tool("finish")
+    assert "the final record was not pushed" in out
+    assert "never confirmed" in out
+    assert on_origin(factory) == published["head"]  # type: ignore[index]
+
+
+def test_r10_8_publishing_again_confirms_and_the_closing_push_follows(factory: Factory) -> None:
+    """The way back: 'publish' again before closing confirms the publication, and the
+    closing push then adds the record to it."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.github()
+    confirmation_fails(factory, True)
+    factory.tool("publish", expect=1)
+    confirmation_fails(factory, False)
+    factory.tool("publish")
+    assert factory.record()["published"]["confirmed_at"]  # type: ignore[index]
+    out = factory.tool("abort")
+    assert "the final record was pushed" in out
+    assert on_origin(factory) == git(factory.tree, "rev-parse", "HEAD").strip()

@@ -2926,6 +2926,15 @@ def closing_push_problem(
             f"the branch on origin is at {on_origin[:12]}, not at {recorded[:12]}, the "
             "commit the run last published"
         )
+    if not isinstance(field(data.get("published"), "confirmed_at"), str):
+        # The push may have arrived while its confirmation failed: the closing push
+        # builds only on a publication the record confirmed. 'publish' again, before
+        # the run is closed, confirms it.
+        return (
+            "the run's last publication was never confirmed (its push failed, or origin "
+            "could not be asked whether it arrived); run 'publish' again before closing a "
+            "run to confirm it"
+        )
     if frozen(data) and (problems := contract_history_problems(rules, run, data)):
         return "the run's contract was changed in its history (" + "; ".join(problems) + ")"
     rounds = [entry.get("round") for entry in dicts(data, "verify")]
