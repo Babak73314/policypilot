@@ -51,6 +51,7 @@ from factory.gates.sources import (
     TooManyError,
     Transport,
     UrllibTransport,
+    git_environment,
 )
 
 MAX_EVENTS = 5000
@@ -105,6 +106,7 @@ def _git(repo: Path, *args: str) -> str:
             check=True,
             capture_output=True,
             timeout=120,
+            env=git_environment(),
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
         raise GateRunError(f"git {args[0]} failed") from error
@@ -125,6 +127,7 @@ def export_tree(repo: Path, commit: str, target: Path) -> None:
             check=True,
             capture_output=True,
             timeout=120,
+            env=git_environment(),
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
         raise GateRunError("git archive failed") from error

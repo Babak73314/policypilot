@@ -3210,3 +3210,140 @@ def test_r07_11_a_malformed_commit_is_reported_not_raised(factory: Factory) -> N
             assert "commit" in out, (key, value)
     record.write_text(good)
     assert "well-formed" in factory.tool("validate")
+
+
+# --------------------------------------------------------------------------- review 08
+
+
+@pytest.mark.parametrize("how", ["replace", "grafts"])
+def test_r08_1_a_rewritten_history_is_not_the_history_that_is_pushed(
+    factory: Factory, how: str
+) -> None:
+    """The review's case: a transient commit, hidden from the history check by a local
+    replacement graft, reached origin with the push. The factory's git commands see
+    history without replacement objects or a grafts file, as a push sends it."""
+    verified(factory)
+    before = git(factory.tree, "rev-parse", "HEAD")
+    factory.work("docs/temp.md", "Here for one commit.\n")
+    git(factory.tree, "rm", "--quiet", "--", "docs/temp.md")
+    git(factory.tree, "commit", "--quiet", "-m", "remove it")
+    head = git(factory.tree, "rev-parse", "HEAD")
+    if how == "replace":
+        git(factory.tree, "replace", "--graft", head, before)
+    else:
+        (factory.tree / ".git/info/grafts").write_text(f"{head} {before}\n")
+    assert git(factory.tree, "rev-list", "--count", f"{before}..{head}") == "1"
+    out = factory.tool("publish", expect=1)
+    assert "commits after the gates changed" in out
+    assert "docs/temp.md" in out
+    assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""
+
+
+def test_r08_6_finish_never_publishes_an_accepted_record_that_would_not_validate(
+    factory: Factory,
+) -> None:
+    """The review's case: decision.md changed between the recorded merge and `finish`;
+    the record closed accepted, reached origin and failed `validate` at once."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    decision = factory.folder / "decision.md"
+    decision.write_text(decision.read_text().replace("Recorded: merge", "Recorded: escalate"))
+    out = factory.tool("finish")
+    assert "closed: escalated" in out
+    data = factory.record()
+    merge, escalation = data["decisions"][-2:]
+    assert merge.get("withdrawn_at")
+    assert any(
+        "decision.md is not the record the last decision left" in reason
+        for reason in escalation["changed_by_rule"]
+    )
+    on_origin = json.loads(str(remote_tree(factory, f"factory/runs/{factory.run}/run.json")))
+    assert on_origin["outcome"] == "escalated"
+    assert "well-formed" in factory.tool("validate")
+
+
+def test_r08_6_the_committed_record_is_byte_for_byte_the_checked_one(factory: Factory) -> None:
+    """A clean filter that changes what git stores: the record's digests are of the
+    files, so the commit must hold the same bytes, or nothing is committed."""
+    factory.start()
+    (factory.tree / ".git/info/attributes").write_text("*.md filter=shout\n")
+    git(factory.tree, "config", "filter.shout.clean", "tr a-z A-Z")
+    factory.tool("begin", "spec")
+    write(factory.tree, f"factory/runs/{factory.run}/spec.md", spec_text(factory.run, ["docs/"]))
+    factory.tool("end", "spec")
+    factory.tool("check-spec")
+    tip = git(factory.tree, "rev-parse", "HEAD")
+    assert "git would store other bytes than the file holds" in factory.tool(
+        "commit", "add the spec", expect=1
+    )
+    assert git(factory.tree, "rev-parse", "HEAD") == tip
+    assert git(factory.tree, "diff", "--cached", "--name-only") == ""
+
+
+def test_r08_8_work_committed_before_the_build_keeps_the_contract_from_being_fixed(
+    factory: Factory,
+) -> None:
+    """The review's case: an in-scope file committed after the spec and before `begin
+    build` became part of the contract commit; only a full-clone `validate` saw it."""
+    factory.start()
+    factory.spec()
+    factory.work("docs/before.md", "Ahead of the builder.\n")
+    out = factory.tool("begin", "build", expect=1)
+    assert "the commits before the contract was fixed change more than" in out
+    assert "docs/before.md" in out
+    assert "contract" not in factory.record()
+
+
+def test_r08_8_a_changed_intent_keeps_the_contract_from_being_fixed(factory: Factory) -> None:
+    factory.start()
+    factory.spec()
+    intent = factory.folder / "intent.md"
+    intent.write_text(intent.read_text() + "And one thing more.\n")
+    out = factory.tool("begin", "build", expect=1)
+    assert "intent.md in the working tree is not the intent the run started with" in out
+    assert "contract" not in factory.record()
+
+
+def test_r08_8_a_closing_record_over_a_changed_contract_stays_local(factory: Factory) -> None:
+    """The one commit the tool adds over a history that changed the contract: the final
+    record of a run that is not accepted, so that the run can close. It never leaves
+    this machine."""
+    factory.up_to_the_decision()
+    published = git(factory.origin, "rev-parse", f"factory/{factory.run}")
+    spec = factory.folder / "spec.md"
+    good = spec.read_text()
+    spec.write_text(good + "\nChanged for one commit.\n")
+    git(factory.tree, "commit", "--quiet", "-m", "change the contract", "--", str(spec))
+    spec.write_text(good)
+    git(factory.tree, "commit", "--quiet", "-m", "restore it", "--", str(spec))
+    out = factory.tool("abort")
+    assert "closed: stopped" in out
+    assert "the final record was not pushed: the run's contract was changed" in out
+    assert git(factory.tree, "log", "-1", "--format=%s").endswith("stop the run")
+    assert git(factory.origin, "rev-parse", f"factory/{factory.run}") == published
+
+
+def test_r08_9_a_branch_on_origin_that_moved_keeps_the_closing_record_local(
+    factory: Factory,
+) -> None:
+    """The review's case: the branch on origin and the local one advanced together by an
+    unrelated commit; `abort` pushed its record on top of it."""
+    factory.up_to_the_decision()
+    factory.work("docs/other.txt", "Not this run's.\n")
+    git(factory.tree, "push", "--quiet", "origin", f"HEAD:refs/heads/factory/{factory.run}")
+    moved = git(factory.origin, "rev-parse", f"factory/{factory.run}")
+    out = factory.tool("abort")
+    assert "the final record was not pushed: the branch on origin is at" in out
+    assert git(factory.origin, "rev-parse", f"factory/{factory.run}") == moved
+
+
+def test_r08_9_publishing_sends_the_branch_and_no_tag(factory: Factory) -> None:
+    """The review's case: with push.followTags, an annotated tag went along."""
+    verified(factory)
+    git(factory.tree, "config", "push.followTags", "true")
+    git(factory.tree, "tag", "-a", "extra", "-m", "a tag nobody asked to publish")
+    factory.tool("publish")
+    assert git(factory.origin, "tag", "--list") == ""
+    assert git(factory.origin, "for-each-ref", "--format=%(refname)") == "\n".join(
+        sorted(["refs/heads/main", f"refs/heads/factory/{factory.run}"])
+    )

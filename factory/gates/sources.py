@@ -9,6 +9,7 @@ that only has the base branch on disk.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import urllib.error
 import urllib.parse
@@ -45,6 +46,18 @@ class Source(Protocol):
 # --------------------------------------------------------------------------- git
 
 
+def git_environment() -> dict[str, str]:
+    """The environment of every git command the factory runs: without replacement
+    objects (`git replace`) and without a grafts file, so the history git shows the
+    factory is the history a push sends, never one a local setting rewrote."""
+    return {
+        **os.environ,
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        # A path that cannot exist: no grafts file is read.
+        "GIT_GRAFT_FILE": os.path.join(os.devnull, "no-grafts"),
+    }
+
+
 def _git(repo: Path, *args: str) -> bytes:
     try:
         done = subprocess.run(  # noqa: S603
@@ -52,6 +65,7 @@ def _git(repo: Path, *args: str) -> bytes:
             check=True,
             capture_output=True,
             timeout=120,
+            env=git_environment(),
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
         raise SourceError(f"git {args[0]} failed") from error

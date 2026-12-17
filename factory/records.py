@@ -49,6 +49,7 @@ from typing import NoReturn
 from factory import public, state
 from factory.gates import patterns
 from factory.gates.policy import Policy, load_policy
+from factory.gates.sources import git_environment
 from factory.gates.spec import RUN_ID, SPEC_FILE, SpecError, parse_spec
 from factory.rules import (
     AGENT_OF,
@@ -156,6 +157,7 @@ def git_try(*args: str) -> tuple[int, str, str]:
         capture_output=True,
         text=True,
         check=False,
+        env=git_environment(),
     )
     return done.returncode, done.stdout.strip(), done.stderr.strip()
 
@@ -285,6 +287,7 @@ def implementation(rules: Policy, run: str, commit: str = "HEAD") -> str:
         ["git", "-C", str(state.ROOT), "ls-tree", "-r", "-z", "--full-tree", commit],  # noqa: S607
         capture_output=True,
         check=False,
+        env=git_environment(),
     )
     if done.returncode != 0:
         fail("git ls-tree failed")
@@ -305,6 +308,8 @@ def touched_since(rules: Policy, run: str, commit: str, end: str = "HEAD") -> li
     reported as a problem of its own instead of a list of paths. (The scope gate refuses
     merges in a factory branch for the same reason.)
     """
+    if git_try("rev-parse", "--is-shallow-repository")[1] != "false":
+        return ["(a shallow clone, whose history is incomplete)"]
     if git_try("merge-base", "--is-ancestor", commit, end)[0]:
         return [f"(the commit {commit[:12]} does not come before {end[:12]})"]
     if git("rev-list", "--merges", f"{commit}..{end}"):
@@ -428,6 +433,18 @@ def contract_history_problems(
     if len(git("log", "--format=%H", f"{base}..{end}", "--", f"{folder}/intent.md").split()) > 1:
         problems.append("intent.md was changed in a commit after the one that recorded it")
     contract = field(data.get("contract"), "commit")
+    # Before the contract is fixed, the run's own commits hold the intent and the spec
+    # (and the record) and nothing else: no work comes in ahead of the builder.
+    fixed_at = contract if isinstance(contract, str) else (None if frozen(data) else end)
+    if isinstance(fixed_at, str) and not git_try("merge-base", "--is-ancestor", fixed_at, end)[0]:
+        contract_files = {f"{folder}/intent.md", f"{folder}/{SPEC_FILE}"}
+        if early := [
+            path for path in touched_since(rules, run, base, fixed_at) if path not in contract_files
+        ]:
+            problems.append(
+                "the commits before the contract was fixed change more than the intent and "
+                "the spec: " + ", ".join(early[:10])
+            )
     if isinstance(contract, str):
         if git_try("merge-base", "--is-ancestor", contract, end)[0]:
             problems.append("the commit that fixed the contract is not in the history")
@@ -464,6 +481,7 @@ def git_bytes(*args: str) -> bytes | None:
         ["git", "-C", str(state.ROOT), *args],  # noqa: S607
         capture_output=True,
         check=False,
+        env=git_environment(),
     )
     return done.stdout if done.returncode == 0 else None
 
@@ -551,11 +569,13 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
     # Scan what git will store, not the working file: a filter or an encoding setting
     # can make the two differ.
     found: list[str] = []
+    differs: list[str] = []
     for path in staged:
         done = subprocess.run(  # noqa: S603
             ["git", "-C", str(state.ROOT), "show", f":{path}"],  # noqa: S607
             capture_output=True,
             check=False,
+            env=git_environment(),
         )
         try:
             text = done.stdout.decode("utf-8") if done.returncode == 0 else None
@@ -565,12 +585,22 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
             found.append(f"{path}: not readable as UTF-8 text")
         elif kinds := public.kinds(text):
             found.append(f"{path}: {', '.join(kinds)}")
+        working = state.ROOT / path
+        if working.is_file() and not working.is_symlink() and working.read_bytes() != done.stdout:
+            differs.append(path)
     if found:
         git("reset", "--quiet", "--", folder)
         fail(
             "this repository is public; the run folder is not committed while it holds:\n  "
             + "\n  ".join(found),
             EXIT_PUBLIC,
+        )
+    if differs:
+        # The digests in the record are of the files; the commit must hold the same.
+        git("reset", "--quiet", "--", folder)
+        fail(
+            f"{differs[0]}: git would store other bytes than the file holds (a filter or "
+            "an encoding setting); nothing is committed"
         )
     message = (
         f"factory({run}): {subject}\n\n"
@@ -735,7 +765,10 @@ def bound_repository(data: dict[str, object]) -> str:
 def push_exact(data: dict[str, object], branch: str, commit: str) -> None:
     """Push one commit, the one checked, to the run's branch on its one destination."""
     checked_destination(data)
-    code, _, err = git_try("push", "--quiet", "origin", f"{commit}:refs/heads/{branch}")
+    # Only the one ref: no tag follows it, whatever push.followTags says.
+    code, _, err = git_try(
+        "push", "--quiet", "--no-follow-tags", "origin", f"{commit}:refs/heads/{branch}"
+    )
     try:
         arrived = remote_head(branch)
     except RemoteUnreadableError:
@@ -1010,7 +1043,7 @@ def cmd_begin(args: argparse.Namespace) -> None:
         if not isinstance(data.get("contract"), dict):
             # From here on the intent and the spec are the contract: fixed before the
             # builder is handed its prompt, not when its stage ends.
-            if problems := contract_history_problems(rules, run, data):
+            if problems := contract_problems(rules, run, data):
                 fail("the contract cannot be fixed: " + "; ".join(problems))
             data["contract"] = {"commit": git("rev-parse", "HEAD"), "at": state.now()}
             save(rules, run, data)
@@ -1384,9 +1417,11 @@ def cmd_publish(args: argparse.Namespace) -> None:
     head = git("rev-parse", "HEAD")
     if problems := publication_problems(rules, run, data):
         fail("nothing is published: " + "; ".join(problems))
-    push_exact(data, branch, head)
+    # Recorded before the push: closing the run later must know which commit the branch
+    # on origin may hold, even if this command stops right after the push.
     data["published"] = {"branch": branch, "head": head, "at": state.now()}
     save(rules, run, data)
+    push_exact(data, branch, head)
     known = field(data.get("pull_request"), "number")
     if known is not None:
         found = gh_api(f"repos/{slug}/pulls/{known}")
@@ -2130,6 +2165,15 @@ def close(*, stopped: bool) -> None:
         verified = field(latest(data, "verify", round_number), "file_sha256")
         if verified != sha256_of(run_folder(rules, run) / "verify.md"):
             blockers.append("verify.md is not the record the verdict left.")
+        # What 'validate' would say of this record, the history included: an accepted
+        # record that would not validate is never committed or pushed as accepted.
+        probe = {**data, "ended_at": data.get("ended_at") or state.now()}
+        found, _ = folder_problems(rules, run_folder(rules, run), probe)
+        blockers += [
+            f"The record would not validate: {problem}."
+            for problem in found
+            if problem != "verify.md is not the record the last verdict left"
+        ]
         blockers += [
             f"The contract changed: {problem}." for problem in contract_problems(rules, run, data)
         ]
@@ -2195,18 +2239,14 @@ def close(*, stopped: bool) -> None:
     kept_local = ""
     if published:
         bound_repository(data)
-        start = on_origin or field(data.get("published"), "head")
-        # After the last publication, only the record may follow the verified work.
-        if touched := unreviewed_since(rules, run, start if isinstance(start, str) else None):
-            kept_local = ", ".join(touched[:10])
-        else:
+        kept_local = closing_push_problem(rules, run, data, on_origin)
+        if not kept_local:
             push_exact(data, branch, git("rev-parse", "HEAD"))
     state.clear_active()
     print(f"run {run} closed: {data['outcome']}")
     if kept_local:
         print(
-            "the final record was not pushed: commits after the last publication changed "
-            f"more than the record files ({kept_local}). It stays on the local branch "
+            f"the final record was not pushed: {kept_local}. It stays on the local branch "
             f"{branch}; a person decides what to do with it."
         )
     elif published:
@@ -2216,6 +2256,39 @@ def close(*, stopped: bool) -> None:
             f"this run was never published: its record is on the local branch {branch} only. "
             "Push that branch by hand if the record should be kept."
         )
+
+
+def closing_push_problem(
+    rules: Policy, run: str, data: dict[str, object], on_origin: str | None
+) -> str:
+    """Why the final record of a published run may not be pushed, or "".
+
+    The closing push may only add the record to what the run itself last published: the
+    branch on origin must be at the commit the record says was published (or absent),
+    that commit must be the verified work of the round verified last, the contract's
+    history must be intact, and the commits after it may touch the record files only.
+    Anything else keeps the record on this machine."""
+    recorded = field(data.get("published"), "head")
+    if not isinstance(recorded, str) or git_try("cat-file", "-e", f"{recorded}^{{commit}}")[0]:
+        return "the record does not name a commit of this history as the one it published"
+    if on_origin not in (None, recorded):
+        return (
+            f"the branch on origin is at {on_origin[:12]}, not at {recorded[:12]}, the "
+            "commit the run last published"
+        )
+    if frozen(data) and (problems := contract_history_problems(rules, run, data)):
+        return "the run's contract was changed in its history (" + "; ".join(problems) + ")"
+    rounds = [entry.get("round") for entry in dicts(data, "verify")]
+    gated = verified_commit(data, rounds[-1]) if rounds else None
+    if gated is None or touched_since(rules, run, gated, recorded):
+        return "the commit the run last published is not the work its verifier read last"
+    if touched := unreviewed_since(rules, run, recorded):
+        return (
+            "commits after the last publication changed more than the record files ("
+            + ", ".join(touched[:10])
+            + ")"
+        )
+    return ""
 
 
 def cmd_finish(args: argparse.Namespace) -> None:
@@ -2295,17 +2368,8 @@ def repository_problems(rules: Policy, run: str, data: object) -> list[str] | No
     if git_try("merge-base", "--is-ancestor", str(contract), str(chain[0]))[0]:
         problems.append("the commit that fixed the contract does not come before the work")
         return problems
+    # (The commits before the contract are checked with the contract's history below.)
     folder = f"{rules.records}{run}"
-    contract_files = {f"{folder}/intent.md", f"{folder}/{SPEC_FILE}"}
-    if early := [
-        path
-        for path in touched_since(rules, run, str(base), str(contract))
-        if path not in contract_files
-    ]:
-        problems.append(
-            "the commits before the contract was fixed change more than the intent and the "
-            "spec: " + ", ".join(early[:10])
-        )
     head = _INTENT_HEAD.format(run=run).encode("utf-8")
     for what, commit in (("contract", contract), ("gated", chain[0]), ("reviewed", chain[-1])):
         spec = git_bytes("show", f"{commit}:{folder}/{SPEC_FILE}")
@@ -2368,6 +2432,48 @@ def spec_metadata_problems(
     return problems
 
 
+def folder_problems(rules: Policy, folder: Path, data: object) -> tuple[list[str], bool]:
+    """Everything `validate` checks of one run folder: the record on its own, the files
+    beside it and, for an accepted run, the Git history it names. `finish` checks the
+    same before it commits an accepted record, so a record it publishes validates.
+    Returns the problems and whether the history could be checked."""
+    run = folder.name
+    problems = list(validate_run(data, rules.required_checks, rules.event_of))
+    checked = True
+    if field(data, "outcome") == "accepted":
+        for name in (SPEC_FILE, "verify.md", "decision.md"):
+            if not (folder / name).is_file():
+                problems.append(f"an accepted run has its {name}")
+        verdicts = dicts(data, "verify")
+        if not verdicts or sha256_of(folder / "verify.md") != verdicts[-1].get("file_sha256"):
+            problems.append("verify.md is not the record the last verdict left")
+        decisions = dicts(data, "decisions")
+        if not decisions or sha256_of(folder / "decision.md") != decisions[-1].get("file_sha256"):
+            problems.append("decision.md is not the record the last decision left")
+        found = repository_problems(rules, run, data)
+        checked = found is not None
+        problems += found or []
+    if field(data, "run") != run:
+        problems.append("the record names another run")
+    for path in sorted(folder.iterdir()):
+        if path.name not in RECORD_FILES or path.is_symlink() or not path.is_file():
+            problems.append(f"{path.name} does not belong in a run folder")
+    intent = folder / "intent.md"
+    head = _INTENT_HEAD.format(run=run)
+    text = intent.read_text(encoding="utf-8") if intent.is_file() else ""
+    digest = hashlib.sha256(text.removeprefix(head).encode("utf-8")).hexdigest()
+    if not text.startswith(head) or digest != field(data, "intent_sha256"):
+        problems.append("intent.md is not the intent the record was made for")
+    spec_digest = field(field(data, "spec"), "sha256")
+    spec_file = folder / SPEC_FILE
+    if spec_digest is not None and (not spec_file.is_file() or sha256_of(spec_file) != spec_digest):
+        problems.append("spec.md is not the spec the record checked")
+    elif spec_digest is not None:
+        text = spec_file.read_text(encoding="utf-8", errors="replace")
+        problems += spec_metadata_problems(rules, run, data, text, None)
+    return problems, checked
+
+
 def cmd_validate(args: argparse.Namespace) -> None:
     rules = policy()
     folders = [Path(item) for item in args.folders] or sorted(
@@ -2384,51 +2490,10 @@ def cmd_validate(args: argparse.Namespace) -> None:
         except ValueError:
             problems.append(f"{folder.name}: {RUN_FILE} is not JSON")
             continue
-        problems += [
-            f"{folder.name}: {problem}"
-            for problem in validate_run(data, rules.required_checks, rules.event_of)
-        ]
-        if field(data, "outcome") == "accepted":
-            for name in (SPEC_FILE, "verify.md", "decision.md"):
-                if not (folder / name).is_file():
-                    problems.append(f"{folder.name}: an accepted run has its {name}")
-            verdicts = dicts(data, "verify")
-            if not verdicts or sha256_of(folder / "verify.md") != verdicts[-1].get("file_sha256"):
-                problems.append(f"{folder.name}: verify.md is not the record the last verdict left")
-            decisions = dicts(data, "decisions")
-            if not decisions or sha256_of(folder / "decision.md") != decisions[-1].get(
-                "file_sha256"
-            ):
-                problems.append(
-                    f"{folder.name}: decision.md is not the record the last decision left"
-                )
-            found = repository_problems(rules, folder.name, data)
-            if found is None:
-                print(f"{folder.name}: the Git history it names was not checked (shallow clone)")
-            problems += [f"{folder.name}: {problem}" for problem in found or []]
-        if field(data, "run") != folder.name:
-            problems.append(f"{folder.name}: the record names another run")
-        for path in sorted(folder.iterdir()):
-            if path.name not in RECORD_FILES or path.is_symlink() or not path.is_file():
-                problems.append(f"{folder.name}: {path.name} does not belong in a run folder")
-        intent = folder / "intent.md"
-        head = _INTENT_HEAD.format(run=folder.name)
-        text = intent.read_text(encoding="utf-8") if intent.is_file() else ""
-        digest = hashlib.sha256(text.removeprefix(head).encode("utf-8")).hexdigest()
-        if not text.startswith(head) or digest != field(data, "intent_sha256"):
-            problems.append(f"{folder.name}: intent.md is not the intent the record was made for")
-        spec_digest = field(field(data, "spec"), "sha256")
-        spec_file = folder / SPEC_FILE
-        if spec_digest is not None and (
-            not spec_file.is_file() or sha256_of(spec_file) != spec_digest
-        ):
-            problems.append(f"{folder.name}: spec.md is not the spec the record checked")
-        elif spec_digest is not None:
-            text = spec_file.read_text(encoding="utf-8", errors="replace")
-            problems += [
-                f"{folder.name}: {problem}"
-                for problem in spec_metadata_problems(rules, folder.name, data, text, None)
-            ]
+        found, checked = folder_problems(rules, folder, data)
+        if not checked:
+            print(f"{folder.name}: the Git history it names was not checked (shallow clone)")
+        problems += [f"{folder.name}: {problem}" for problem in found]
     for problem in problems:
         print(problem)
     if problems:
