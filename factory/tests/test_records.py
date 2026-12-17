@@ -3793,3 +3793,77 @@ def test_r08_12_statuses_are_read_page_by_page(factory: Factory) -> None:
         },
     )
     assert "checks: all green" in factory.tool("checks", "--wait", "0")
+
+
+# ------------------------------------------------------------------ review 08: finding 14
+
+
+def _deep(levels: int) -> object:
+    nested: object = 0
+    for _ in range(levels):
+        nested = [nested]
+    return nested
+
+
+def _spoil(case: str, record: Path, intent: Path) -> str:
+    """Spoil one file of an accepted run folder as the review did; return what the
+    problem `validate` prints must name."""
+    good = record.read_text()
+    data = json.loads(good)
+    if case == "a lone surrogate in a check's result":
+        data["checks"][-1]["results"][0]["result"] = "\ud800"
+        record.write_text(json.dumps(data))
+        return "\\ud800"
+    if case == "a lone surrogate in a gate's status":
+        data["gates"][-1]["gates"]["scope"]["status"] = "\ud800"
+        record.write_text(json.dumps(data))
+        return "scope"
+    if case == "an intent that is not UTF-8":
+        intent.write_bytes(intent.read_bytes() + b"\xff\n")
+        return "intent.md is not UTF-8 text"
+    if case == "a record nested 10,000 levels deep":
+        record.write_text("[" * 10_000 + "]" * 10_000)
+        return "run.json is nested deeper than"
+    if case == "a value nested one level too deep":
+        record.write_text(json.dumps({**data, "extra": _deep(records.MAX_RECORD_DEPTH + 1)}))
+        return "run.json is nested deeper than"
+    if case == "a record larger than the bound":
+        record.write_bytes(b" " * (records.MAX_RECORD_BYTES + 1))
+        return "run.json is larger than"
+    assert case == "a record that is not UTF-8"
+    record.write_bytes(good.encode("utf-8") + b"\xff")
+    return "run.json is not UTF-8 text"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "a lone surrogate in a check's result",
+        "a lone surrogate in a gate's status",
+        "an intent that is not UTF-8",
+        "a record nested 10,000 levels deep",
+        "a value nested one level too deep",
+        "a record larger than the bound",
+        "a record that is not UTF-8",
+    ],
+)
+def test_r08_14_validate_reports_unreadable_values_without_a_traceback(
+    factory: Factory, case: str
+) -> None:
+    """Review 08, finding 14: a lone surrogate in a check's result or in a gate's status
+    made 'validate' raise while printing; an intent that is not UTF-8 and a record
+    nested 10,000 levels deep raised while reading. Each is now a problem that names the
+    folder and the file or field, with exit status 1 and no traceback."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record, intent = factory.folder / "run.json", factory.folder / "intent.md"
+    good, good_intent = record.read_bytes(), intent.read_bytes()
+    expected = _spoil(case, record, intent)
+    out = factory.tool("validate", expect=1)
+    assert "Traceback" not in out, out
+    assert f"{factory.folder.name}: " in out, out
+    assert expected in out, out
+    record.write_bytes(good)
+    intent.write_bytes(good_intent)
+    assert "well-formed" in factory.tool("validate")

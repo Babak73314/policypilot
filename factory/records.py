@@ -81,6 +81,10 @@ from factory.rules import (
 
 RUN_FILE = "run.json"
 RECORD_FILES = ("intent.md", SPEC_FILE, "verify.md", "decision.md", RUN_FILE)
+# What `validate` reads of a committed record, at most: a record the tool writes is a
+# few kilobytes deep in a handful of levels.
+MAX_RECORD_BYTES = 2_000_000
+MAX_RECORD_DEPTH = 64
 # The files the tool keeps writing during a run. Everything else (the intent, the spec
 # and the work) is covered by the implementation digest.
 MUTABLE = ("verify.md", "decision.md", RUN_FILE)
@@ -2717,10 +2721,15 @@ def folder_problems(rules: Policy, folder: Path, data: object) -> tuple[list[str
             problems.append(f"{path.name} does not belong in a run folder")
     intent = folder / "intent.md"
     head = _INTENT_HEAD.format(run=run)
-    text = intent.read_text(encoding="utf-8") if intent.is_file() else ""
-    digest = hashlib.sha256(text.removeprefix(head).encode("utf-8")).hexdigest()
-    if not text.startswith(head) or digest != field(data, "intent_sha256"):
-        problems.append("intent.md is not the intent the record was made for")
+    try:
+        text = intent.read_bytes().decode("utf-8") if intent.is_file() else ""
+    except UnicodeDecodeError:
+        problems.append("intent.md is not UTF-8 text")
+        text = None
+    if text is not None:
+        digest = hashlib.sha256(text.removeprefix(head).encode("utf-8")).hexdigest()
+        if not text.startswith(head) or digest != field(data, "intent_sha256"):
+            problems.append("intent.md is not the intent the record was made for")
     spec_digest = field(field(data, "spec"), "sha256")
     spec_file = folder / SPEC_FILE
     if spec_digest is not None and (not spec_file.is_file() or sha256_of(spec_file) != spec_digest):
@@ -2742,20 +2751,68 @@ def cmd_validate(args: argparse.Namespace) -> None:
         if not record.is_file():
             problems.append(f"{folder.name}: no {RUN_FILE}")
             continue
-        try:
-            data = json.loads(record.read_text(encoding="utf-8"))
-        except ValueError:
-            problems.append(f"{folder.name}: {RUN_FILE} is not JSON")
+        data, unreadable = load_record(record)
+        if unreadable:
+            problems.append(f"{folder.name}: {RUN_FILE} {unreadable}")
             continue
-        found, checked = folder_problems(rules, folder, data)
+        try:
+            found, checked = folder_problems(rules, folder, data)
+        except (RecursionError, ValueError, TypeError, OSError) as error:
+            # A value of a shape the checks did not expect, or a file they could not
+            # read: the folder is reported, never a traceback.
+            found, checked = [f"could not be checked ({type(error).__name__})"], True
         if not checked:
-            print(f"{folder.name}: the Git history it names was not checked (shallow clone)")
+            print(
+                printable(
+                    f"{folder.name}: the Git history it names was not checked (shallow clone)"
+                )
+            )
         problems += [f"{folder.name}: {problem}" for problem in found]
     for problem in problems:
-        print(problem)
+        print(printable(problem))
     if problems:
         raise SystemExit(1)
     print(f"{len(folders)} run record(s) are well-formed")
+
+
+def load_record(path: Path) -> tuple[object, str | None]:
+    """A committed `run.json`, or why it cannot be read: too large, not UTF-8 text, not
+    JSON, or nested deeper than a record the tool writes."""
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        return None, f"cannot be read ({type(error).__name__})"
+    if len(raw) > MAX_RECORD_BYTES:
+        return None, f"is larger than {MAX_RECORD_BYTES} bytes"
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None, "is not UTF-8 text"
+    except RecursionError:
+        return None, f"is nested deeper than {MAX_RECORD_DEPTH} levels"
+    except ValueError:
+        return None, "is not JSON"
+    # Iteratively, so that the depth itself cannot exhaust the stack.
+    pending: list[tuple[object, int]] = [(data, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if depth > MAX_RECORD_DEPTH:
+            return None, f"is nested deeper than {MAX_RECORD_DEPTH} levels"
+        if isinstance(value, dict):
+            pending += [(item, depth + 1) for item in value.values()]
+        elif isinstance(value, list):
+            pending += [(item, depth + 1) for item in value]
+    return data, None
+
+
+def printable(text: str) -> str:
+    """A diagnostic as it is printed: a value from a record that is not printable (a
+    control character, a lone surrogate) is shown escaped, so that printing never fails
+    and never sends a control sequence to the terminal."""
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in text
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
