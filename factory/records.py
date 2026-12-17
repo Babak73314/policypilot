@@ -1752,21 +1752,56 @@ def workflow_runs(
             f"repos/{slug}/actions/workflows/{workflow}/runs?event={event}&per_page=100"
         )
     found: list[dict[str, object]] = []
+    unreadable: list[dict[str, object]] = []
     unclear: str | None = None
     for item in dicts(listed, "workflow_runs"):
-        if item.get("event") != event or str(item.get("path") or "").split("@")[0] != path:
+        # A run is passed over only for what it says; a run that does not say which
+        # event, workflow file, commit or branch it ran for cannot be passed over.
+        item_event, item_path = item.get("event"), item.get("path")
+        if not usable_ref(item_event) or not isinstance(item_path, str) or not item_path:
+            unclear = "a run of this workflow does not say which event or workflow file it ran"
+            continue
+        if item_event != event or item_path.split("@")[0] != path:
             continue
         if event == "pull_request":
-            if item.get("head_sha") != head or item.get("head_branch") != branch:
+            sha, ref = item.get("head_sha"), item.get("head_branch")
+            if not isinstance(sha, str) or not COMMIT_ID.fullmatch(sha) or not usable_ref(ref):
+                unclear = "a run of this workflow does not say which commit and branch it ran for"
+                continue
+            if sha != head or ref != branch:
                 continue
             ours, problem = _pull_request_run(item, number, branch, base)
         else:
+            title = item.get("display_title")
+            if not isinstance(title, str) or ANCHOR_TITLE.fullmatch(title) is None:
+                listed_for = item.get("head_branch")
+                if not (usable_ref(listed_for) and listed_for != base):
+                    # It may be an anchor run for this pull request; whether it matters
+                    # depends on the runs that can be read (below).
+                    unreadable.append(item)
+                continue
             ours, problem = _target_run(item, number, head, base, base_sha)
         if problem:
             unclear = problem
         elif ours:
             found.append(item)
+    if unreadable and unclear is None:
+        # A run whose name cannot be read is never passed over for an older one that
+        # reads well: if it may be newer than every run found, the workflow is
+        # unresolved. One that is older than a run found cannot replace it.
+        numbers = [_positive(item.get("run_number")) for item in found]
+        newest = max((n for n in numbers if n is not None), default=0)
+        if any((_positive(item.get("run_number")) or newest + 1) > newest for item in unreadable):
+            unclear = (
+                "an anchor run that may be newer than the runs found has a name that cannot "
+                "be read as one"
+            )
     return found, unclear
+
+
+def usable_ref(value: object) -> bool:
+    """A branch or event name as the API gives it: a string without whitespace."""
+    return isinstance(value, str) and re.fullmatch(r"\S+", value) is not None
 
 
 ANCHOR_TITLE = re.compile(r"factory-anchor ([1-9][0-9]*) ([0-9a-f]{40}) (\S+) ([0-9a-f]{40})")
@@ -1793,13 +1828,20 @@ def _pull_request_run(
     associated = [pull for pull in listed if pull.get("number") == number]
     if not associated:
         return False, None
-    refs = [
-        (field(field(pull, "head"), "ref"), field(field(pull, "base"), "ref"))
-        for pull in associated
-    ]
-    if len(associated) != 1 or any(not isinstance(ref, str) or not ref for ref in refs[0]):
+    head_ref, base_ref = (
+        field(field(associated[0], "head"), "ref"),
+        field(field(associated[0], "base"), "ref"),
+    )
+    if len(associated) != 1 or not usable_ref(head_ref) or not usable_ref(base_ref):
         return False, "a run at this head names this pull request twice, or without its branches"
-    return refs[0] == (branch, base), None
+    if head_ref != branch:
+        # The run is at this head on this branch, yet names this pull request with
+        # another head branch: the two do not agree, and neither is taken.
+        return False, (
+            "a run at this head and branch names this pull request with another head branch"
+        )
+    # The same head into another base: a run from before the pull request was retargeted.
+    return base_ref == base, None
 
 
 def _target_run(
@@ -1809,31 +1851,27 @@ def _target_run(
     base, and why that cannot be told. Its whole run name must read `factory-anchor
     <number> <head> <base branch> <base commit>`, and the run must be listed for the
     protected branch. A run whose name gives another pull request or another head, or
-    this head against an older base commit, is another run. A run that may be this one
-    (its name holds this head, or names this pull request) but cannot be read as
-    exactly this one keeps the workflow from being resolved: it is never passed over
-    for an older run that reads well."""
+    this head against an older base commit, is another run. A run whose name cannot be
+    read at all is weighed by `workflow_runs`: it is never passed over for an older run
+    that reads well."""
     title = item.get("display_title")
     parsed = ANCHOR_TITLE.fullmatch(title) if isinstance(title, str) else None
-    if parsed is not None:
-        named, judged, ref, judged_base = parsed.groups()
-        if named != str(number) or judged != head:
-            return False, None
-        if judged_base != base_sha:
-            return False, None
-        if ref == base and item.get("head_branch") == base:
-            return True, None
-        return False, (
-            "an anchor run for this pull request and head names another base branch, or is "
-            "not listed for the protected branch"
-        )
-    words = title.split() if isinstance(title, str) else []
-    if not isinstance(title, str) or head in title or words[1:2] == [str(number)]:
-        return False, (
-            "an anchor run that may be for this pull request and head has a name that "
-            "cannot be read as one"
-        )
-    return False, None
+    if parsed is None:
+        return False, "an anchor run has a name that cannot be read as one"
+    named, judged, ref, judged_base = parsed.groups()
+    if named != str(number) or judged != head:
+        return False, None
+    if judged_base != base_sha:
+        return False, None
+    # The name is written by the trusted workflow from its event; the branch the run is
+    # listed for is GitHub's own field. Both must name the protected branch: a run is
+    # counted only where the two agree.
+    if ref == base and item.get("head_branch") == base:
+        return True, None
+    return False, (
+        "an anchor run for this pull request and head names another base branch, or is "
+        "not listed for the protected branch"
+    )
 
 
 def newest_run(runs: list[dict[str, object]]) -> dict[str, object] | None:
@@ -2091,6 +2129,7 @@ def commit_statuses(slug: str, head: str) -> object:
     collected = list(listed)
     batch: object = listed
     page = 1
+    agree = True
     # A page shorter than a full one is the last.
     while (
         len(collected) < count
@@ -2101,10 +2140,15 @@ def commit_statuses(slug: str, head: str) -> object:
         page += 1
         more = gh_api(f"repos/{slug}/commits/{head}/status?per_page=100&page={page}")
         batch = field(more, "statuses")
-        if not isinstance(batch, list) or not batch or field(more, "total_count") != count:
+        if not isinstance(batch, list) or not batch:
+            break
+        # Every page must give the same count and the same combined state: an answer
+        # that changed while it was read is not one answer.
+        if field(more, "total_count") != count or field(more, "state") != field(first, "state"):
+            agree = False
             break
         collected.extend(batch)
-    return {**first, "statuses": collected}
+    return {**first, "statuses": collected, "pages_agree": agree}
 
 
 def note_poll_in_record(poll: str) -> None:

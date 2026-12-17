@@ -512,31 +512,7 @@ def judge_checks(
     # The commit's statuses, when they cannot all be read or do not agree with the
     # combined state, are unresolved, not failed: an incomplete answer is no reason to
     # send the change back.
-    listed = field(statuses, "statuses")
-    count = field(statuses, "total_count")
-    if (
-        not isinstance(listed, list)
-        or isinstance(count, bool)
-        or not isinstance(count, int)
-        or count != len(listed)
-    ):
-        pending.append("commit statuses (not listed completely)")
-    else:
-        for status in listed:
-            context = public.redact(str(field(status, "context")))
-            state_now = str(field(status, "state"))
-            results.append({"name": f"status: {context}", "result": state_now, "required": False})
-            if state_now == "pending":
-                pending.append(context)
-            elif state_now not in STATUS_STATES:
-                pending.append(f"{context} (a state the API does not define: {state_now})")
-            elif state_now != "success":
-                failed.append(context)
-        if listed and field(statuses, "state") != "success" and not (pending or failed):
-            pending.append(
-                f"commit statuses (the combined state, {field(statuses, 'state')}, "
-                "disagrees with the statuses listed)"
-            )
+    pending += _status_results(statuses, results, failed)
     finished = complete and not missing and not pending
     return {
         "finished": finished,
@@ -548,6 +524,68 @@ def judge_checks(
         "failed": failed,
         "results": results,
     }
+
+
+def _combined(states: Sequence[str]) -> str:
+    """The combined state GitHub documents for a commit's latest statuses: `failure`
+    when one is an error or a failure, `pending` when there are none or one is pending,
+    `success` otherwise."""
+    if any(state in ("error", "failure") for state in states):
+        return "failure"
+    if not states or "pending" in states:
+        return "pending"
+    return "success"
+
+
+def _status_results(
+    statuses: object, results: list[dict[str, object]], failed: list[str]
+) -> list[str]:
+    """Add the commit's statuses to the results, and say what keeps them unresolved.
+
+    The statuses count only as one consistent answer: listed completely (as many as the
+    count, every page with the same count and combined state), each context named once,
+    every state one the API defines, and the combined state the one the statuses imply,
+    whatever the jobs say. An answer that does not hold together is unresolved, never a
+    failure: an inconsistent answer is no reason to send the change back. Only then is
+    a status that did not succeed a failure."""
+    listed = field(statuses, "statuses")
+    count = field(statuses, "total_count")
+    combined = field(statuses, "state")
+    if (
+        not isinstance(listed, list)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or count != len(listed)
+        or field(statuses, "pages_agree") is False
+    ):
+        return ["commit statuses (not listed completely)"]
+    contexts = [field(status, "context") for status in listed]
+    states = [field(status, "state") for status in listed]
+    if any(not isinstance(context, str) or not context.strip() for context in contexts) or len(
+        set(map(str, contexts))
+    ) != len(contexts):
+        return ["commit statuses (a context is missing or listed twice)"]
+    if any(state not in STATUS_STATES for state in states):
+        return [
+            "commit statuses (a state the API does not define: "
+            + ", ".join(sorted({str(state) for state in states if state not in STATUS_STATES}))
+            + ")"
+        ]
+    implied = _combined([str(state) for state in states])
+    if combined != implied:
+        return [
+            f"commit statuses (the combined state, {combined}, disagrees with the statuses "
+            f"listed, which make it {implied})"
+        ]
+    unresolved: list[str] = []
+    for context, state_now in zip(contexts, states, strict=True):
+        name = public.redact(str(context))
+        results.append({"name": f"status: {name}", "result": state_now, "required": False})
+        if state_now == "pending":
+            unresolved.append(name)
+        elif state_now != "success":
+            failed.append(name)
+    return unresolved
 
 
 def _whole(value: object) -> bool:

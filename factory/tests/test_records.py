@@ -4217,3 +4217,222 @@ def test_r09_3_an_unconfirmed_publication_carries_no_merge(factory: Factory) -> 
     factory.tool("commit", "a record commit")
     assert "decision recorded: escalate" in factory.decide()
     assert "was not confirmed on origin" in (factory.folder / "decision.md").read_text()
+
+
+def unresolved_poll(factory: Factory) -> None:
+    """The poll did not finish: no approval, and no return spent."""
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert (last["finished"], last["passed"]) == (False, False), last
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
+    assert factory.record()["returns"] == 0
+
+
+@pytest.mark.parametrize(
+    "newer_says",
+    [
+        "this pull request with another head branch",
+        "this pull request with a base branch of whitespace",
+        "no branch it ran on",
+        "no commit it ran for",
+        "no workflow file",
+        "no event",
+    ],
+)
+def test_r09_5_a_newer_run_whose_association_cannot_be_established_is_not_passed_over(
+    factory: Factory, newer_says: str
+) -> None:
+    """Review 09, finding 5: a newer failed CI run at this head and branch named PR 7
+    with another head branch; it was left out as another run, and the older green run
+    carried an accepted run. So did a blank base branch and a missing branch, head
+    commit, workflow file or event. Each now leaves the workflow unresolved."""
+    factory.up_to_the_decision()
+    older, older_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    newer, newer_jobs = ci_run(301, dict.fromkeys(CI_JOBS, "failure"))
+    newer["run_number"] = 2
+    if newer_says.endswith("another head branch"):
+        newer["pull_requests"] = [{"number": 7, "head": {"ref": "other"}, "base": {"ref": "main"}}]
+    elif "whitespace" in newer_says:
+        newer["pull_requests"] = [{"number": 7, "head": {"ref": "@BRANCH"}, "base": {"ref": "   "}}]
+    else:
+        key = {"branch": "head_branch", "commit": "head_sha", "workflow": "path", "event": "event"}
+        newer.pop(next(value for word, value in key.items() if word in newer_says))
+    store_update(
+        factory,
+        **{
+            runs_key("ci.yml"): {"workflow_runs": [newer, older]},
+            jobs_key(300): older_jobs,
+            jobs_key(301): newer_jobs,
+        },
+    )
+    unresolved_poll(factory)
+
+
+def test_r09_5_a_run_from_before_a_retarget_is_still_another_run(factory: Factory) -> None:
+    """The control: this pull request from this branch into another base is a run from
+    before the pull request was retargeted, and is left out."""
+    factory.up_to_the_decision()
+    older, older_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    newer, newer_jobs = ci_run(301, dict.fromkeys(CI_JOBS, "failure"))
+    newer.update(
+        run_number=2,
+        pull_requests=[{"number": 7, "head": {"ref": "@BRANCH"}, "base": {"ref": "release"}}],
+    )
+    store_update(
+        factory,
+        **{
+            runs_key("ci.yml"): {"workflow_runs": [newer, older]},
+            jobs_key(300): older_jobs,
+            jobs_key(301): newer_jobs,
+        },
+    )
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
+
+
+def status_pages(*pages: dict[str, object]) -> dict[str, object]:
+    return {
+        f"GET repos/owner/name/commits/@HEAD/status?per_page=100&page={index}": page
+        for index, page in enumerate(pages, 1)
+    }
+
+
+def ok(index: int) -> dict[str, str]:
+    return {"context": f"c{index}", "state": "success"}
+
+
+@pytest.mark.parametrize(
+    "statuses",
+    [
+        "the second page says failure",
+        "a status listed on both pages",
+        "failure with no status",
+        "success with no status",
+        "a status without a context",
+    ],
+)
+def test_r09_6_statuses_that_do_not_hold_together_are_unresolved(
+    factory: Factory, statuses: str
+) -> None:
+    """Review 09, finding 6: 100 successful statuses with the combined state 'success'
+    and a count of 101, then one more with the state 'failure', made a green poll, as
+    did a status repeated across pages and a 'failure' with no status at all. None of
+    them is one consistent answer, and none finishes the poll."""
+    factory.up_to_the_decision()
+    if statuses.startswith("the second page"):
+        pages = status_pages(
+            {"state": "success", "total_count": 101, "statuses": [ok(i) for i in range(100)]},
+            {"state": "failure", "total_count": 101, "statuses": [ok(100)]},
+        )
+    elif statuses.startswith("a status listed on both"):
+        pages = status_pages(
+            {"state": "success", "total_count": 101, "statuses": [ok(i) for i in range(100)]},
+            {"state": "success", "total_count": 101, "statuses": [ok(0)]},
+        )
+    elif statuses.endswith("with no status"):
+        pages = status_pages({"state": statuses.split()[0], "total_count": 0, "statuses": []})
+    else:
+        pages = status_pages(
+            {"state": "success", "total_count": 1, "statuses": [{"state": "success"}]}
+        )
+    store_update(factory, **pages)
+    unresolved_poll(factory)
+
+
+def test_r09_6_a_combined_success_beside_a_failed_status_spends_no_return(
+    factory: Factory,
+) -> None:
+    """The other direction: the combined state says success while a status failed. The
+    answer does not hold together, so it is unresolved, not a failure that sends the
+    change back."""
+    factory.up_to_the_decision()
+    store_update(
+        factory,
+        **status_pages(
+            {
+                "state": "success",
+                "total_count": 2,
+                "statuses": [ok(0), {"context": "c1", "state": "failure"}],
+            }
+        ),
+    )
+    unresolved_poll(factory)
+
+
+def test_r09_6_a_failed_job_does_not_hide_a_status_disagreement(factory: Factory) -> None:
+    """A failed required job beside a combined state that disagrees with its statuses:
+    the statuses are still unresolved, and the poll does not finish."""
+    factory.up_to_the_decision()
+    store_update(
+        factory,
+        **actions(all_green_but({"ci.yml/api": "failure"})),
+        **status_pages({"state": "failure", "total_count": 1, "statuses": [ok(0)]}),
+    )
+    unresolved_poll(factory)
+
+
+def test_r09_6_a_consistent_failure_is_a_finished_failure(factory: Factory) -> None:
+    """The control: a failed status with the combined state 'failure' is one consistent
+    answer; the poll finishes, not green."""
+    factory.up_to_the_decision()
+    store_update(
+        factory,
+        **status_pages(
+            {
+                "state": "failure",
+                "total_count": 2,
+                "statuses": [ok(0), {"context": "c1", "state": "error"}],
+            }
+        ),
+    )
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert (last["finished"], last["passed"]) == (True, False)
+    assert last["failed"] == ["c1"]
+
+
+@pytest.mark.parametrize("title", ["", "Factory anchor", None])
+def test_r09_8_a_newer_anchor_run_with_an_unreadable_name_is_not_passed_over(
+    factory: Factory, title: str | None
+) -> None:
+    """Review 09, finding 8: a newer failed anchor run on the protected branch with an
+    empty or generic name was left out, and an older green anchor run made the poll
+    green. A run whose name cannot be read and that may be newer than the runs found
+    leaves the workflow unresolved."""
+    factory.up_to_the_decision()
+    anchor = "factory-anchor.yml"
+    older = listed_run(anchor, run_id=400)
+    newer = listed_run(anchor, run_id=401, conclusion="failure", run_number=2)
+    newer["display_title"] = title
+    store_update(
+        factory,
+        **{
+            runs_key(anchor): {"workflow_runs": [newer, older]},
+            jobs_key(400): run_jobs(400, 1, [("factory-anchor", "success")]),
+            jobs_key(401): run_jobs(401, 1, [("factory-anchor", "failure")]),
+        },
+    )
+    unresolved_poll(factory)
+
+
+@pytest.mark.parametrize("which", ["older than the run found", "for another base branch"])
+def test_r09_8_an_unreadable_anchor_run_that_cannot_replace_the_found_one_is_left_out(
+    factory: Factory, which: str
+) -> None:
+    """The controls: an unreadable run older than the run found cannot replace it, and
+    one listed for another base branch is not this pull request's."""
+    factory.up_to_the_decision()
+    anchor = "factory-anchor.yml"
+    found = listed_run(anchor, run_id=400, run_number=5)
+    other = listed_run(anchor, run_id=401, conclusion="failure", run_number=2)
+    other["display_title"] = ""
+    if which.startswith("for another"):
+        other.update(run_number=9, head_branch="release")
+    store_update(
+        factory,
+        **{
+            runs_key(anchor): {"workflow_runs": [other, found]},
+            jobs_key(400): run_jobs(400, 1, [("factory-anchor", "success")]),
+            jobs_key(401): run_jobs(401, 1, [("factory-anchor", "failure")]),
+        },
+    )
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
