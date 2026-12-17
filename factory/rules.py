@@ -66,6 +66,8 @@ COMMIT_ID = re.compile(r"[0-9a-f]{40}")
 _SHA = COMMIT_ID
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _POLL = re.compile(r"[0-9a-f]{16}")
+# The name of a stage hook record: the first 32 hex digits of a digest of the agent id.
+HOOK_FILE = re.compile(r"[0-9a-f]{32}")
 # A GitHub repository, `owner/name`.
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # What `end` writes into a verify or approve stage whose result the hook captured.
@@ -703,6 +705,19 @@ def _stage_problems(stages: list[object]) -> list[str]:
             and running >= 0
         ):
             problems.append(f"{where}: 'agents_running' is not a count of a build or verify stage")
+        still = stage.get("agents_open")
+        if still is not None and not (
+            stage.get("stage") in ("build", "verify")
+            and isinstance(still, list)
+            and all(isinstance(name, str) and HOOK_FILE.fullmatch(name) for name in still)
+            and len(set(still)) == len(still)
+            and isinstance(running, int)
+            and not isinstance(running, bool)
+            and len(still) <= running
+        ):
+            problems.append(
+                f"{where}: 'agents_open' is not a list of hook records within the running count"
+            )
         # The models are names the transcripts gave, and a model that arrived late is
         # one of the models the stage reports: independence is judged on the reported.
         reported, late = stage.get("models_reported"), stage.get("models_late")

@@ -5272,3 +5272,190 @@ def test_r10_12_validate_refuses_contradictions_in_a_genuine_record(factory: Fac
         assert problem in out, (case, out)
     record.write_text(good)
     assert "well-formed" in factory.tool("validate")
+
+
+# ------------------------------------------------- review 11: hook records under a lock
+
+
+def _slow_stop(
+    factory: Factory, agent_id: str, model: str, reading: Path, go: Path
+) -> subprocess.Popen[str]:
+    """A stop of `agent_id` whose hook, once it has read the transcript, waits for `go`
+    before it goes on: the scheduling of two hooks of one agent that overlap."""
+    wrapper = factory.tmp / f"slow-{reading.name}.py"
+    wrapper.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(factory.tree / 'factory/hooks')!r})\n"
+        "import stage\n"
+        "real = stage.read_usage\n"
+        "def slow(path):\n"
+        "    usage = real(path)\n"
+        f"    Path({str(reading)!r}).write_text('reading')\n"
+        f"    while not Path({str(go)!r}).exists():\n"
+        "        time.sleep(0.02)\n"
+        "    return usage\n"
+        "stage.read_usage = slow\n"
+        "raise SystemExit(stage.main())\n",
+        encoding="utf-8",
+    )
+    payload = {
+        "hook_event_name": "SubagentStop",
+        "agent_type": "builder",
+        "agent_id": agent_id,
+        "last_assistant_message": "done",
+        "agent_transcript_path": str(
+            transcript(factory.tmp / f"{reading.name}.jsonl", model=model, usage=factory.usage)
+        ),
+    }
+    process = subprocess.Popen(
+        [sys.executable, str(wrapper)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdin is not None
+    process.stdin.write(json.dumps(payload))
+    process.stdin.close()
+    deadline = time.monotonic() + 30
+    while not reading.exists():
+        assert process.poll() is None, process.stderr.read() if process.stderr else ""
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    return process
+
+
+def _hook_record(factory: Factory, agent_id: str) -> dict[str, object]:
+    name = hashlib.sha256(agent_id.encode()).hexdigest()[:32]
+    path = factory.tree / "factory/.work" / factory.run / "agents" / f"{name}.json"
+    return json.loads(path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+
+
+@pytest.mark.parametrize(
+    "second_stop", [False, True], ids=["second start only", "second start and stop"]
+)
+def test_r11_1_a_stop_that_finishes_last_keeps_what_others_recorded(
+    factory: Factory, second_stop: bool
+) -> None:
+    """Review 11, finding 1: a builder's stop was still reading its transcript when the
+    same agent started again (and, in the second case, stopped again reporting the
+    verifier's model). The first stop then wrote back its older copy of the record: one
+    start, and the verifier's model gone. The hook now reads the transcript first and
+    changes the record under the run's lock of its hook records."""
+    factory.models = {"builder": "model-a", "verifier": "model-b"}
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    go = factory.tmp / "go"
+    first = _slow_stop(factory, agent, "model-a", factory.tmp / "first-stop", go)
+    factory.hook("SubagentStart", "builder", agent)
+    if second_stop:
+        factory.hook(
+            "SubagentStop",
+            "builder",
+            agent,
+            last_assistant_message="done",
+            agent_transcript_path=str(
+                transcript(factory.tmp / "second.jsonl", model="model-b", usage=factory.usage)
+            ),
+        )
+    go.write_text("go")
+    assert first.wait(timeout=30) == 0
+    assert first.stderr is not None
+    assert first.stderr.read() == ""
+    entry = _hook_record(factory, agent)
+    assert (entry["starts"], entry["stops"]) == (2, 2 if second_stop else 1)
+    if second_stop:
+        assert "model-b" in entry["models_seen"]  # type: ignore[operator]
+    factory.work()
+    factory.tool("end", "build")
+    stage = builder_stage(factory)
+    if second_stop:
+        assert "model-b" in stage["models_reported"]  # type: ignore[operator]
+    else:
+        assert stage["agents_running"] == 1
+
+
+def test_r11_1_the_stage_hook_waits_for_the_lock_of_the_hook_records(factory: Factory) -> None:
+    """The hook changes a record only while it holds the run's lock of its hook records,
+    the lock the record tool reads them under."""
+    import fcntl
+
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    lock = factory.tree / "factory/.work" / factory.run / "agents.lock"
+    with lock.open("a") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        process = subprocess.Popen(
+            [sys.executable, str(factory.tree / "factory/hooks/stage.py")],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert process.stdin is not None
+        process.stdin.write(
+            json.dumps(
+                {"hook_event_name": "SubagentStart", "agent_type": "builder", "agent_id": agent}
+            )
+        )
+        process.stdin.close()
+        time.sleep(1.0)
+        assert process.poll() is None
+        assert _hook_record(factory, agent)["starts"] == 1
+    assert process.wait(timeout=30) == 0
+    assert _hook_record(factory, agent)["starts"] == 2
+
+
+@pytest.mark.parametrize("damage", ["removed", "an empty object", "without its start"])
+def test_r11_10_a_known_running_agent_stays_open_until_a_record_shows_it_stopped(
+    factory: Factory, damage: str
+) -> None:
+    """Review 11, finding 10: a builder counted running when its stage ended; its hook
+    record was then removed, emptied, or lost the fields of its start, and the next
+    command counted no builder running. An agent found running stays open until its
+    record shows it stopped."""
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.work()
+    factory.tool("end", "build")
+    assert builder_stage(factory)["agents_running"] == 1
+    name = hashlib.sha256(agent.encode()).hexdigest()[:32]
+    assert builder_stage(factory)["agents_open"] == [name]
+    path = factory.tree / "factory/.work" / factory.run / "agents" / f"{name}.json"
+    if damage == "removed":
+        path.unlink()
+    elif damage == "an empty object":
+        path.write_text("{}", encoding="utf-8")
+    else:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+        for key in ("starts", "started_at"):
+            entry.pop(key)
+        entry["ended_at"] = "2026-12-17T00:00:00Z"
+        path.write_text(json.dumps(entry), encoding="utf-8")
+    factory.tool("gates")
+    assert builder_stage(factory)["agents_running"] >= 1  # type: ignore[operator]
+    assert builder_stage(factory)["agents_open"] == [name]
+
+
+def test_r11_10_a_record_that_shows_the_agent_stopped_closes_it(factory: Factory) -> None:
+    """The control: the builder's stop arrives after its stage ended, and the next
+    command counts it stopped."""
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.work()
+    factory.tool("end", "build")
+    assert builder_stage(factory)["agents_running"] == 1
+    factory.agent_stops("builder", agent)
+    factory.tool("gates")
+    assert (builder_stage(factory)["agents_running"], builder_stage(factory)["agents_open"]) == (
+        0,
+        [],
+    )

@@ -14,6 +14,7 @@ import json
 import os
 import secrets
 import stat
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
@@ -137,6 +138,24 @@ def clear_active() -> None:
 def run_work(run: str) -> Path:
     """The scratch folder of one run."""
     return WORK / run
+
+
+@contextlib.contextmanager
+def agents_lock(run: str) -> Iterator[None]:
+    """Hold the lock of one run's hook records. The stage hook changes a record only
+    while it holds this lock, and the record tool reads the records while it holds it,
+    so an update is never lost to another hook writing at the same time and the tool
+    never reads a record half way through a change."""
+    folder = run_work(run)
+    folder.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(
+        folder / "agents.lock", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644
+    )
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
 
 
 POLL_REQUESTED = WORK / "poll-requested.json"

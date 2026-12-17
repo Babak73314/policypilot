@@ -15,6 +15,11 @@ and a partial sum is not given.
 Each record names the stage the record tool had begun when the agent started and when it
 stopped. An agent that runs outside its stage is recorded, and its result is not used.
 
+A record is read, changed and written back under the run's lock of its hook records
+(`factory/.work/<run>/agents.lock`), which the record tool also takes to read them, so
+two hooks of one agent that overlap never write over each other's start, stop or model.
+The transcript is read before the lock is taken.
+
 This hook only records. It never blocks anything and always exits with code 0.
 """
 
@@ -125,6 +130,9 @@ def record(event: dict[str, object]) -> None:
     run = active.get("run") if active else None
     if role not in state.ROLES or not isinstance(run, str) or active is None:
         return
+    kind = event.get("hook_event_name")
+    if kind not in ("SubagentStart", "SubagentStop"):
+        return
     agent_id = event.get("agent_id")
     if not isinstance(agent_id, str) or not agent_id:
         agent_id = "unknown"
@@ -132,63 +140,71 @@ def record(event: dict[str, object]) -> None:
     shown = re.sub(r"[^A-Za-z0-9_-]", "_", agent_id)[:80]
     name = hashlib.sha256(agent_id.encode("utf-8", errors="replace")).hexdigest()[:32]
     folder = state.run_work(run) / "agents"
-    folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{name}.json"
-    entry: dict[str, object] = {}
-    if path.is_file():
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        entry = loaded if isinstance(loaded, dict) else {}
     # An agent belongs to a stage only if the record tool had begun that stage for its
     # role. The stage's id is written at the start and again at the stop; the record
     # tool takes a result only when both name the stage it is ending.
     in_stage = active.get("stage") == state.ROLES[role] and isinstance(active.get("stage_id"), str)
     stage_id = active.get("stage_id") if in_stage else None
-    entry.update({"role": role, "agent_id": shown, "round": active.get("round")})
-    # Every stage the agent started or stopped in, kept across restarts: a model it
-    # reports later, even after its stage ended, is still a model of that stage.
-    known = entry.get("stage_ids")
-    entry["stage_ids"] = sorted(
-        {item for item in (known if isinstance(known, list) else []) if isinstance(item, str)}
-        | ({stage_id} if isinstance(stage_id, str) else set())
-    )
-    if event.get("hook_event_name") == "SubagentStart":
-        # An agent started again (resumed) is not a fresh result of a stage: what it
-        # left before is dropped, and the count of starts shows it. The models it
-        # reported stay: a model that ran is known whatever happens after.
-        for key in ("ended_at", "stopped_in", "last_message", "usage"):
-            entry.pop(key, None)
-        starts = entry.get("starts")
-        entry["starts"] = (starts if isinstance(starts, int) else 0) + 1
-        entry["started_at"] = state.now()
-        entry["stage_id"] = stage_id
-    elif event.get("hook_event_name") == "SubagentStop":
-        # Starts and stops are counted apart: two starts of one id can overlap, and a
-        # stop does not say which of them ended.
-        stops = entry.get("stops")
-        entry["stops"] = (stops if isinstance(stops, int) else 0) + 1
-        entry["ended_at"] = state.now()
-        entry["stopped_in"] = stage_id
-        message = event.get("last_assistant_message")
-        entry["last_message"] = message[:_MAX_MESSAGE_CHARS] if isinstance(message, str) else None
+    usage: dict[str, object] | None = None
+    if kind == "SubagentStop":
+        # The transcript is read before the record is: reading it can take a while,
+        # and another start or stop of the same agent may be recorded meanwhile.
         transcript = event.get("agent_transcript_path")
         if isinstance(transcript, str) and transcript:
-            entry["usage"] = read_usage(Path(transcript))
+            usage = read_usage(Path(transcript))
         else:
-            entry["usage"] = {"tokens": None, "note": "The event carried no transcript path."}
-        seen = entry.get("models_seen")
-        usage = entry["usage"]
-        reported = usage.get("models") if isinstance(usage, dict) else None
-        entry["models_seen"] = sorted(
-            {m for m in (seen if isinstance(seen, list) else []) if isinstance(m, str) and m}
-            | {
-                m
-                for m in (reported if isinstance(reported, list) else [])
-                if isinstance(m, str) and m
-            }
+            usage = {"tokens": None, "note": "The event carried no transcript path."}
+    # The record is read, changed and written back under the run's lock of its hook
+    # records, which every hook and the record tool take: two hooks of one agent never
+    # write over each other's start, stop or model.
+    with state.agents_lock(run):
+        folder.mkdir(parents=True, exist_ok=True)
+        entry: dict[str, object] = {}
+        if path.is_file():
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            entry = loaded if isinstance(loaded, dict) else {}
+        entry.update({"role": role, "agent_id": shown, "round": active.get("round")})
+        # Every stage the agent started or stopped in, kept across restarts: a model it
+        # reports later, even after its stage ended, is still a model of that stage.
+        known = entry.get("stage_ids")
+        entry["stage_ids"] = sorted(
+            {item for item in (known if isinstance(known, list) else []) if isinstance(item, str)}
+            | ({stage_id} if isinstance(stage_id, str) else set())
         )
-    else:
-        return
-    state.write_atomically(path, json.dumps(entry, indent=2) + "\n")
+        if kind == "SubagentStart":
+            # An agent started again (resumed) is not a fresh result of a stage: what it
+            # left before is dropped, and the count of starts shows it. The models it
+            # reported stay: a model that ran is known whatever happens after.
+            for key in ("ended_at", "stopped_in", "last_message", "usage"):
+                entry.pop(key, None)
+            starts = entry.get("starts")
+            entry["starts"] = (starts if isinstance(starts, int) else 0) + 1
+            entry["started_at"] = state.now()
+            entry["stage_id"] = stage_id
+        else:
+            # Starts and stops are counted apart: two starts of one id can overlap, and a
+            # stop does not say which of them ended.
+            stops = entry.get("stops")
+            entry["stops"] = (stops if isinstance(stops, int) else 0) + 1
+            entry["ended_at"] = state.now()
+            entry["stopped_in"] = stage_id
+            message = event.get("last_assistant_message")
+            entry["last_message"] = (
+                message[:_MAX_MESSAGE_CHARS] if isinstance(message, str) else None
+            )
+            entry["usage"] = usage
+            seen = entry.get("models_seen")
+            reported = usage.get("models") if isinstance(usage, dict) else None
+            entry["models_seen"] = sorted(
+                {m for m in (seen if isinstance(seen, list) else []) if isinstance(m, str) and m}
+                | {
+                    m
+                    for m in (reported if isinstance(reported, list) else [])
+                    if isinstance(m, str) and m
+                }
+            )
+        state.write_atomically(path, json.dumps(entry, indent=2) + "\n")
 
 
 def main() -> int:

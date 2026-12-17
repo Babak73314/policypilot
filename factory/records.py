@@ -812,16 +812,6 @@ def configured_model(agent: str) -> str | None:
     return found.group(1) if found else None
 
 
-def hook_records(run: str, stage_id: str) -> list[dict[str, object]]:
-    """What the stage hook recorded of every agent that started or stopped inside one
-    stage, finished or not."""
-    return [
-        entry
-        for entry in agent_records(run)[0]
-        if stage_id in (entry.get("stage_id"), entry.get("stopped_in"))
-    ]
-
-
 def models_of(entries_: Sequence[dict[str, object]]) -> set[str]:
     """Every model the given hook records name, whatever became of their agents."""
     lists = [field(entry.get("usage"), "models") for entry in entries_]
@@ -853,13 +843,16 @@ def late_models(run: str, data: dict[str, object]) -> bool:
             or (isinstance(entry.get("stage_ids"), list) and stage_id in entry["stage_ids"])  # type: ignore[operator]
         ]
         # A hook record that cannot be read may be an agent of any stage that still
-        # runs: it counts as one, so a known running count never falls because the
+        # runs: it counts as one. An agent found running before stays open until its
+        # record shows it stopped, so a known running count never falls because the
         # evidence of it went missing.
-        if stage.get("stage") in ("build", "verify") and (
-            running := running_agents(took_part) + unreadable
-        ) != stage.get("agents_running"):
-            stage["agents_running"] = running
-            changed = True
+        if stage.get("stage") in ("build", "verify"):
+            still = open_agents(took_part, stage.get("agents_open"))
+            running = len(set(still) | unreadable)
+            if (running, still) != (stage.get("agents_running"), stage.get("agents_open")):
+                stage["agents_running"] = running
+                stage["agents_open"] = still
+                changed = True
         reported = stage.get("models_reported")
         known = {m for m in reported if isinstance(m, str)} if isinstance(reported, list) else set()
         if late := sorted(models_of(took_part) - known):
@@ -873,44 +866,88 @@ def late_models(run: str, data: dict[str, object]) -> bool:
     return changed
 
 
-def agent_records(run: str) -> tuple[list[dict[str, object]], int]:
-    """Every hook record of the run's agents, and how many of the files could not be
-    read as one."""
+def agent_records(run: str) -> tuple[list[dict[str, object]], set[str]]:
+    """Every hook record of the run's agents, read under the run's lock of its hook
+    records, and the names of those that could not be read as one. Each record carries
+    the name of its file under `_file`. A file that is not JSON and a record without the
+    role, the stages and a start or a stop the hook always writes cannot be read; a
+    folder that cannot be listed or a lock that cannot be taken count as one more."""
     folder = state.run_work(run) / "agents"
     agents: list[dict[str, object]] = []
-    unreadable = 0
-    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
-            entry = None
-        if isinstance(entry, dict):
-            agents.append(entry)
-        else:
-            unreadable += 1
+    unreadable: set[str] = set()
+    try:
+        with state.agents_lock(run):
+            names = sorted(os.listdir(folder)) if folder.is_dir() else []
+            for name in names:
+                if not name.endswith(".json"):
+                    continue
+                try:
+                    entry = json.loads((folder / name).read_text(encoding="utf-8"))
+                except (OSError, ValueError, RecursionError):
+                    entry = None
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("role"), str)
+                    and isinstance(entry.get("stage_ids"), list)
+                    and (
+                        isinstance(entry.get("started_at"), str)
+                        or isinstance(entry.get("ended_at"), str)
+                    )
+                ):
+                    agents.append({**entry, "_file": name[: -len(".json")]})
+                else:
+                    unreadable.add(name[: -len(".json")])
+    except OSError:
+        return [], unreadable | {"(the folder of hook records)"}
     return agents, unreadable
+
+
+def open_agents(took_part: Sequence[dict[str, object]], earlier: object) -> list[str]:
+    """The hook records (by file name) of the agents of a stage that may still run:
+    those `running_agents` counts, and those an earlier count of the stage found running
+    that no record now shows stopped. A record that went missing, or that no longer
+    names the stage, does not close an agent; only a record that shows it stopped does."""
+    running = {str(entry.get("_file")) for entry in took_part if _runs(entry)}
+    stopped = {str(entry.get("_file")) for entry in took_part if _stopped(entry)}
+    before = (
+        {name for name in earlier if isinstance(name, str)} if isinstance(earlier, list) else set()
+    )
+    return sorted(running | (before - stopped))
 
 
 def _count(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def _runs(entry: dict[str, object]) -> bool:
+    """Whether an agent may still run: started (or resumed) and not stopped since, or
+    started more often than it stopped, since two starts of one id can overlap and a
+    stop does not say which ended. A record that does not count its starts and stops
+    leaves it open."""
+    if not isinstance(entry.get("started_at"), str):
+        return False
+    if entry.get("ended_at") is None:
+        return True
+    starts, stops = _count(entry.get("starts")), _count(entry.get("stops"))
+    return starts is None or stops is None or starts > stops
+
+
+def _stopped(entry: dict[str, object]) -> bool:
+    """Whether a record shows its agent stopped: an end time, and whole counts of starts
+    and stops with no start left unmatched."""
+    starts, stops = _count(entry.get("starts")), _count(entry.get("stops"))
+    return (
+        isinstance(entry.get("ended_at"), str)
+        and starts is not None
+        and stops is not None
+        and stops >= starts
+    )
+
+
 def running_agents(took_part: Sequence[dict[str, object]]) -> int:
-    """How many of these agents may still run: started (or resumed) and not stopped
-    since, or started more often than they stopped, since two starts of one id can
-    overlap and a stop does not say which ended. A record that does not count its
-    starts and stops leaves it open. While one runs, the models it uses are not all
-    known, and no merge stands on its stage."""
-
-    def runs(entry: dict[str, object]) -> bool:
-        if not isinstance(entry.get("started_at"), str):
-            return False
-        if entry.get("ended_at") is None:
-            return True
-        starts, stops = _count(entry.get("starts")), _count(entry.get("stops"))
-        return starts is None or stops is None or starts > stops
-
-    return sum(1 for entry in took_part if runs(entry))
+    """How many of these agents may still run (see `_runs`). While one runs, the models
+    it uses are not all known, and no merge stands on its stage."""
+    return sum(1 for entry in took_part if _runs(entry))
 
 
 def complete(entry: dict[str, object], stage_id: str) -> bool:
@@ -1394,12 +1431,25 @@ def cmd_end(args: argparse.Namespace) -> None:
         "cost_usd": None,
         "cost_note": COST_NOTE,
     }
-    involved = hook_records(run, stage_id)
+    agents, unreadable = agent_records(run)
+    involved = [
+        entry for entry in agents if stage_id in (entry.get("stage_id"), entry.get("stopped_in"))
+    ]
     finished = [entry for entry in involved if complete(entry, stage_id)]
     stage["agents_captured"] = len(involved)
     if args.stage in ("build", "verify"):
-        # A hook record that cannot be read counts as an agent still running.
-        stage["agents_running"] = running_agents(involved) + agent_records(run)[1]
+        # A hook record that cannot be read counts as an agent still running; the
+        # agents found running are named, so that only a record showing them stopped
+        # closes them later.
+        took_part = [
+            entry
+            for entry in agents
+            if entry in involved
+            or (isinstance(entry.get("stage_ids"), list) and stage_id in entry["stage_ids"])  # type: ignore[operator]
+        ]
+        still = open_agents(took_part, None)
+        stage["agents_open"] = still
+        stage["agents_running"] = len(set(still) | unreadable)
     timed = [
         entry
         for entry in involved
