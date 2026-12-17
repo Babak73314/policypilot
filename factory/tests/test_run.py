@@ -1116,6 +1116,66 @@ def test_r08_13_events_with_ids_still_reconcile(
     assert "took that addition too" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "after",
+    [
+        "an earlier id with a newer time",
+        "an earlier id as another event",
+        "an approval without an event type",
+    ],
+)
+def test_r09_12_the_reset_does_not_trust_an_id_whose_event_changed(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    after: str,
+) -> None:
+    """Review 09, finding 12: an approval listed again under its earlier id with a newer
+    time, followed by its removal, and an event holding the label and a time but no
+    event type, both let the reset delete the label and report success."""
+    old_approval = {
+        "id": 11,
+        "event": "labeled",
+        "label": {"name": LABEL},
+        "created_at": "2026-12-16T09:00:00Z",
+    }
+    earlier: list[object] = [
+        {"id": 10, "event": "committed", "created_at": "2026-12-16T08:00:00Z"},
+        old_approval,
+    ]
+    at = "2026-12-16T10:04:00Z"
+    removal = {"id": 13, "event": "unlabeled", "label": {"name": LABEL}, "created_at": at}
+    later: list[object] = {
+        "an earlier id with a newer time": [
+            earlier[0],
+            {**old_approval, "created_at": at},
+            removal,
+        ],
+        "an earlier id as another event": [
+            earlier[0],
+            {**old_approval, "event": "unlabeled"},
+        ],
+        "an approval without an event type": [
+            *earlier,
+            {"id": 12, "label": {"name": LABEL}, "created_at": at},
+        ],
+    }[after]
+    on, off = {"labels": [{"name": LABEL}]}, {"labels": []}
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(earlier, earlier, later),
+        pull=Then(on, on, off),
+    )
+    assert (code, canned.deleted) == (1, [LABEL_PATH])
+    assert "could not all be read" in capsys.readouterr().out
+
+
 def test_r08_11_the_anchor_judges_one_base_branch_throughout(
     small: Callable[[], Path],
     tmp_path: Path,

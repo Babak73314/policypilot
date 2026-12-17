@@ -114,6 +114,9 @@ def unclear_additions(events: Sequence[object], label: str) -> int:
         1
         for entry in events
         if not isinstance(entry, Mapping)
+        # An event without a readable type could be an addition of any label.
+        or not isinstance(entry.get("event"), str)
+        or not entry["event"]
         or (
             entry.get("event") == "labeled"
             and (
@@ -139,19 +142,34 @@ def _identity(entry: object) -> str:
     return "content " + json.dumps(entry, sort_keys=True, default=repr)
 
 
+def _stable(entry: object) -> str:
+    """What an event is, apart from its id: its type, its time and its label. GitHub
+    does not change these for an existing event; a listing in which they changed under
+    one id cannot be reconciled with the one before it."""
+    if not isinstance(entry, Mapping):
+        return json.dumps(entry, sort_keys=True, default=repr)
+    return json.dumps([entry.get("event"), entry.get("created_at"), _named(entry)], default=repr)
+
+
 def new_additions(earlier: Sequence[object], later: Sequence[object], label: str) -> int | None:
     """How many additions of `label` the later listing holds that the earlier one did
     not, telling events apart by identity, not by count. None when the two listings
     cannot be reconciled: an event of the earlier listing (counted as often as it was
-    listed) is missing from the later one, or the later one holds an event that cannot
-    be read (`unclear_additions`). A count of events alone would let a new approval
-    stand in for an old event that went missing."""
+    listed) is missing from the later one, an event listed again under its id is not
+    the same event (another type, time or label), or the later one holds an event that
+    cannot be read (`unclear_additions`). A count of events alone would let a new
+    approval stand in for an old event that went missing."""
     if unclear_additions(later, label):
         return None
     remaining = Counter(_identity(entry) for entry in earlier)
+    seen: dict[str, set[str]] = {}
+    for entry in earlier:
+        seen.setdefault(_identity(entry), set()).add(_stable(entry))
     added = 0
     for entry in later:
         identity = _identity(entry)
+        if identity in seen and _stable(entry) not in seen[identity]:
+            return None
         if remaining[identity] > 0:
             remaining[identity] -= 1
         elif (
