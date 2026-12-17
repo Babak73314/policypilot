@@ -631,19 +631,41 @@ def test_f09_a_new_version_recorded_at_the_end_is_accepted() -> None:
     assert gate(base, snapshot({"P": QUOTE}, history=history_of(A, B))).status == "pass"
 
 
+def current_tables_are_recorded(taken: dict[str, object]) -> list[tuple[str, str, str]]:
+    """Every table the catalog prices now has exactly its entry in the history; the
+    history may hold older entries besides. Returns the history's entries."""
+    entries = list(price.history_entries(taken["history"], "head"))
+    recorded: dict[tuple[str, str], set[str]] = {}
+    for code, version, digest in entries:
+        recorded.setdefault((code, version), set()).add(digest)
+    products = taken["products"]
+    assert isinstance(products, dict)
+    for code, item in products.items():
+        assert recorded.get((code, item["rate_table_version"])) == {item["rate_table_sha256"]}
+    return entries
+
+
 def test_f09_the_committed_history_holds_every_table_of_the_real_catalog(tree: Path) -> None:
     taken = take_snapshot(tree, sys.executable)
     assert price.history_problems(taken, taken) == []
-    recorded = {
-        (code, version): digest
-        for code, version, digest in price.history_entries(taken["history"], "head")
-    }
-    products = taken["products"]
-    assert isinstance(products, dict)
-    assert recorded == {
-        (code, item["rate_table_version"]): item["rate_table_sha256"]
-        for code, item in products.items()
-    }
+    entries = current_tables_are_recorded(taken)
+    # Today the history holds the current tables and nothing else; older entries are
+    # added, never removed, when a table gets a new version.
+    assert len(entries) == len(taken["products"])  # type: ignore[arg-type]
+
+
+def test_r06_13_the_catalog_check_holds_after_a_declared_new_version(tree: Path) -> None:
+    """The review's case: after the declared fixture the history keeps the old version
+    as well (14 entries for 13 products), which is right, and the check said it was not."""
+    first = take_snapshot(tree, sys.executable)
+    git(tree, "apply", "--exclude=factory/runs/*", str(FIXTURES / "declared-price-change.diff"))
+    second = take_snapshot(tree, sys.executable)
+    assert price.history_problems(first, second) == []
+    before = current_tables_are_recorded(first)
+    after = current_tables_are_recorded(second)
+    # Every older entry is kept, and exactly one is added.
+    assert set(before) < set(after)
+    assert len(after) == len(before) + 1
 
 
 def test_f09_on_the_real_catalog_a_version_cannot_come_back_with_other_contents(

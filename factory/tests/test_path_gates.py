@@ -275,6 +275,10 @@ def test_f05_the_event_of_a_workflow_the_base_requires_is_the_base_branchs() -> 
     merged = combine(base, head)
     assert merged.event_of("a.yml") == "pull_request_target"
     assert merged.event_of("ci.yml") == "pull_request", "a change cannot move the base's event"
+    # A workflow the change itself adds may be named for pull_request_target: that only
+    # makes its own judgement stricter, since no pull_request_target run of a workflow the
+    # base branch does not hold can exist until the change is merged, so the check stays
+    # missing (review 06, finding 17, corrected the report that said otherwise).
     assert merged.event_of("b.yml") == "pull_request_target"
 
 

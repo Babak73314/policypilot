@@ -1641,10 +1641,14 @@ def test_f02_abort_after_a_refused_publication_pushes_nothing_unreviewed(factory
     factory.tool("publish")
     published = git(factory.origin, "rev-parse", f"factory/{factory.run}")
     factory.work("docs/unreviewed.md", "Never reviewed.\n")
+    # The refused publication itself (review 06, finding 17: the test used to skip it).
+    assert "nothing is published" in factory.tool("publish", expect=1)
+    assert remote_tree(factory, "docs/unreviewed.md") is None
     out = factory.tool("abort")
     assert "closed: stopped" in out
     assert "not pushed" in out
     assert git(factory.origin, "rev-parse", f"factory/{factory.run}") == published
+    assert remote_tree(factory, "docs/unreviewed.md") is None
 
 
 def test_f02_content_added_and_undone_after_the_gates_is_not_published(factory: Factory) -> None:
