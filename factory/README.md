@@ -16,10 +16,11 @@ deterministic checks decide what is acceptable and a person approves anything ri
 > findings of the fourth review to be fixed before merging (three more wait for a later
 > pull request), [review 06](../docs/reviews/06-agent-factory-remediation-review.md),
 > [review 07](../docs/reviews/07-agent-factory-remediation-review.md),
-> [review 08](../docs/reviews/08-agent-factory-remediation-review.md) and
-> [review 09](../docs/reviews/09-agent-factory-remediation-review.md). Report 05
-> and the triages of reviews 06 to 09 are written by the author of the fixes, and
-> the fixes for review 09 have not been reviewed by anyone else yet. No factory run
+> [review 08](../docs/reviews/08-agent-factory-remediation-review.md),
+> [review 09](../docs/reviews/09-agent-factory-remediation-review.md) and
+> [review 10](../docs/reviews/10-agent-factory-remediation-review.md). Report 05
+> and the triages of reviews 06 to 10 are written by the author of the fixes, and
+> the fixes for review 10 have not been reviewed by anyone else yet. No factory run
 > has taken place, the hooks have not been exercised in a live Claude Code session,
 > and the base-anchored workflow has never run.
 >

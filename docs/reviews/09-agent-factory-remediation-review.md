@@ -390,3 +390,28 @@ than one link whose other names cannot be accounted for. Not built: in this chec
 10,782 of the 10,783 Python files of the API's environment are hard links (uv links
 packages from its cache), so the rule would deny reading the installed packages, which
 a builder needs. The external hard-link `.env` gap stays stated in the README.
+
+## Corrections after review 10 (17 December 2026)
+
+[Review 10](10-agent-factory-remediation-review.md) checked this triage against the
+code. The text above is kept as written; these points correct it.
+
+- The statuses were too strong. Review 10 judged three findings fixed (4, 15 and 16)
+  and the other fifteen partly fixed, each with a variant the fix did not cover; its
+  own findings 1 to 16 and the triage of review 10 say how each was answered.
+- `7c7d7c3`: with the literal selector, six of the seven cases fail at setup (the
+  `KeyError` on `agents_running` and `confirmed_at`), not seven. The seventh, the merge
+  on an unconfirmed publication, reaches its own assertion and fails because the
+  parent recorded a merge: behavioural. The adapted classification above (six
+  behavioural, one control that passes on both) stands.
+- The README and this triage gave guarantees that review 10 showed were too broad: a
+  record commit held only the run folder (a staged Git link outside it could be
+  committed when Git's settings ignore submodule differences); the record files a
+  commit stored were the ones `validate` reads (a checkout could convert them); an
+  escalation or a closing appended only to text the tool wrote; the poll fallback's
+  only gap was a `checks` that could write neither the note nor any record (a marker
+  nested too deeply, a policy number too long to convert, a marker naming another run
+  and a lock that could not be taken each left an earlier poll counting); and no merge
+  stood while a builder or verifier was running (two starts and one stop counted as
+  stopped). The README now states what the fixes for review 10 do, and its Limits say
+  what they do not.
