@@ -728,8 +728,12 @@ def _judged_poll_problems(
     if finished and not (type(count) is int and count >= len(required)):
         problems.append(f"{where}: a finished poll has fewer results than the checks it requires")
     if finished and isinstance(results, list):
+        # Only names that are text: a malformed name is reported by _result_problem
+        # and must not raise here (an unhashable list).
         named = {
-            item.get("name") for item in results if isinstance(item, dict) and item.get("required")
+            item["name"]
+            for item in results
+            if isinstance(item, dict) and item.get("required") and isinstance(item.get("name"), str)
         }
         if not set(map(str, required)) <= named:
             problems.append(f"{where}: a finished poll has no result for a check it requires")
