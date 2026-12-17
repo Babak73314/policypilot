@@ -645,13 +645,21 @@ def current_tables_are_recorded(taken: dict[str, object]) -> list[tuple[str, str
     return entries
 
 
-def test_f09_the_committed_history_holds_every_table_of_the_real_catalog(tree: Path) -> None:
+@pytest.mark.parametrize("declared", [False, True], ids=["as committed", "after a new version"])
+def test_f09_the_committed_history_holds_every_table_of_the_real_catalog(
+    tree: Path, declared: bool
+) -> None:
+    """The whole check, on the catalog as committed and after the declared fixture
+    gives a table a new version. Review 07 found that this test compared the number of
+    history entries with the number of products, which the first legitimate new
+    version breaks: the history keeps the older entry as well."""
+    if declared:
+        git(tree, "apply", "--exclude=factory/runs/*", str(FIXTURES / "declared-price-change.diff"))
     taken = take_snapshot(tree, sys.executable)
     assert price.history_problems(taken, taken) == []
     entries = current_tables_are_recorded(taken)
-    # Today the history holds the current tables and nothing else; older entries are
-    # added, never removed, when a table gets a new version.
-    assert len(entries) == len(taken["products"])  # type: ignore[arg-type]
+    # Each product and version once in the history, whatever older entries it holds.
+    assert len({(code, version) for code, version, _ in entries}) == len(entries)
 
 
 def test_r06_13_the_catalog_check_holds_after_a_declared_new_version(tree: Path) -> None:
