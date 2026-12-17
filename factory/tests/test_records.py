@@ -4436,3 +4436,41 @@ def test_r09_8_an_unreadable_anchor_run_that_cannot_replace_the_found_one_is_lef
         },
     )
     assert "checks: all green" in factory.tool("checks", "--wait", "0")
+
+
+@pytest.mark.parametrize("refusal", ["no policy", "a damaged policy", "an unreadable marker"])
+def test_r09_7_the_poll_fallback_does_not_need_the_policy_or_the_marker(
+    factory: Factory, refusal: str
+) -> None:
+    """Review 09, finding 7: with the earlier note neither removable nor writable, a
+    missing policy (or a damaged one, or an unreadable marker) kept the fallback from
+    finding the record, and the earlier green poll carried a merge. The fallback now
+    finds the open run's record without them; the refusal names the cause, without a
+    traceback."""
+    factory.up_to_the_decision()
+    factory.tool("begin", "approve")
+    factory.agent_stops("approver", factory.agent_starts("approver"), MERGE)
+    note = note_of_the_poll(factory)
+    before = note.read_text()
+    policy = factory.tree / "factory/policy.yaml"
+    marker = factory.tree / "factory/.work/active.json"
+    kept_policy, kept_marker = policy.read_text(), marker.read_text()
+    note_cannot_be_removed(factory, nor_written=True)
+    if refusal == "no policy":
+        policy.unlink()
+    elif refusal == "a damaged policy":
+        policy.write_text("version: [\n")
+    else:
+        marker.write_text("{")
+    out = factory.tool("checks", "--wait", "0", expect=1)
+    assert "Traceback" not in out, out
+    policy.write_text(kept_policy)
+    marker.write_text(kept_marker)
+    note_trouble_over(factory)
+    assert note.read_text() == before
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert last["error"].startswith("being read (the note"), last
+    factory.tool("end", "approve")
+    out = factory.tool("record-decision", expect=1)
+    assert "not the one asked for last" in out or "the evidence changed" in out, out
+    assert factory.record()["decisions"] == []

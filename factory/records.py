@@ -50,7 +50,7 @@ from typing import NoReturn
 
 from factory import public, state
 from factory.gates import patterns
-from factory.gates.policy import Policy, load_policy
+from factory.gates.policy import POLICY_PATH, Policy, PolicyError, load_policy, parse_policy
 from factory.gates.sources import git_environment
 from factory.gates.spec import RUN_ID, SPEC_FILE, SpecError, parse_spec
 from factory.rules import (
@@ -200,7 +200,10 @@ def gh_api(*args: str) -> object:
 
 
 def policy() -> Policy:
-    loaded = load_policy(state.ROOT)
+    try:
+        loaded = load_policy(state.ROOT)
+    except (PolicyError, UnicodeDecodeError, OSError) as error:
+        fail(f"factory/policy.yaml cannot be read: {printable(str(error))[:300]}")
     if loaded is None:
         fail("factory/policy.yaml is missing")
     return loaded
@@ -2151,45 +2154,77 @@ def commit_statuses(slug: str, head: str) -> object:
     return {**first, "statuses": collected, "pages_agree": agree}
 
 
+# Where run records are kept when the policy names no other folder.
+DEFAULT_RECORDS = "factory/runs/"
+
+
+def fallback_record_folders() -> list[Path]:
+    """The folders a run's record may be in, found without relying on the working
+    policy: the folder it names, the folder the committed policy names, and the default.
+    A policy that is missing or cannot be read names none."""
+    names = {DEFAULT_RECORDS}
+    with contextlib.suppress(PolicyError, UnicodeDecodeError, OSError):
+        if (working := load_policy(state.ROOT)) is not None:
+            names.add(working.records)
+    committed = git_bytes("show", f"HEAD:{POLICY_PATH}")
+    if committed is not None:
+        with contextlib.suppress(PolicyError, UnicodeDecodeError):
+            names.add(parse_policy(committed.decode("utf-8")).records)
+    return [state.ROOT / name for name in sorted(names)]
+
+
 def note_poll_in_record(poll: str) -> None:
     """The record says that the checks are being read, written when the note of this
     poll could be neither removed nor written over, and before the stop file, the
     policy or anything else can refuse the command. It only takes the standing away
-    from an earlier poll, so it is written even while factory/STOP exists. When this
-    cannot be written either, nothing records the request: the earlier poll stands
-    (the limit the README names)."""
+    from an earlier poll, so it is written even while factory/STOP exists.
+
+    The record is found without the policy and without trusting the marker: the run the
+    marker names when it can be read, otherwise every open run (no outcome yet) in the
+    folders `fallback_record_folders` gives. Writing the entry into more than one open
+    run would only take standing away. When no record can be written either, nothing
+    records the request: the earlier poll stands (the limit the README names)."""
     active = state.active_run()
-    rules = load_policy(state.ROOT)
-    run = active.get("run") if active else None
-    round_number = active.get("round") if active else None
-    if (
-        rules is None
-        or not isinstance(run, str)
-        or not RUN_ID.fullmatch(run)
-        or isinstance(round_number, bool)
-        or not isinstance(round_number, int)
-    ):
-        return
-    path = run_folder(rules, run) / RUN_FILE
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    if not isinstance(data, dict) or data.get("outcome") is not None:
-        return
-    if not isinstance(data.setdefault("checks", []), list):
-        return
-    entries(data, "checks").append(
-        {
-            "round": round_number,
-            "at": state.now(),
-            "poll": poll,
-            "passed": False,
-            "error": "being read (the note of this request could not be written)",
-        }
-    )
-    with contextlib.suppress(OSError):
-        save(rules, run, data)
+    named = active.get("run") if active else None
+    marked = named if isinstance(named, str) and RUN_ID.fullmatch(named) else None
+    round_named = active.get("round") if active and marked else None
+    paths: dict[Path, None] = {}
+    for folder in fallback_record_folders():
+        if marked is not None:
+            paths[folder / marked / RUN_FILE] = None
+        elif folder.is_dir():
+            for run_dir in sorted(folder.iterdir()):
+                if RUN_ID.fullmatch(run_dir.name) and not run_dir.is_symlink():
+                    paths[run_dir / RUN_FILE] = None
+    for path in paths:
+        if path.is_symlink() or not path.is_file():
+            continue
+        data, unreadable = load_record(path)
+        if unreadable or not isinstance(data, dict) or data.get("outcome") is not None:
+            continue
+        round_number = round_named
+        if isinstance(round_number, bool) or not isinstance(round_number, int):
+            rounds = data.get("rounds")
+            round_number = rounds if _whole_number(rounds) else 1
+        if not isinstance(data.setdefault("checks", []), list):
+            continue
+        entries(data, "checks").append(
+            {
+                "round": round_number,
+                "at": state.now(),
+                "poll": poll,
+                "passed": False,
+                "error": "being read (the note of this request could not be written)",
+            }
+        )
+        text = json.dumps(data, indent=2) + "\n"
+        if parse_record(text.encode("utf-8"))[1] is None:
+            with contextlib.suppress(OSError):
+                state.write_atomically(path, text)
+
+
+def _whole_number(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def cmd_checks(args: argparse.Namespace) -> None:
