@@ -155,14 +155,18 @@ def spellings(raw: str, cwd: Path) -> set[str]:
     a link that somewhere else is reached under. The path is taken literally, as the
     file tools take it: quote characters are part of a name.
     """
-    joined = os.path.normpath(os.path.join(cwd, os.path.expanduser(raw)))
-    parts = Path(joined).parts
-    names = {joined}
-    for index in range(1, len(parts) + 1):
-        head = os.path.realpath(os.path.join(*parts[:index]))
-        names.add(os.path.normpath(os.path.join(head, *parts[index:])))
+    given = os.path.join(cwd, os.path.expanduser(raw))
+    # The file the system opens: links resolved in order, `..` after a link going to
+    # the parent of where the link leads (not of where it stands).
+    real = os.path.realpath(given)
+    joined = os.path.normpath(given)
+    names = {joined, real}
+    for parts in (Path(joined).parts, Path(given).parts):
+        for index in range(1, len(parts) + 1):
+            head = os.path.realpath(os.path.join(*parts[:index]))
+            names.add(os.path.normpath(os.path.join(head, *parts[index:])))
     found = {relative for name in names if (relative := _root_relative(name)) is not None}
-    return found | link_aliases(os.path.realpath(joined))
+    return found | link_aliases(real)
 
 
 class _Walk:
@@ -195,21 +199,44 @@ def _tree_entries() -> list[tuple[str, str]]:
     return entries
 
 
+_MAX_ALIASES = 4096
+
+
 def link_aliases(real: str) -> set[str]:
-    """The repository-relative names a link of the tree gives the resolved path `real`:
-    the link's own name when it points at `real`, and the link's name followed by the
-    rest of the path when it points at a folder `real` lies in. Links are compared, not
-    followed, so a loop of links does no harm; a new file counts as well as an existing
-    one."""
+    """The repository-relative names the links of the tree give the resolved path
+    `real`, one link after another: the link's own name when it points at the path,
+    and the link's name followed by the rest of the path when it points at a folder
+    the path lies in; and so on for each name found, so a link inside a folder that
+    another link leads to counts too. A chain never uses one link twice, so a loop of
+    links ends; a new file counts as well as an existing one. More names than can be
+    looked at raise UnclearIdentityError, and the guard refuses."""
+    root = os.path.realpath(state.ROOT)
+    links = [
+        (relative, os.path.realpath(absolute))
+        for absolute, relative in _tree_entries()
+        if os.path.islink(absolute)
+    ]
     found: set[str] = set()
-    for absolute, relative in _tree_entries():
-        if not os.path.islink(absolute):
-            continue
-        target = os.path.realpath(absolute)
-        if real == target:
-            found.add(relative)
-        elif real.startswith(target + os.sep):
-            found.add(relative + "/" + Path(real[len(target) + 1 :]).as_posix())
+    queue: list[tuple[str, frozenset[str]]] = [(real, frozenset())]
+    while queue:
+        name, used = queue.pop()
+        for relative, target in links:
+            if relative in used:
+                continue
+            if name == target:
+                alias = relative
+            elif name.startswith(target + os.sep):
+                alias = relative + "/" + Path(name[len(target) + 1 :]).as_posix()
+            else:
+                continue
+            if alias in found:
+                continue
+            found.add(alias)
+            if len(found) > _MAX_ALIASES:
+                raise UnclearIdentityError(real)
+            # The alias as a path under the resolved root: its folders are real ones
+            # (the walk does not enter linked folders), only the link itself is not.
+            queue.append((os.path.join(root, *alias.split("/")), used | {relative}))
     return found
 
 

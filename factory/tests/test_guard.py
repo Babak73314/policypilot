@@ -956,3 +956,49 @@ def test_r06_12_the_spec_writer_corrects_its_own_spec(project: Path) -> None:
     (project / own).hardlink_to(project / "factory/policy.yaml")
     assert edit(project, own, agent="spec-writer", tool="Write") is not None
     assert edit(project, "factory/policy.yaml", agent="spec-writer", tool="Write") is not None
+
+
+# ------------------------------------------------------------------ review 07: finding 6
+
+
+@pytest.mark.parametrize("tool", ["Edit", "Write", "NotebookEdit"])
+@pytest.mark.parametrize("name", ["docs/plain/existing.yaml", "docs/plain/new.yaml"])
+def test_r07_6_a_link_inside_a_folder_a_protected_link_points_at_is_followed_too(
+    project: Path, tool: str, name: str
+) -> None:
+    """The review's case: `data/seed` a link to `docs/elsewhere/seed`, and inside that
+    folder a link `inner` to an ordinary folder; that folder's own name was editable."""
+    moved_behind_a_link(project, "data/seed", "docs/elsewhere/seed")
+    plain = project / "docs/plain"
+    plain.mkdir(parents=True)
+    (plain / "existing.yaml").write_text("rates: []\n")
+    (project / "docs/elsewhere/seed/inner").symlink_to(plain, target_is_directory=True)
+    reason = edit(project, name, agent="builder", tool=tool)
+    assert reason is not None
+    assert "data/seed/inner/" in reason
+
+
+@pytest.mark.parametrize("tool", ["Edit", "Write", "NotebookEdit"])
+@pytest.mark.parametrize("name", ["docs/link/../seed/new.yaml", "docs/link/../seed/products.yaml"])
+def test_r07_6_a_parent_after_a_link_is_the_parent_of_where_it_leads(
+    project: Path, tool: str, name: str
+) -> None:
+    """The review's case: `docs/link` points at `data/seed`, so `docs/link/../seed` is
+    `data/seed` for the system, while the path read as text says `docs/seed`."""
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/link").symlink_to(project / "data/seed", target_is_directory=True)
+    reason = edit(project, name, agent="builder", tool=tool)
+    assert reason is not None
+    assert "data/seed/" in reason
+
+
+def test_r07_6_a_loop_of_links_ends_and_ordinary_files_stay_editable(project: Path) -> None:
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/loop").symlink_to(project / "docs", target_is_directory=True)
+    (project / "docs/plain.md").write_text("plain\n")
+    assert edit(project, "docs/plain.md", agent="builder", tool="Edit") is None
+    assert edit(project, "docs/loop/plain.md", agent="builder", tool="Edit") is None
+    assert edit(project, "docs/loop/loop/new.md", agent="builder", tool="Write") is None
+    # A loop next to a protected folder does not hide it.
+    (project / "data/seed/loop").symlink_to(project / "data", target_is_directory=True)
+    assert edit(project, "data/seed/loop/seed/x.yaml", agent="builder", tool="Write") is not None
