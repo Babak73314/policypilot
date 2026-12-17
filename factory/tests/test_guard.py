@@ -806,7 +806,9 @@ def test_f06_the_file_a_protected_link_points_at_is_protected(project: Path, too
     (project / "docs/other.py").write_text("y = 2\n")
     reason = edit(project, "docs/plain.py", agent="builder", tool=tool)
     assert reason is not None
-    assert "same file as a high-risk path" in reason
+    # Since review 06 the link's own name is one of the file's spellings, so the reason
+    # names the protected name itself.
+    assert "docs/conftest.py" in reason
     assert edit(project, "docs/other.py", agent="builder", tool=tool) is None
 
 
@@ -878,3 +880,79 @@ def test_f06_the_spec_writer_writes_its_spec_only_by_its_own_name(project: Path)
     assert edit(project, own, agent="spec-writer", tool="Write") is None
     (folder / "spec.md").symlink_to(project / "docs/draft.md")
     assert edit(project, own, agent="spec-writer", tool="Write") is not None
+
+
+# ------------------------------------------------------------- review 06: findings 4 and 12
+
+
+@pytest.mark.parametrize("tool", ["Edit", "Write", "NotebookEdit"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "docs/elsewhere/seed/products.yaml",
+        "docs/elsewhere/seed/new.yaml",
+        "docs/door/products.yaml",
+    ],
+)
+def test_r06_4_a_folder_a_protected_link_points_at_is_protected_by_its_own_name(
+    project: Path, tool: str, name: str
+) -> None:
+    """The review's case: `data/seed` is a link to `docs/elsewhere/seed`; that folder's
+    own name, a new file in it and another link to it all reach the protected files."""
+    moved_behind_a_link(project, "data/seed", "docs/elsewhere/seed")
+    (project / "docs/door").symlink_to(project / "docs/elsewhere/seed", target_is_directory=True)
+    reason = edit(project, name, agent="builder", tool=tool)
+    assert reason is not None
+    assert "data/seed/" in reason
+    (project / "docs/elsewhere/plain.md").write_text("plain\n")
+    assert edit(project, "docs/elsewhere/plain.md", agent="builder", tool=tool) is None
+
+
+def test_r06_4_a_quote_character_is_part_of_a_name(project: Path) -> None:
+    (project / "apps/api/.env").write_text("TOKEN=dummy\n")
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/trail'").hardlink_to(project / "apps/api/.env")
+    (project / "docs/trail").write_text("plain\n")
+    assert file_tool(project, "Read", "docs/trail'", agent=None) is not None
+    assert file_tool(project, "Read", "docs/trail", agent=None) is None
+
+
+@pytest.mark.parametrize("tool", FILE_TOOLS)
+def test_r06_4_a_folder_the_walk_cannot_read_leaves_nothing_identified(
+    project: Path, tool: str
+) -> None:
+    """The review's case: an execute-only folder holds a `.env`; a hard link to it
+    elsewhere was read because the walk skipped the folder without a word."""
+    hidden = project / "docs/hidden"
+    hidden.mkdir(parents=True)
+    (hidden / ".env").write_text("TOKEN=dummy\n")
+    (project / "docs/notes.txt").hardlink_to(hidden / ".env")
+    real_scandir = guard.os.scandir
+
+    def unreadable(path: object = ".") -> object:
+        if str(path).endswith("docs/hidden"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path)  # type: ignore[arg-type]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(guard.os, "scandir", unreadable)
+        reason = file_tool(project, tool, "docs/notes.txt", agent=None)
+    assert reason is not None
+    assert "cannot be" in reason
+
+
+def test_r06_12_the_spec_writer_corrects_its_own_spec(project: Path) -> None:
+    """The second attempt the skill allows rewrites the spec that the first left."""
+    start_run(project, "spec")
+    folder = project / RECORDS / RUN
+    folder.mkdir(parents=True, exist_ok=True)
+    own = f"{RECORDS}{RUN}/spec.md"
+    (project / own).write_text("first attempt\n")
+    assert edit(project, own, agent="spec-writer", tool="Write") is None
+    assert edit(project, own, agent="spec-writer", tool="Edit") is None
+    # A hard link to the policy under the spec's name is still refused, and so is the
+    # policy itself.
+    (project / own).unlink()
+    (project / own).hardlink_to(project / "factory/policy.yaml")
+    assert edit(project, own, agent="spec-writer", tool="Write") is not None
+    assert edit(project, "factory/policy.yaml", agent="spec-writer", tool="Write") is not None

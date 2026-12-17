@@ -148,31 +148,69 @@ def spellings(raw: str, cwd: Path) -> set[str]:
     """Every repository-relative name under which a path reaches its file.
 
     The name as given, read without following any link; then, for each leading part in
-    turn, that part resolved and the rest kept as written; last, the whole path resolved.
-    A protected directory therefore counts whether it is named directly, reached
-    through a link to it, or is itself a link to somewhere else.
+    turn, that part resolved and the rest kept as written; then the whole path
+    resolved; last, every name a link of the tree gives it (a link to the file, or to a
+    folder it lies in). A protected directory therefore counts whether it is named
+    directly, reached through a link to it, is itself a link to somewhere else, or is
+    a link that somewhere else is reached under. The path is taken literally, as the
+    file tools take it: quote characters are part of a name.
     """
-    joined = os.path.normpath(os.path.join(cwd, os.path.expanduser(raw.strip("`'\""))))
+    joined = os.path.normpath(os.path.join(cwd, os.path.expanduser(raw)))
     parts = Path(joined).parts
     names = {joined}
     for index in range(1, len(parts) + 1):
         head = os.path.realpath(os.path.join(*parts[:index]))
         names.add(os.path.normpath(os.path.join(head, *parts[index:])))
     found = {relative for name in names if (relative := _root_relative(name)) is not None}
-    return found
+    return found | link_aliases(os.path.realpath(joined))
+
+
+class _Walk:
+    """The working tree's files and links, read once per guard call."""
+
+    entries: list[tuple[str, str]] | None = None
 
 
 def _tree_entries() -> list[tuple[str, str]]:
     """(absolute path, repository-relative path) of every file and link in the working
-    tree, dependency and ignored folders included: a protected file there counts too."""
+    tree, dependency and ignored folders included: a protected file there counts too.
+
+    A folder that cannot be read makes the walk incomplete, and an incomplete walk
+    cannot say which files are protected: it raises UnclearIdentityError, and the guard
+    refuses."""
+    if _Walk.entries is not None:
+        return _Walk.entries
     entries: list[tuple[str, str]] = []
     root = os.path.normpath(state.ROOT)
-    for folder, directories, files in os.walk(root):
+
+    def unreadable(error: OSError) -> None:
+        raise UnclearIdentityError(str(error.filename)) from error
+
+    for folder, directories, files in os.walk(root, onerror=unreadable):
         relative_folder = os.path.relpath(folder, root)
         for name in files + [d for d in directories if os.path.islink(os.path.join(folder, d))]:
             relative = name if relative_folder == "." else f"{relative_folder}/{name}"
             entries.append((os.path.join(folder, name), relative.replace(os.sep, "/")))
+    _Walk.entries = entries
     return entries
+
+
+def link_aliases(real: str) -> set[str]:
+    """The repository-relative names a link of the tree gives the resolved path `real`:
+    the link's own name when it points at `real`, and the link's name followed by the
+    rest of the path when it points at a folder `real` lies in. Links are compared, not
+    followed, so a loop of links does no harm; a new file counts as well as an existing
+    one."""
+    found: set[str] = set()
+    for absolute, relative in _tree_entries():
+        if not os.path.islink(absolute):
+            continue
+        target = os.path.realpath(absolute)
+        if real == target:
+            found.add(relative)
+        elif real.startswith(target + os.sep):
+            found.add(relative + "/" + Path(real[len(target) + 1 :]).as_posix())
+    return found
 
 
 def env_identities() -> set[tuple[int, int]]:
@@ -186,14 +224,18 @@ def env_identities() -> set[tuple[int, int]]:
     return found
 
 
-def high_risk_identities(policy: Policy) -> set[tuple[int, int]]:
-    """The identities of the files every high-risk name of the tree leads to."""
+def high_risk_identities(policy: Policy, besides: str | None = None) -> set[tuple[int, int]]:
+    """The identities of the files every high-risk name of the tree leads to, except the
+    name `besides` itself (the spec-writer's own spec, which lies in a protected folder;
+    another protected name of the same file still counts)."""
     combined = re.compile(
         "|".join(f"(?:{patterns.regex(entry.path).pattern})" for entry in policy.high),
         re.IGNORECASE | re.DOTALL,
     )
     found: set[tuple[int, int]] = set()
     for absolute, relative in _tree_entries():
+        if relative == besides:
+            continue
         if combined.fullmatch(relative) and (identity := _identity(absolute)):
             found.add(identity)
     return found
@@ -205,7 +247,8 @@ def names_env_file(raw: str, cwd: Path) -> bool:
     identified."""
     if is_env_file(raw) or any(is_env_file(name) for name in spellings(raw, cwd)):
         return True
-    joined = os.path.join(cwd, os.path.expanduser(raw.strip("`'\"")))
+    # The path as the tool takes it: a quote character is part of the name.
+    joined = os.path.join(cwd, os.path.expanduser(raw))
     identity = _identity(joined)  # UnclearIdentityError goes to the caller
     return identity is not None and identity in env_identities()
 
@@ -294,7 +337,10 @@ def edit_rule(
         return "editing .env files is not allowed."
     if role in ("verifier", "approver"):
         return f"the {role} is read-only and does not edit files."
-    names = spellings(raw, cwd)
+    try:
+        names = spellings(raw, cwd)
+    except UnclearIdentityError:
+        return f"{raw} cannot be placed in the working tree, so it is not edited."
     relative = project_path(raw, cwd)
     if relative is None:
         if role in FACTORY_AGENTS:
@@ -316,7 +362,7 @@ def edit_rule(
             and in_stage
             and names == {own}
             and not has_second_name(raw, cwd)
-            and (identity is None or identity not in high_risk_identities(policy))
+            and (identity is None or identity not in high_risk_identities(policy, besides=own))
         ):
             return None
         return (
@@ -851,6 +897,7 @@ def command_rule(
 
 def decide(event: dict[str, object]) -> str | None:
     """The reason to deny the tool call, or None to let it through."""
+    _Walk.entries = None  # each call reads the tree as it is now
     tool = event.get("tool_name")
     tool_input = event.get("tool_input")
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
