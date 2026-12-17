@@ -13,11 +13,14 @@
 # The price gate has to run the pull request's code, so it is in factory-gates.yml.
 name: Factory anchor
 # The run is listed for the base branch's commit, not for the pull request's head. Its
-# name ends with the pull request's number, the head it judged and the base it judged
-# it against (the anchor fails if either moved since the event), so that the record
-# tool can find it, and not a run for another pull request with the same commit or a
-# run against another base. All three are numbers or commit ids, never text.
-run-name: factory-anchor ${{ github.event.pull_request.number }} ${{ github.event.pull_request.head.sha }} ${{ github.event.pull_request.base.sha }}
+# name gives the pull request's number, the head it judged, and the base branch and
+# base commit it judged it against (the anchor fails if any of them moved since the
+# event), so that the record tool can find it, and not a run for another pull request
+# with the same commit or a run against another base. The record tool matches the whole
+# name. The base branch is one of this repository's own branches, which a pull request
+# targets but cannot name freely, and a branch name holds no spaces; the name is a
+# display name, never a command.
+run-name: factory-anchor ${{ github.event.pull_request.number }} ${{ github.event.pull_request.head.sha }} ${{ github.event.pull_request.base.ref }} ${{ github.event.pull_request.base.sha }}
 
 on:
   pull_request_target:

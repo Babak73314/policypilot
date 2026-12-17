@@ -102,9 +102,11 @@ tree alone, which a pull request cannot change. Only the owner's review stands b
 that pull request; the procedure below says what to look at.
 
 The anchor's runs are listed for the base branch's commit, not for the pull request's
-head, so they do not appear among the head's checks. Its run name ends with the pull
-request's number and the head it judged; the record tool finds it by that name, so a
-run for another pull request at the same commit is not taken for it.
+head, so they do not appear among the head's checks. Its run name is
+`factory-anchor <number> <head> <base branch> <base commit>`; the record tool finds it
+by matching that whole name, so a run for another pull request at the same commit, or
+against another base, is not taken for it. The anchor fails when the head, the base
+commit or the base branch it reads differs from the event's, or changes while it reads.
 
 ## Local guardrails
 
@@ -197,13 +199,23 @@ What a recorded `merge` rests on (`factory/rules.py`):
 - A required workflow is resolved once per poll to one run and attempt of this pull
   request's branch into its base, with the event its file runs on
   (`pull_request_target` for the anchor, `pull_request` otherwise), and its jobs are
-  read from that attempt. The anchor's run must name the pull request, its head and
-  the base commit in its run name, and run for the base branch. Evidence that cannot
+  read from that attempt, twice. The anchor's whole run name must read as this pull
+  request, its head, the protected branch and the base commit, and the run must be
+  listed for the protected branch; a run that may be this one (its name holds the
+  head, or names the pull request) but cannot be read as exactly this one leaves the
+  workflow unresolved instead of being passed over for an older run. A `pull_request`
+  run at this head is left out only when every pull request it lists is well formed
+  (an object with a whole number) and this one is not among them, or is named once
+  with both branches readable and another base (a run from before a retarget); named
+  twice or without a readable branch, it cannot be told. Evidence that cannot
   be told apart leaves the poll unfinished, never a finished failure: runs that cannot
-  be ordered (a missing or repeated number or id), a run of the branch whose pull
-  request cannot be read, a run or job id shared by two workflows, two jobs with one
-  id, or a run, conclusion, head or base commit that changes while it is read. A
-  poll that did not finish neither starts the approver nor costs a return.
+  be ordered (a missing or repeated number or id), such a run, a run or job id shared
+  by two workflows, two jobs with one id, a run, a job, a conclusion, the pull
+  request's number, head or base that changes between the two reads, a job or check
+  run that ended without a conclusion GitHub's API defines, a required job whose run
+  has not ended (a failed one included), and commit statuses that cannot all be read
+  (they are read page by page) or that disagree with their combined state. A poll
+  that did not finish neither starts the approver nor costs a return.
 - The approver starts only on published work with a poll that finished, green or not,
   and its proposal is bound to a digest of what it was given: the work, the gate
   results, the verdict, the pull request and its checks, and the three files it reads
@@ -280,17 +292,20 @@ secret of an unknown shape.
   times cannot order the two. It removes the label by name, so an addition made
   between its last look and the removal is removed too; it looks once more afterwards
   and fails, which shows red, when it sees that, and also when it cannot tell: more
-  events than it reads (5,000), an addition of the label it cannot read (no time in
-  GitHub's form, no label), or fewer events after the removal than before. It still
-  relies on GitHub listing every label event promptly: an addition not yet listed when
-  it looks again is not seen. In each case a person adds the label again.
+  events than it reads (5,000), an addition of a label it cannot read (no label
+  object, no non-empty name, or, for this label, no time in GitHub's form), or an
+  event listed before the removal and missing after it. It tells events apart by
+  GitHub's event id (by their whole content where an event has none), so a new
+  approval cannot stand in for an old event that went missing. It still relies on
+  GitHub listing every label event promptly: an addition not yet listed when it looks
+  again is not seen. In each case a person adds the label again.
 - An answer about the label is true when it was read. The pull request job does not
   read it again after the pull request's code has run, because that step has no token
   on purpose; the run a withdrawal starts, the anchor and the person who merges do.
 - How GitHub behaves was written from knowledge of its API, not confirmed by a run:
   that `pull_request_target` takes the workflow from the base branch, which time a
   head change carries, that a step output cannot be changed by a later step, that the
-  Actions API lists the anchor's run with the run name it was given, newest first, with
+  Actions API lists the anchor's run with the run name it was given (as `display_title`), newest first, with
   its attempts and the event that started it, under the base branch's name as
   `head_branch`, that a pull request run lists its pull request with both refs, and
   that a check run names its check suite and app. The tests use canned answers in those shapes; they show what the code
@@ -306,8 +321,8 @@ person's. Before pressing it:
 1. Review the pull request at its latest head commit, and note that commit.
 2. Add `human-approved` only after the last push. A push afterwards withdraws it.
 3. Wait for the runs that adding the label starts, for that head: `factory-gates` and
-   `factory-anchor <number> <head> <base>` (the anchor's run is listed under the base
-   branch's commit). Both must be green, every other required check must be green for
+   `factory-anchor <number> <head> main <base commit>` (the anchor's run is listed
+   under the base branch's commit). Both must be green, every other required check must be green for
    the same head, and `factory-approval-reset` must not be red. A run's `finish` pushes
    the final record as a new head, so its checks are the ones to read.
 4. Just before merging, check that the head is still the commit you reviewed, the

@@ -340,12 +340,14 @@ class ApiSource:
         *,
         files: int | None = None,
         commits: int | None = None,
+        base_ref: str | None = None,
     ) -> None:
         self.transport = transport
         self.repository = repository
         self.number = number
         self.base_sha = base_sha
         self.head_sha = head_sha
+        self.base_ref = base_ref
         self.expected_files = files
         self.expected_commits = commits
 
@@ -370,7 +372,9 @@ class ApiSource:
         return data
 
     def moved(self) -> bool:
-        """Whether the pull request's head or base changed since this source was made."""
+        """Whether the pull request's head or base changed since this source was made: its
+        head commit, its base commit, or (when given) the base branch it targets, which
+        a retarget changes without changing a commit."""
         now = self.pull_request()
         head, base = now.get("head"), now.get("base")
         return (
@@ -378,6 +382,7 @@ class ApiSource:
             or not isinstance(base, dict)
             or head.get("sha") != self.head_sha
             or base.get("sha") != self.base_sha
+            or (self.base_ref is not None and base.get("ref") != self.base_ref)
         )
 
     def _tree(self, sha: str, side: str) -> dict[str, str]:

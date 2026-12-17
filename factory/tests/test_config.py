@@ -195,11 +195,13 @@ def test_the_anchor_never_touches_the_pull_requests_code_or_text() -> None:
     workflow = yaml.safe_load(ANCHOR)
     assert list(workflow[True]) == ["pull_request_target"]
     assert workflow["permissions"] == {}
-    # The run name carries the head and the base commit ids it judged, which GitHub sets
-    # and which are never text a person wrote; it is a display name, not a command.
+    # The run name carries the head and the base commit ids it judged, which GitHub sets,
+    # and the base branch, one of the repository's own; it is a display name, not a
+    # command.
     assert workflow["run-name"] == (
         "factory-anchor ${{ github.event.pull_request.number }} "
         "${{ github.event.pull_request.head.sha }} "
+        "${{ github.event.pull_request.base.ref }} "
         "${{ github.event.pull_request.base.sha }}"
     )
     body = "\n".join(

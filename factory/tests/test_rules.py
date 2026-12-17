@@ -454,8 +454,9 @@ def test_one_unrelated_check_does_not_make_the_checks_green() -> None:
                 "statuses": [{"context": "d", "state": "success"}] * 100,
             },
             True,
-            "failed",
-            "commit statuses (not readable completely)",
+            # Not listed completely: unresolved, not a failure (review 08, finding 12).
+            "pending",
+            "commit statuses (not listed completely)",
         ),
         (
             GREEN_JOBS,
@@ -466,11 +467,12 @@ def test_one_unrelated_check_does_not_make_the_checks_green() -> None:
                 "statuses": [{"context": "d", "state": "success"}],
             },
             True,
-            "failed",
-            "commit statuses (failure)",
+            # The combined state disagrees with the statuses: unresolved (finding 12).
+            "pending",
+            "commit statuses (the combined state, failure, disagrees with the statuses listed)",
         ),
-        (GREEN_JOBS, [], {}, True, "failed", "commit statuses (not readable completely)"),
-        (GREEN_JOBS, [], None, True, "failed", "commit statuses (not readable completely)"),
+        (GREEN_JOBS, [], {}, True, "pending", "commit statuses (not listed completely)"),
+        (GREEN_JOBS, [], None, True, "pending", "commit statuses (not listed completely)"),
     ],
 )
 def test_the_checks_are_not_green(

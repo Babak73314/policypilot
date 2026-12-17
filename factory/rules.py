@@ -35,6 +35,23 @@ VERDICTS = ("pass", "fail", "escalate")
 OUTCOMES = ("accepted", "escalated", "stopped")
 # A check the policy does not require may also be skipped or neutral; a required one may not.
 NOT_BLOCKING = ("success", "skipped", "neutral")
+# The conclusions GitHub's API defines for a completed job, workflow run or check run.
+# A completed one with any other value (or none) is not a result.
+CONCLUSIONS = frozenset(
+    {
+        "success",
+        "failure",
+        "neutral",
+        "cancelled",
+        "skipped",
+        "timed_out",
+        "action_required",
+        "stale",
+        "startup_failure",
+    }
+)
+# The states of a commit status.
+STATUS_STATES = frozenset({"success", "pending", "failure", "error"})
 TOKEN_KEYS = (
     "requests",
     "input_tokens",
@@ -361,10 +378,11 @@ def decide(
 
 
 def pull_request_problem(
-    found: object, *, slug: str, branch: str, base: str, head: str
+    found: object, *, slug: str, branch: str, base: str, head: str, number: int | None = None
 ) -> str | None:
     """Why a pull request is not this run's: open, from this branch at this commit, into
-    the protected branch of this repository."""
+    the protected branch of this repository, and, when `number` is given, the pull
+    request of that number."""
     if not isinstance(found, dict):
         return "it could not be read"
     head_side, base_side = found.get("head"), found.get("base")
@@ -376,9 +394,11 @@ def pull_request_problem(
         return f"its base is not {base} of this repository"
     if field(head_side, "sha") != head:
         return "its head is not the local commit"
-    number = found.get("number")
-    if isinstance(number, bool) or not isinstance(number, int):
+    listed = found.get("number")
+    if isinstance(listed, bool) or not isinstance(listed, int) or listed < 1:
         return "it has no number"
+    if number is not None and listed != number:
+        return f"it is pull request {listed}, not {number}"
     return None
 
 
@@ -423,15 +443,21 @@ def judge_checks(
             {key: job[key] for key in ("workflow", "run", "attempt", "event", "job") if key in job}
         )
         results.append(entry)
+        # Evidence that cannot be resolved is not a result: neither a pass nor a failure
+        # the approver could return the change for. A job is a result only when it ended
+        # with a conclusion the API defines and its run ended with one too.
         if not finished or result.startswith("ambiguous"):
-            # Evidence that cannot be resolved is not a result: neither a pass nor a
-            # failure the approver could return the change for.
             pending.append(name)
+        elif result not in CONCLUSIONS:
+            pending.append(f"{name} (it ended without a known conclusion: {result})")
+        elif not run_finished:
+            # The job ended, its run has not: another job of it can still fail the run,
+            # and a failed job's run can still be run again before anyone judges it.
+            pending.append(f"{name} (its run has not finished)")
+        elif job.get("run_conclusion") not in CONCLUSIONS:
+            pending.append(f"{name} (its run ended without a known conclusion)")
         elif result != "success":
             failed.append(name)
-        elif not run_finished:
-            # The job ended, its run has not: another job of it can still fail the run.
-            pending.append(f"{name} (its run has not finished)")
         elif job.get("run_conclusion") != "success":
             failed.append(f"{name} (its run ended {job.get('run_conclusion')})")
     # Runs of one name in one check suite of one app are attempts at one check: the
@@ -456,12 +482,22 @@ def judge_checks(
         results.append({"name": name, "result": result, "required": False})
         if not finished:
             pending.append(name)
+        elif result not in CONCLUSIONS:
+            pending.append(f"{name} (it ended without a known conclusion: {result})")
         elif result not in NOT_BLOCKING:
             failed.append(name)
+    # The commit's statuses, when they cannot all be read or do not agree with the
+    # combined state, are unresolved, not failed: an incomplete answer is no reason to
+    # send the change back.
     listed = field(statuses, "statuses")
     count = field(statuses, "total_count")
-    if not isinstance(listed, list) or not isinstance(count, int) or count != len(listed):
-        failed.append("commit statuses (not readable completely)")
+    if (
+        not isinstance(listed, list)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+        or count != len(listed)
+    ):
+        pending.append("commit statuses (not listed completely)")
     else:
         for status in listed:
             context = public.redact(str(field(status, "context")))
@@ -469,10 +505,15 @@ def judge_checks(
             results.append({"name": f"status: {context}", "result": state_now, "required": False})
             if state_now == "pending":
                 pending.append(context)
+            elif state_now not in STATUS_STATES:
+                pending.append(f"{context} (a state the API does not define: {state_now})")
             elif state_now != "success":
                 failed.append(context)
         if listed and field(statuses, "state") != "success" and not (pending or failed):
-            failed.append(f"commit statuses ({field(statuses, 'state')})")
+            pending.append(
+                f"commit statuses (the combined state, {field(statuses, 'state')}, "
+                "disagrees with the statuses listed)"
+            )
     finished = complete and not missing and not pending
     return {
         "finished": finished,

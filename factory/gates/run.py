@@ -59,6 +59,7 @@ PRICED_PATHS = ("apps/api/src", "data/seed")
 ENVIRONMENT = ("apps/api/uv.lock", "apps/api/pyproject.toml")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA = re.compile(r"[0-9a-f]{40,64}")
+_REF = re.compile(r"\S{1,255}")
 APPROVAL_ENV = "FACTORY_APPROVAL"
 
 Snapshot = dict[str, object] | SnapshotError
@@ -327,12 +328,18 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
     if not isinstance(head_now, dict) or not isinstance(base_now, dict):
         raise GateRunError("the pull request could not be read")
     head_sha, base_sha = head_now.get("sha"), base_now.get("sha")
+    base_ref = base_now.get("ref")
     if not isinstance(head_sha, str) or not isinstance(base_sha, str):
         raise GateRunError("the pull request has no commits to compare")
     if not _SHA.fullmatch(head_sha) or not _SHA.fullmatch(base_sha):
         raise GateRunError("the pull request's commit ids are malformed")
+    if not isinstance(base_ref, str) or not _REF.fullmatch(base_ref):
+        raise GateRunError("the pull request's base branch could not be read")
     if args.transport == "gh":
-        event["pull_request"] = {"head": {"sha": head_sha}, "base": {"sha": base_sha}}
+        event["pull_request"] = {
+            "head": {"sha": head_sha},
+            "base": {"sha": base_sha, "ref": base_ref},
+        }
     elif approval.head_sha(event.get("pull_request")) != head_sha:
         raise GateRunError(
             "this run is stale: the pull request has moved on since the event that started it"
@@ -342,6 +349,12 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
         # for that base, so it must be the base judged here.
         raise GateRunError(
             "this run is stale: the base branch has moved on since the event that started it"
+        )
+    elif _base_ref(event.get("pull_request")) != base_ref:
+        # A retarget changes the base branch without changing a commit id.
+        raise GateRunError(
+            "this run is stale: the pull request targets another base branch than at the "
+            "event that started it"
         )
 
     counts = {key: current.get(key) for key in ("changed_files", "commits")}
@@ -355,6 +368,7 @@ def run_anchor(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRe
         head_sha,
         files=counts["changed_files"],  # type: ignore[arg-type]
         commits=counts["commits"],  # type: ignore[arg-type]
+        base_ref=base_ref,
     )
     base_policy = _load(Path(args.base_root).resolve())
     if base_policy is None:
@@ -395,6 +409,12 @@ def _base_sha(pull_request: object) -> str | None:
     base = pull_request.get("base") if isinstance(pull_request, dict) else None
     sha = base.get("sha") if isinstance(base, dict) else None
     return sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
+
+
+def _base_ref(pull_request: object) -> str | None:
+    base = pull_request.get("base") if isinstance(pull_request, dict) else None
+    ref = base.get("ref") if isinstance(base, dict) else None
+    return ref if isinstance(ref, str) and _REF.fullmatch(ref) else None
 
 
 def _events(pull: ApiSource, repository: str, number: int) -> list[object] | None:

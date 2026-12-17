@@ -410,7 +410,7 @@ def pull_request(
     return {
         "repos/owner/name/pulls/7": {
             "head": {"sha": head},
-            "base": {"sha": base},
+            "base": {"sha": base, "ref": "main"},
             "labels": [{"name": name} for name in labels],
             "changed_files": len(files),
             "commits": 2,
@@ -439,11 +439,16 @@ def anchor(
     label: str | None = None,
     event_head: str = "a" * 40,
     event_base: str = "b" * 40,
+    event_base_ref: str = "main",
 ) -> tuple[int, dict[str, object]]:
     base_root = small()
     payload: dict[str, object] = {
         "action": action,
-        "pull_request": {"number": 7, "head": {"sha": event_head}, "base": {"sha": event_base}},
+        "pull_request": {
+            "number": 7,
+            "head": {"sha": event_head},
+            "base": {"sha": event_base, "ref": event_base_ref},
+        },
     }
     if label is not None:
         payload["label"] = {"name": label}
@@ -1109,3 +1114,36 @@ def test_r08_13_events_with_ids_still_reconcile(
     )
     assert (code, canned.deleted) == (1, [LABEL_PATH])
     assert "took that addition too" in capsys.readouterr().out
+
+
+def test_r08_11_the_anchor_judges_one_base_branch_throughout(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Review 08, finding 11: a retarget from main to another branch at the same base
+    commit, while the anchor read the pull request, passed, because its movement checks
+    compared commit ids alone. Its run name now carries the base branch too."""
+    files = [{"filename": "docs/x.md", "status": "added"}]
+    retargeted = pull_request(files, labels=[], spec=None)
+    before = retargeted["repos/owner/name/pulls/7"]
+    after = {**before, "base": {"sha": "b" * 40, "ref": "release"}}  # type: ignore[dict-item]
+    retargeted["repos/owner/name/pulls/7"] = Then(before, after)
+    code, _ = anchor(retargeted, small, tmp_path, monkeypatch, "synchronize")
+    assert code == 1
+    assert "changed while it was being read" in capsys.readouterr().out
+    # The event named another base branch than the pull request has now.
+    answers = pull_request(files, labels=[], spec=None)
+    code, _ = anchor(answers, small, tmp_path, monkeypatch, "synchronize", event_base_ref="release")
+    assert code == 1
+    assert "targets another base branch" in capsys.readouterr().out
+    # A base branch that cannot be read.
+    unreadable = pull_request(files, labels=[], spec=None)
+    unreadable["repos/owner/name/pulls/7"]["base"] = {"sha": "b" * 40}  # type: ignore[index]
+    code, _ = anchor(unreadable, small, tmp_path, monkeypatch, "synchronize")
+    assert code == 1
+    assert "base branch could not be read" in capsys.readouterr().out
+    # And the ordinary run still passes.
+    code, _ = anchor(answers, small, tmp_path, monkeypatch, "synchronize")
+    assert code == 0

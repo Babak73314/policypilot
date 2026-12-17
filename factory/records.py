@@ -1510,7 +1510,12 @@ def cmd_publish(args: argparse.Namespace) -> None:
                 "-f", f"body={pull_request_body(rules, run, data)}",
             )  # fmt: skip
     problem = pull_request_problem(
-        found, slug=slug, branch=branch, base=rules.protected_branch, head=head
+        found,
+        slug=slug,
+        branch=branch,
+        base=rules.protected_branch,
+        head=head,
+        number=known if isinstance(known, int) else None,
     )
     if problem is not None or not isinstance(found, dict):
         fail(f"the pull request is not this run's: {problem}")
@@ -1613,32 +1618,81 @@ def workflow_runs(
         if event == "pull_request":
             if item.get("head_sha") != head or item.get("head_branch") != branch:
                 continue
-            listed_pulls = item.get("pull_requests")
-            associated = [
-                pull for pull in dicts(item, "pull_requests") if field(pull, "number") == number
-            ]
-            refs = [
-                (field(field(pull, "head"), "ref"), field(field(pull, "base"), "ref"))
-                for pull in associated
-            ]
-            if (
-                not isinstance(listed_pulls, list)
-                or not listed_pulls
-                or any(
-                    not isinstance(head_ref, str) or not isinstance(base_ref, str)
-                    for head_ref, base_ref in refs
-                )
-            ):
-                unclear = "a run at this head does not say which pull request it ran for"
-                continue
-            ours = bool(associated) and all(ref == (branch, base) for ref in refs)
+            ours, problem = _pull_request_run(item, number, branch, base)
         else:
-            ours = item.get("head_branch") == base and str(item.get("display_title") or "").split()[
-                -3:
-            ] == [str(number), head, base_sha]
-        if ours:
+            ours, problem = _target_run(item, number, head, base, base_sha)
+        if problem:
+            unclear = problem
+        elif ours:
             found.append(item)
     return found, unclear
+
+
+ANCHOR_TITLE = re.compile(r"factory-anchor ([1-9][0-9]*) ([0-9a-f]{40}) (\S+) ([0-9a-f]{40})")
+
+
+def _pull_request_run(
+    item: dict[str, object], number: int, branch: str, base: str
+) -> tuple[bool, str | None]:
+    """Whether a `pull_request` run at this head and branch is one for this pull request,
+    and why that cannot be told. It is left out only when every pull request it lists is
+    well formed (an object with a whole number), and this one is either not among them
+    or named once with both branches readable and another base (a run from before a
+    retarget). Named once from this branch into the protected one, it is this pull
+    request's; named twice, or with a branch that cannot be read, it cannot be told."""
+    listed = item.get("pull_requests")
+    if (
+        not isinstance(listed, list)
+        or not listed
+        or any(
+            not isinstance(pull, dict) or _positive(pull.get("number")) is None for pull in listed
+        )
+    ):
+        return False, "a run at this head does not say clearly which pull request it ran for"
+    associated = [pull for pull in listed if pull.get("number") == number]
+    if not associated:
+        return False, None
+    refs = [
+        (field(field(pull, "head"), "ref"), field(field(pull, "base"), "ref"))
+        for pull in associated
+    ]
+    if len(associated) != 1 or any(not isinstance(ref, str) or not ref for ref in refs[0]):
+        return False, "a run at this head names this pull request twice, or without its branches"
+    return refs[0] == (branch, base), None
+
+
+def _target_run(
+    item: dict[str, object], number: int, head: str, base: str, base_sha: str
+) -> tuple[bool, str | None]:
+    """Whether a `pull_request_target` run is the anchor for this pull request, head and
+    base, and why that cannot be told. Its whole run name must read `factory-anchor
+    <number> <head> <base branch> <base commit>`, and the run must be listed for the
+    protected branch. A run whose name gives another pull request or another head, or
+    this head against an older base commit, is another run. A run that may be this one
+    (its name holds this head, or names this pull request) but cannot be read as
+    exactly this one keeps the workflow from being resolved: it is never passed over
+    for an older run that reads well."""
+    title = item.get("display_title")
+    parsed = ANCHOR_TITLE.fullmatch(title) if isinstance(title, str) else None
+    if parsed is not None:
+        named, judged, ref, judged_base = parsed.groups()
+        if named != str(number) or judged != head:
+            return False, None
+        if judged_base != base_sha:
+            return False, None
+        if ref == base and item.get("head_branch") == base:
+            return True, None
+        return False, (
+            "an anchor run for this pull request and head names another base branch, or is "
+            "not listed for the protected branch"
+        )
+    words = title.split() if isinstance(title, str) else []
+    if not isinstance(title, str) or head in title or words[1:2] == [str(number)]:
+        return False, (
+            "an anchor run that may be for this pull request and head has a name that "
+            "cannot be read as one"
+        )
+    return False, None
 
 
 def newest_run(runs: list[dict[str, object]]) -> dict[str, object] | None:
@@ -1716,20 +1770,37 @@ def resolve_workflow(
     }
     if run_id is None or attempt is None:
         return {**identity, "ambiguous": "the run has no id or attempt", "jobs": []}
+    jobs, problem = attempt_jobs(slug, run_id, attempt)
+    if problem:
+        return {**identity, "ambiguous": problem, "jobs": []}
+    return {**identity, "jobs": jobs, "jobs_state": jobs_state(jobs)}
+
+
+def attempt_jobs(
+    slug: str, run_id: int, attempt: int
+) -> tuple[list[dict[str, object]], str | None]:
+    """The jobs of one attempt of one run, and why they cannot be used, if they cannot."""
     listed = gh_api(f"repos/{slug}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
     jobs = dicts(listed, "jobs")
     total = field(listed, "total_count")
     if isinstance(total, bool) or total != len(jobs):
-        return {**identity, "ambiguous": "the jobs could not be read completely", "jobs": []}
+        return [], "the jobs could not be read completely"
     if any(
         _positive(item.get("run_id")) != run_id or _positive(item.get("run_attempt")) != attempt
         for item in jobs
     ):
-        return {**identity, "ambiguous": "a job belongs to another run or attempt", "jobs": []}
+        return [], "a job belongs to another run or attempt"
     ids = [_positive(item.get("id")) for item in jobs]
     if None in ids or len(set(ids)) != len(ids):
-        return {**identity, "ambiguous": "a job has no whole id, or two jobs share one", "jobs": []}
-    return {**identity, "jobs": jobs}
+        return [], "a job has no whole id, or two jobs share one"
+    return jobs, None
+
+
+def jobs_state(jobs: list[dict[str, object]]) -> list[list[str]]:
+    """What of an attempt's jobs must read the same twice in one poll."""
+    return sorted(
+        [str(item.get(key)) for key in ("id", "name", "status", "conclusion")] for item in jobs
+    )
 
 
 def required_jobs(
@@ -1772,7 +1843,7 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
     def pull_request_now() -> tuple[str | None, object]:
         found = gh_api(f"repos/{slug}/pulls/{number}")
         problem = pull_request_problem(
-            found, slug=slug, branch=branch, base=rules.protected_branch, head=head
+            found, slug=slug, branch=branch, base=rules.protected_branch, head=head, number=number
         )
         return problem, field(field(found, "base"), "sha")
 
@@ -1811,7 +1882,7 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
         if run is not None:
             run.update(ambiguous="a run or a job id is shared with another workflow", jobs=[])
     runs, complete = check_runs(slug, head)
-    statuses = gh_api(f"repos/{slug}/commits/{head}/status?per_page=100")
+    statuses = commit_statuses(slug, head)
     judged = judge_checks(
         rules.required_checks, required_jobs(rules, resolved), runs, statuses, complete=complete
     )
@@ -1830,6 +1901,17 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
         then = before.get("state") if before else None
         if now != then:
             moved.append(f"{workflow} (its run read differently the second time)")
+        elif before is not None and before.get("jobs_state") is not None:
+            # The jobs of the selected attempt, read again: a job that changed between
+            # the two reads leaves what was judged unsure.
+            run_id, attempt = _positive(before.get("run")), _positive(before.get("attempt"))
+            jobs_again, problem_again = (
+                attempt_jobs(slug, run_id, attempt)
+                if run_id is not None and attempt is not None
+                else ([], "the run has no id or attempt")
+            )
+            if problem_again or jobs_state(jobs_again) != before.get("jobs_state"):
+                moved.append(f"{workflow} (its jobs read differently the second time)")
     problem, base_now = pull_request_now()
     if problem:
         moved.append(f"the pull request ({problem})")
@@ -1847,6 +1929,41 @@ def read_checks(rules: Policy, slug: str, branch: str, head: str, number: int) -
             ],
         )
     return judged
+
+
+MAX_STATUS_PAGES = 10
+
+
+def commit_statuses(slug: str, head: str) -> object:
+    """The commit's combined status with every status it counts, read page by page. When
+    the pages do not add up to the count the first one gives, what was read is returned
+    as it is, and the judge holds it as not listed completely."""
+    first = gh_api(f"repos/{slug}/commits/{head}/status?per_page=100&page=1")
+    listed, count = field(first, "statuses"), field(first, "total_count")
+    if (
+        not isinstance(first, dict)
+        or not isinstance(listed, list)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+    ):
+        return first
+    collected = list(listed)
+    batch: object = listed
+    page = 1
+    # A page shorter than a full one is the last.
+    while (
+        len(collected) < count
+        and isinstance(batch, list)
+        and len(batch) == 100
+        and page < MAX_STATUS_PAGES
+    ):
+        page += 1
+        more = gh_api(f"repos/{slug}/commits/{head}/status?per_page=100&page={page}")
+        batch = field(more, "statuses")
+        if not isinstance(batch, list) or not batch or field(more, "total_count") != count:
+            break
+        collected.extend(batch)
+    return {**first, "statuses": collected}
 
 
 def note_poll_in_record(poll: str) -> None:

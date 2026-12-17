@@ -99,9 +99,9 @@ def listed_run(
         "id": run_of(workflow) if run_id is None else run_id,
         "path": f".github/workflows/{workflow}",
         "head_sha": "b" * 40 if target else "@HEAD",
-        # The anchor's run name: the pull request, the head and the base it judged
-        # (the base is the one the stand-in pull request has).
-        "display_title": f"factory-anchor {number} @HEAD {'d' * 40}" if target else "a commit",
+        # The anchor's run name: the pull request, the head, and the base branch and
+        # base commit it judged (the base is the one the stand-in pull request has).
+        "display_title": f"factory-anchor {number} @HEAD main {'d' * 40}" if target else "a commit",
         "event": "pull_request_target" if target else "pull_request",
         "head_branch": "main" if target else "@BRANCH",
         "pull_requests": []
@@ -366,7 +366,7 @@ class Factory:
                         "total_count": len(runs),
                         "check_runs": runs,
                     },
-                    "GET repos/owner/name/commits/@HEAD/status?per_page=100": {
+                    "GET repos/owner/name/commits/@HEAD/status?per_page=100&page=1": {
                         "state": "pending",
                         "total_count": 0,
                         "statuses": [],
@@ -2895,24 +2895,31 @@ def anchor_answer(factory: Factory, **changed: object) -> None:
 
 
 @pytest.mark.parametrize(
-    "changed",
+    ("changed", "held_as"),
     [
-        {"head_branch": "release"},
-        {"display_title": f"factory-anchor 7 @HEAD {'e' * 40}"},
-        {"display_title": "factory-anchor 7 @HEAD"},
+        ({"display_title": f"factory-anchor 7 @HEAD main {'e' * 40}"}, "missing"),
+        ({"head_branch": "release"}, "pending"),
+        ({"display_title": f"factory-anchor 7 @HEAD release {'d' * 40}"}, "pending"),
+        ({"display_title": "factory-anchor 7 @HEAD main"}, "pending"),
     ],
-    ids=["another base branch", "another base commit", "no base commit"],
+    ids=["another base commit", "another branch listed", "another base branch", "no base"],
 )
 def test_r07_7_the_anchor_counts_only_for_the_base_it_judged(
-    factory: Factory, changed: dict[str, object]
+    factory: Factory, changed: dict[str, object], held_as: str
 ) -> None:
     """The review's case: an anchor run named for this pull request and head, but run
-    for another base branch and commit, was taken as this one."""
+    for another base branch and commit, was taken as this one. A run for an older base
+    commit is another run (missing); one that names this head and base commit but
+    cannot be read as exactly this run leaves the workflow unresolved (review 08,
+    finding 11)."""
     factory.up_to_the_decision()
     anchor_answer(factory, **changed)
     factory.tool("checks", "--wait", "0")
     last = factory.record()["checks"][-1]  # type: ignore[index]
-    assert "factory-anchor.yml/factory-anchor" in last["missing"]  # type: ignore[operator]
+    assert any(
+        "factory-anchor.yml/factory-anchor" in str(item)
+        for item in last[held_as]  # type: ignore[union-attr]
+    )
     assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
 
 
@@ -3569,3 +3576,193 @@ def test_r08_15_the_approver_is_shown_what_its_proposal_is_bound_to(factory: Fac
         data["gates"][-1]["head_commit"],  # type: ignore[index]
     ):
         assert str(value) in shown, value
+
+
+# --------------------------------------------------------------------------- review 08: checks
+
+
+@pytest.mark.parametrize(
+    "association",
+    [
+        [{}],
+        [{"head": {"ref": "@BRANCH"}, "base": {"ref": "main"}}],
+        [{"number": 7, "head": {"ref": "@BRANCH"}, "base": {"ref": ""}}],
+        [
+            {"number": 7, "head": {"ref": "@BRANCH"}, "base": {"ref": "main"}},
+            {"number": 7, "head": {"ref": "@BRANCH"}, "base": {"ref": "release"}},
+        ],
+    ],
+    ids=["an empty entry", "no number", "an empty base branch", "this pull request twice"],
+)
+def test_r08_5_a_newer_run_that_cannot_be_placed_is_never_passed_over(
+    factory: Factory, association: list[object]
+) -> None:
+    """Review 08, finding 5: a newer failed run at this head and branch whose list of
+    pull requests was malformed was left out, and an older green run made the poll
+    green."""
+    factory.up_to_the_decision()
+    older, older_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    newer, newer_jobs = ci_run(301, dict.fromkeys(CI_JOBS, "failure"))
+    newer.update(run_number=2, pull_requests=association)
+    store_update(
+        factory,
+        **{
+            runs_key("ci.yml"): {"workflow_runs": [newer, older]},
+            jobs_key(300): older_jobs,
+            jobs_key(301): newer_jobs,
+        },
+    )
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert (last["finished"], last["passed"]) == (False, False)
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
+    assert factory.record()["returns"] == 0
+
+
+def test_r08_5_a_newer_run_for_another_pull_request_is_left_out(factory: Factory) -> None:
+    """The control: a well-formed association with another pull request is another run."""
+    factory.up_to_the_decision()
+    older, older_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    newer, newer_jobs = ci_run(301, dict.fromkeys(CI_JOBS, "failure"))
+    newer.update(
+        run_number=2,
+        pull_requests=[{"number": 8, "head": {"ref": "@BRANCH"}, "base": {"ref": "release"}}],
+    )
+    store_update(
+        factory,
+        **{
+            runs_key("ci.yml"): {"workflow_runs": [newer, older]},
+            jobs_key(300): older_jobs,
+            jobs_key(301): newer_jobs,
+        },
+    )
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
+
+
+def test_r08_5_the_pull_request_read_again_must_have_the_same_number(factory: Factory) -> None:
+    """Review 08, finding 5: the second read of the pull request returned number 8 with
+    otherwise identical data, and the poll was green."""
+    factory.up_to_the_decision()
+    store = json.loads(factory.store.read_text())
+    found = store["GET repos/owner/name/pulls/7"]
+    store["GET repos/owner/name/pulls/7"] = {"__sequence__": [found, {**found, "number": 8}]}
+    factory.store.write_text(json.dumps(store))
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert last["finished"] is False
+    assert any(
+        "it is pull request 8, not 7" in item
+        for item in last["failed"]  # type: ignore[union-attr]
+    )
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
+
+
+def test_r08_5_the_jobs_of_the_selected_attempt_must_read_the_same_twice(
+    factory: Factory,
+) -> None:
+    """Review 08, finding 5: the jobs were read once, so the second read of the workflow
+    said nothing about them; a job that turned red between the reads went unseen."""
+    factory.up_to_the_decision()
+    listed, green_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    _, red_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "failure"))
+    store_update(
+        factory,
+        **{
+            runs_key("ci.yml"): {"workflow_runs": [listed]},
+            jobs_key(300): {"__sequence__": [green_jobs, red_jobs]},
+        },
+    )
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert last["finished"] is False
+    assert any(
+        "its jobs read differently" in item
+        for item in last["failed"]  # type: ignore[union-attr]
+    )
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "a required job ended without a conclusion",
+        "a required job ended with a conclusion GitHub does not define",
+        "a failed required job whose run has not ended",
+        "statuses not listed completely",
+        "a check run ended without a conclusion",
+    ],
+)
+def test_r08_12_unresolved_check_evidence_never_costs_a_return(
+    factory: Factory, evidence: str
+) -> None:
+    """Review 08, finding 12: a completed job with no conclusion, a combined status that
+    lists fewer statuses than it counts, and a failed anchor job of a run still in
+    progress each made a finished poll, and the approver could return the change."""
+    factory.up_to_the_decision()
+    if evidence.startswith("a required job ended"):
+        listed, jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+        jobs["jobs"][0]["conclusion"] = None if "without" in evidence else "bogus"
+        store_update(
+            factory, **{runs_key("ci.yml"): {"workflow_runs": [listed]}, jobs_key(300): jobs}
+        )
+    elif evidence.startswith("a failed required job"):
+        anchor = "factory-anchor.yml"
+        store_update(
+            factory,
+            **{
+                runs_key(anchor): {"workflow_runs": [listed_run(anchor, conclusion=None)]},
+                jobs_key(run_of(anchor)): run_jobs(
+                    run_of(anchor), 1, [("factory-anchor", "failure")]
+                ),
+            },
+        )
+    elif evidence.startswith("statuses"):
+        store_update(
+            factory,
+            **{
+                "GET repos/owner/name/commits/@HEAD/status?per_page=100&page=1": {
+                    "state": "pending",
+                    "total_count": 1,
+                    "statuses": [],
+                }
+            },
+        )
+    else:
+        runs = green(("lint",), conclusion=None)
+        store_update(
+            factory,
+            **{
+                "GET repos/owner/name/commits/@HEAD/check-runs?per_page=100&page=1": {
+                    "total_count": len(runs),
+                    "check_runs": runs,
+                }
+            },
+        )
+    factory.tool("checks", "--wait", "0")
+    last = factory.record()["checks"][-1]  # type: ignore[index]
+    assert (last["finished"], last["passed"]) == (False, False)
+    assert "a poll that finished" in factory.tool("begin", "approve", expect=1)
+    assert factory.record()["returns"] == 0
+
+
+def test_r08_12_statuses_are_read_page_by_page(factory: Factory) -> None:
+    """More than one page of commit statuses is read whole, not judged incomplete."""
+    factory.up_to_the_decision()
+    first = [{"context": f"c{index}", "state": "success"} for index in range(100)]
+    second = [{"context": "c100", "state": "success"}]
+    store_update(
+        factory,
+        **{
+            "GET repos/owner/name/commits/@HEAD/status?per_page=100&page=1": {
+                "state": "success",
+                "total_count": 101,
+                "statuses": first,
+            },
+            "GET repos/owner/name/commits/@HEAD/status?per_page=100&page=2": {
+                "state": "success",
+                "total_count": 101,
+                "statuses": second,
+            },
+        },
+    )
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
