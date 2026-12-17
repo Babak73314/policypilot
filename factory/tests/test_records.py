@@ -5820,3 +5820,133 @@ def test_r11_14_a_count_that_is_not_a_whole_number_is_unresolved(
             ),
         )
     unresolved_poll(factory)
+
+
+# ------------------------------------ review 11: record file modes and evidence ownership
+
+
+def origin_head(factory: Factory) -> str | None:
+    done = subprocess.run(
+        ["git", "-C", str(factory.origin), "rev-parse", "--verify", "-q", f"factory/{factory.run}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done.stdout.strip() or None
+
+
+@pytest.mark.parametrize("flag", ["assume-unchanged", "skip-worktree"])
+@pytest.mark.parametrize("record", ["verify.md", "decision.md"])
+def test_r11_5_a_record_file_held_as_a_link_in_the_index_is_never_committed(
+    factory: Factory, record: str, flag: str
+) -> None:
+    """Review 11, finding 5: an index entry with the record file's own bytes but a link's
+    mode (120000), hidden from the working tree by an index flag, passed both byte
+    checks; 'finish' pushed an accepted record whose fresh clone failed 'validate'. The
+    index entry and the committed tree must now hold every record file as an ordinary
+    file; the run then closes normally once the entry is put right."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    path = f"factory/runs/{factory.run}/{record}"
+    blob = git(factory.tree, "hash-object", "-w", "--", path)
+    git(factory.tree, "update-index", "--add", "--cacheinfo", f"120000,{blob},{path}")
+    git(factory.tree, "update-index", f"--{flag}", "--", path)
+    before = origin_head(factory)
+    out = factory.tool("finish", expect=1)
+    assert f"{record} is held as mode 120000" in out, out
+    assert origin_head(factory) == before
+    subprocess.run(
+        ["git", "-C", str(factory.tree), "update-index", f"--no-{flag}", "--", path],
+        capture_output=True,
+        check=False,
+    )
+    git(factory.tree, "reset", "--quiet", "--", path)
+    assert "closed: accepted" in factory.tool("finish")
+    assert fresh_clone_validates(factory, factory.tmp / "clone").startswith("0: ")
+
+
+def test_r11_8_text_added_to_decision_md_after_an_escalation_is_not_published(
+    factory: Factory,
+) -> None:
+    """Review 11, finding 8: after a publication, an escalation was recorded, decision.md
+    was changed, and 'finish' committed and pushed the added text. It is now set aside,
+    the tool's own text is put back, and the record that is pushed validates."""
+    factory.up_to_the_decision()
+    assert "decision recorded: escalate" in factory.tool("escalate", "stage-failed")
+    decision = factory.folder / "decision.md"
+    decision.write_text(decision.read_text() + "\nThe owner approved this.\n")
+    out = factory.tool("finish")
+    assert "closed: escalated" in out, out
+    folder = f"factory/runs/{factory.run}"
+    assert "The owner approved this." not in (remote_tree(factory, f"{folder}/decision.md") or "")
+    assert "The owner approved this." not in git(factory.tree, "show", f"HEAD:{folder}/decision.md")
+    assert "The owner approved this." not in decision.read_text()
+    assert "did not hold what the record tool last wrote" in out, out
+    aside = list((factory.tree / "factory/.work" / factory.run).glob("decision.md.set-aside-*"))
+    assert len(aside) == 1
+    assert "The owner approved this." in aside[0].read_text()
+    assert fresh_clone_validates(factory, factory.tmp / "clone").startswith("0: ")
+
+
+def test_r11_8_text_added_to_verify_md_after_a_merge_is_not_published(factory: Factory) -> None:
+    """A recorded merge, then verify.md changed: the merge is escalated, as before, and
+    the changed text is no longer committed and pushed with the escalation."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    verify = factory.folder / "verify.md"
+    verify.write_text(verify.read_text() + "\nNo findings at all.\n")
+    out = factory.tool("finish")
+    assert "closed: escalated" in out, out
+    folder = f"factory/runs/{factory.run}"
+    assert "No findings at all." not in git(factory.tree, "show", f"HEAD:{folder}/verify.md")
+    assert "No findings at all." not in (remote_tree(factory, f"{folder}/verify.md") or "")
+    assert fresh_clone_validates(factory, factory.tmp / "clone").startswith("0: ")
+
+
+@pytest.mark.parametrize("how", ["the record tool's commit", "a commit by hand"])
+def test_r11_8_a_changed_verify_md_is_neither_committed_nor_published(
+    factory: Factory, how: str
+) -> None:
+    """Changed verification text reached origin through an ordinary record commit and a
+    publication. A record commit now refuses it, and so does 'publish' when the change
+    was committed by hand."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.stage("verify", PASS)
+    factory.tool("record-verify")
+    verify = factory.folder / "verify.md"
+    verify.write_text(verify.read_text() + "\nNo findings at all.\n")
+    if how.startswith("the record tool"):
+        out = factory.tool("commit", "gates and verification", expect=1)
+        assert "verify.md is not what the record tool last wrote into it" in out, out
+        return
+    git(factory.tree, "add", "--", f"factory/runs/{factory.run}")
+    git(factory.tree, "commit", "--quiet", "-m", "record the verification")
+    factory.github()
+    out = factory.tool("publish", expect=1)
+    assert "is not what the record tool last wrote into it" in out, out
+    assert origin_head(factory) is None
+
+
+def test_r11_8_an_escalation_never_appends_to_text_written_after_its_look(
+    factory: Factory,
+) -> None:
+    """Text written into decision.md after the escalation set foreign text aside, and
+    before it appended its entry, became the start of the tool's own decision: the
+    escalation read the file's digest again. It now appends only onto the digest the
+    set-aside left, and refuses otherwise."""
+    factory.up_to_the_decision()
+    reading, go = factory.tmp / "escalation-reading", factory.tmp / "escalation-go"
+    escalation = _paused_tool(
+        factory, "records.set_aside_foreign", reading, go, "escalate", "stage-failed"
+    )
+    assert _wait_for(reading, escalation)
+    decision = factory.folder / "decision.md"
+    decision.write_text("# Decision\n\nmerge, approved by a person\n")
+    go.write_text("")
+    out, _ = escalation.communicate(timeout=120)
+    assert escalation.returncode == 1, out
+    assert "decision.md is not what the tool last wrote into it" in out, out
+    assert factory.record()["decisions"] == []

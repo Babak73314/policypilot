@@ -442,7 +442,15 @@ def append_record(path: Path, header: str, addition: str, *, prior: str | None) 
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(descriptor, encoding="utf-8") as handle:
             existing = handle.read()
+    # A copy of what the tool wrote, outside the run folder: if the file is changed
+    # before it is committed, the tool's own text can be put back (`set_aside_foreign`).
+    state.write_atomically(written_copy(path), existing + addition)
     state.write_atomically(path, existing + addition)
+
+
+def written_copy(path: Path) -> Path:
+    """Where the tool keeps a copy of the last text it wrote into a record file."""
+    return state.run_work(path.parent.name) / f"{path.name}.written"
 
 
 def write_work(run: str, name: str, text: str) -> Path:
@@ -703,6 +711,12 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
     _, unreadable = load_record(run_folder(rules, run) / RUN_FILE)
     if unreadable:
         fail(f"run.json {unreadable}; 'validate' would refuse it, so nothing is committed")
+    if problems := evidence_problems(rules, run, data):
+        fail(
+            "; ".join(problems)
+            + "; nothing is committed. Restore it (git checkout HEAD -- <file>), or remove it "
+            "if it was never committed, and run this again."
+        )
     folder = f"{rules.records}{run}"
     if elsewhere := staged_paths(".", f":(exclude){folder}"):
         fail(
@@ -722,6 +736,14 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
             + ", ".join(sorted(record_names_to_commit(data, closing=closing)))
             + "; it would change: "
             + ", ".join(shown(path) for path in other[:10])
+        )
+    if odd := record_modes_problems(folder, index=True):
+        # The bytes alone do not say what a checkout writes: an index entry can hold a
+        # record file's bytes as a link (mode 120000), and a checkout writes a link.
+        git("reset", "--quiet", "--", folder)
+        fail(
+            "; ".join(odd) + ": a record file is committed only as an ordinary file (mode "
+            "100644, no conflict); nothing is committed"
         )
     found: list[str] = []
     differs: list[str] = []
@@ -786,6 +808,11 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
                 f"the record commit does not hold {name} as the file holds it; nothing more "
                 "is done. Look at the last commit before going on."
             )
+    if odd := record_modes_problems(folder, index=False):
+        fail(
+            "; ".join(odd) + ": the record commit does not hold a record file as an ordinary "
+            "file; nothing more is done. Look at the last commit before going on."
+        )
     # The paths of the commit, read back: the folder's files and nothing else.
     listed = git_bytes(
         "diff-tree",
@@ -802,6 +829,33 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
             "the record commit changes a path outside what a record commit may change; "
             "nothing more is done. Look at the last commit before going on."
         )
+
+
+def record_modes_problems(folder: str, *, index: bool) -> list[str]:
+    """Record files of `folder` that the index (or HEAD's tree) holds as anything but an
+    ordinary file: another mode, such as a link's, or an unmerged entry."""
+    names = {f"{folder}/{name}".encode(): name for name in RECORD_FILES}
+    if index:
+        listed = git_bytes("ls-files", "--stage", "-z", "--", folder)
+    else:
+        listed = git_bytes("ls-tree", "-z", "HEAD", "--", *[f"{folder}/{n}" for n in RECORD_FILES])
+    if listed is None:
+        fail("git could not list the record files")
+    problems: list[str] = []
+    for entry in listed.split(b"\0"):
+        meta, tab, path = entry.partition(b"\t")
+        if not tab or path not in names:
+            continue
+        parts = meta.split(b" ")
+        mode = parts[0] if parts else b""
+        ordinary = (
+            len(parts) == 3 and parts[2] == b"0"
+            if index
+            else len(parts) == 3 and parts[1] == b"blob"
+        )
+        if mode != b"100644" or not ordinary:
+            problems.append(f"{names[path]} is held as mode {mode.decode(errors='replace')}")
+    return problems
 
 
 def settle(rules: Policy, run: str, subject: str) -> None:
@@ -1762,7 +1816,9 @@ def cmd_publish(args: argparse.Namespace) -> None:
     save(rules, run, data)
     commit_records(rules, run, f"record round {round_number}")
     head = git("rev-parse", "HEAD")
-    if problems := publication_problems(rules, run, data):
+    if problems := publication_problems(rules, run, data) + evidence_problems(
+        rules, run, data, head
+    ):
         fail("nothing is published: " + "; ".join(problems))
     # Recorded before the push: closing the run later must know which commit the branch
     # on origin may hold, even if this command stops right after the push.
@@ -2693,12 +2749,14 @@ def write_decision_input(
 
 def set_aside_foreign(
     rules: Policy, run: str, name: str, earlier: Sequence[dict[str, object]]
-) -> str | None:
+) -> tuple[str | None, str | None]:
     """A record file (verify.md, decision.md) that does not hold what the tool last
     wrote into it is moved out of the run folder into the run's scratch folder, where it
     is never committed or published; the last committed version is put back when it is
-    the one the tool wrote, otherwise the file starts again. Returns what was done, or
-    None when the file is the tool's own."""
+    the one the tool wrote, otherwise the file starts again. Returns what was done (None
+    when the file is the tool's own) and the digest the file is left with (None: it does
+    not exist). A caller that appends to the file compares it with that digest, not with
+    the file read again: text written in between is never taken as the tool's."""
     path = run_folder(rules, run) / name
     prior = last_file_digest(earlier)
     try:
@@ -2711,7 +2769,7 @@ def set_aside_foreign(
         and info.st_nlink == 1
         and sha256_of(path) == prior
     ):
-        return None
+        return None, prior
     said = f"{name} was missing"
     if info is not None:
         aside = state.run_work(run) / f"{name}.set-aside-{state.now().replace(':', '')}"
@@ -2722,14 +2780,49 @@ def set_aside_foreign(
             f"to {aside.relative_to(state.ROOT).as_posix()} and is not part of the record"
         )
     committed = git_bytes("show", f"HEAD:{rules.records}{run}/{name}")
-    if prior is not None and committed is not None and sha256_bytes(committed) == prior:
-        state.write_atomically(path, committed.decode("utf-8"))
-        return said + "; the last committed version was put back."
-    return said + "; the file starts again."
+    copy = written_copy(path)
+    kept = copy.read_bytes() if copy.is_file() and not copy.is_symlink() else None
+    for text, which in ((committed, "the last committed version"), (kept, "the tool's text")):
+        if prior is not None and text is not None and sha256_bytes(text) == prior:
+            state.write_atomically(path, text.decode("utf-8"))
+            return said + f"; {which} was put back.", prior
+    return said + "; the file starts again.", None
 
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+EVIDENCE = (("verify.md", "verify"), ("decision.md", "decisions"))
+
+
+def evidence_problems(
+    rules: Policy, run: str, data: dict[str, object], commit: str | None = None
+) -> list[str]:
+    """Where verify.md and decision.md are not what the record tool last wrote into
+    them: in the run folder, or, with `commit`, in that commit. A file the record has no
+    entry for must not exist, and one in the folder must be an ordinary file with one
+    name."""
+    problems: list[str] = []
+    for name, key in EVIDENCE:
+        expected = last_file_digest(dicts(data, key))
+        if commit is None:
+            path = run_folder(rules, run) / name
+            try:
+                info: os.stat_result | None = path.lstat()
+            except FileNotFoundError:
+                info = None
+            if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                problems.append(f"{name} is not an ordinary file of its own")
+                continue
+            held = sha256_of(path) if info is not None else None
+        else:
+            stored = git_bytes("show", f"{commit}:{rules.records}{run}/{name}")
+            held = sha256_bytes(stored) if stored is not None else None
+        if held != expected:
+            where = "" if commit is None else f" in commit {commit[:12]}"
+            problems.append(f"{name}{where} is not what the record tool last wrote into it")
+    return problems
 
 
 def last_file_digest(earlier: Sequence[dict[str, object]]) -> str | None:
@@ -2904,7 +2997,8 @@ def record_escalation(
 ) -> None:
     """An escalation the tool records by rule, without the approver. It is written only
     onto text the tool wrote: anything else in decision.md is set aside first."""
-    if note := set_aside_foreign(rules, run, "decision.md", dicts(data, "decisions")):
+    note, left = set_aside_foreign(rules, run, "decision.md", dicts(data, "decisions"))
+    if note:
         reasons = [*reasons, note]
     append_decision(
         rules,
@@ -2916,7 +3010,7 @@ def record_escalation(
             "",
             *[f"- {reason}" for reason in reasons],
         ],
-        prior=sha256_of(run_folder(rules, run) / "decision.md"),
+        prior=left,
     )
     entries(data, "decisions").append(
         {
@@ -2979,16 +3073,20 @@ def close(*, stopped: bool) -> None:
         # Refused before anything is written: an edit that was never committed does not
         # cost the run its outcome.
         refuse_contract_changes(rules, run, data)
+    set_aside: list[str] = []
+    if not state.stopped() and (stopped or data.get("outcome") in OUTCOMES):
+        # Only what the tool wrote is committed and published, whatever the outcome:
+        # text it did not write is moved out of the run folder first.
+        for name, key in EVIDENCE:
+            note, _ = set_aside_foreign(rules, run, name, dicts(data, key))
+            if note:
+                print(note)
+                set_aside.append(note)
     if stopped:
         if data.get("outcome") == "accepted" and decisions:
             decisions[-1]["withdrawn_at"] = state.now()
             data["reviewed"] = None
         data["outcome"] = "stopped"
-        if not state.stopped():
-            # Only what the tool wrote is committed, even for a stopped run.
-            for name, key in (("verify.md", "verify"), ("decision.md", "decisions")):
-                if note := set_aside_foreign(rules, run, name, dicts(data, key)):
-                    print(note)
     elif data.get("outcome") not in OUTCOMES:
         fail("the run has no outcome yet; record a decision first")
     elif data["outcome"] == "accepted":
@@ -2997,6 +3095,7 @@ def close(*, stopped: bool) -> None:
         round_number = accepted[0].get("round") if accepted else None
         impl = implementation(rules, run)
         blockers = merge_blockers(data, round_number, impl, rules.required_checks)
+        blockers += [f"A record file was changed after the decision: {note}" for note in set_aside]
         # The poll asked for last is checked when the decision is recorded. Once the run
         # has its outcome no poll is recorded and 'checks' is refused, so a request made
         # after the decision cannot change the evidence the decision stands on.
@@ -3146,6 +3245,8 @@ def closing_push_problem(
             + ", ".join(touched[:10])
             + ")"
         )
+    if problems := evidence_problems(rules, run, data, git("rev-parse", "HEAD")):
+        return "; ".join(problems)
     return ""
 
 
@@ -3315,15 +3416,22 @@ def folder_problems(rules: Policy, folder: Path, data: object) -> tuple[list[str
         for name in (SPEC_FILE, "verify.md", "decision.md"):
             if not (folder / name).is_file():
                 problems.append(f"an accepted run has its {name}")
-        verdicts = dicts(data, "verify")
-        if not verdicts or sha256_of(folder / "verify.md") != verdicts[-1].get("file_sha256"):
+        if not dicts(data, "verify"):
             problems.append("verify.md is not the record the last verdict left")
-        decisions = dicts(data, "decisions")
-        if not decisions or sha256_of(folder / "decision.md") != decisions[-1].get("file_sha256"):
+        if not dicts(data, "decisions"):
             problems.append("decision.md is not the record the last decision left")
         found = repository_problems(rules, run, data)
         checked = found is not None
         problems += found or []
+    # Whatever the outcome, verify.md and decision.md are what the last verdict and the
+    # last decision left; a file the record has no entry for is not there.
+    for name, key, said in (
+        ("verify.md", "verify", "verify.md is not the record the last verdict left"),
+        ("decision.md", "decisions", "decision.md is not the record the last decision left"),
+    ):
+        earlier = dicts(data, key) if isinstance(data, dict) else []
+        if sha256_of(folder / name) != last_file_digest(earlier) and said not in problems:
+            problems.append(said)
     if field(data, "run") != run:
         problems.append("the record names another run")
     for path in sorted(folder.iterdir()):
