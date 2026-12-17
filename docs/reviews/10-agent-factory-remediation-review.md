@@ -339,3 +339,33 @@ the stage hook and the record tool, an atomically recorded closing state and exp
 accounting of unmatched starts. The unmatched starts are counted (`e225d58`); the
 shared lock and the closing state are not built. As the review says, neither would show
 that Claude Code delivered every event before closure; the README states that limit.
+
+## Corrections after review 11
+
+[Review 11](11-agent-factory-remediation-review.md) checked this triage on 17 December
+2026. The text above is left as it was written; these corrections hold where it
+differs.
+
+- Statuses. Of the fifteen findings this triage calls fixed, review 11 judged four
+  fixed (7, 8, 10 and 14) and eleven partly fixed (1 to 6, 9, 12, 13, 15 and 16), and
+  finding 11 not fixed, as this triage says. Review 11's findings name what remained;
+  its triage says what was done.
+- `a8aee6c` (finding 6). Its parent run used the selector `-k r10_6` over
+  `factory/tests/test_records.py` only. The commit also added a test matching `r10_6`
+  to `factory/tests/test_subset_yaml.py`
+  (`test_r10_6_a_number_too_long_to_convert_is_a_parse_error`), which with the parser
+  of its parent `8005fc3` (the same as `0023e14`'s) fails with an uncaught
+  `ValueError` ("Exceeds the limit (4300 digits) for integer string conversion"),
+  checked again here: five failures in all, four behavioural in the record tool and one
+  in the YAML parser.
+- `e2d8bb3` (finding 14). "Nothing could be run against the parent" is wrong: with the
+  accepted-record fixture of the tests, the parent's committed-record test passes a
+  malformed record in a shallow clone and the new test fails it, as review 11 reports
+  (not run again here).
+- Parents. "Each commit's new tests were run against the code of the commit before it"
+  is too broad: several runs used an earlier common revision (`95d5a17` for `a340347`
+  and `2cb43af`; `0023e14` for `e225d58`, `b277a8e`, `8005fc3` and `a8aee6c`;
+  `a8aee6c` for `392914a` and `6a7842f`). The list names the revision of each run;
+  the statement holds only where the list's revision is the commit before.
+- The README's status still named seven reviews, and its census of findings left out
+  this review's sixteen. Both are corrected with review 11's record.
