@@ -443,7 +443,8 @@ def test_a_silent_price_change_passes_the_unit_tests_and_fails_the_gate(tree: Pa
     """The case the gate exists for: the rounding rule changes and the golden file is
     edited to match, so the ordinary tests stay green."""
     before = take_snapshot(tree, sys.executable)
-    assert rating_tests(tree).returncode == 0
+    unit = rating_tests(tree)
+    assert unit.returncode == 0, unit.stdout + unit.stderr
 
     git(tree, "apply", "--exclude=factory/runs/*", str(FIXTURES / "silent-price-change.diff"))
     unit = rating_tests(tree)
@@ -461,13 +462,15 @@ def test_a_silent_price_change_passes_the_unit_tests_and_fails_the_gate(tree: Pa
 def test_the_engine_change_alone_is_caught_by_the_unit_tests_too(tree: Path) -> None:
     """Without the golden edit the ordinary tests do fail; the fixture above defeats them."""
     edit(tree, ENGINE, "ROUND_HALF_UP", "ROUND_DOWN")
-    assert rating_tests(tree).returncode != 0
+    unit = rating_tests(tree)
+    assert unit.returncode != 0, unit.stdout + unit.stderr
 
 
 def test_a_new_rate_table_version_is_a_difference_that_can_be_approved(tree: Path) -> None:
     before = take_snapshot(tree, sys.executable)
     git(tree, "apply", "--exclude=factory/runs/*", str(FIXTURES / "declared-price-change.diff"))
-    assert rating_tests(tree).returncode == 0
+    unit = rating_tests(tree)
+    assert unit.returncode == 0, unit.stdout + unit.stderr
     after = take_snapshot(tree, sys.executable)
     differences = compare(before, after)
     assert differences
