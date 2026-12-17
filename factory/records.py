@@ -399,15 +399,7 @@ def sha256_of(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-class Unchecked:
-    """What an escalation passes for the earlier state of decision.md: it is written
-    whatever the file holds, because it only ever stops a run."""
-
-
-UNCHECKED = Unchecked()
-
-
-def append_record(path: Path, header: str, addition: str, *, prior: str | Unchecked | None) -> None:
+def append_record(path: Path, header: str, addition: str, *, prior: str | None) -> None:
     """Add `addition` to a record file (verify.md, decision.md), starting it with
     `header`. The file is read only when it is an ordinary file with one name, and the
     new text replaces it as a whole: nothing is written through a link or a hard link
@@ -427,7 +419,7 @@ def append_record(path: Path, header: str, addition: str, *, prior: str | Unchec
             f"nothing is recorded. Restore it (git checkout HEAD -- {path.name}) or "
             "remove it if it was never committed, and run this again."
         )
-    if not isinstance(prior, Unchecked) and sha256_of(path) != prior:
+    if sha256_of(path) != prior:
         fail(
             f"{path.name} is not what the tool last wrote into it"
             + (" (it should not exist yet)" if prior is None else "")
@@ -663,10 +655,11 @@ def staged_paths(*pathspec: str) -> list[bytes]:
 def record_names_to_commit(data: dict[str, object], *, closing: bool) -> set[str]:
     """The record files a commit of the run folder may change. Before the contract is
     fixed: the intent, the spec and run.json (and the decision of a run closed before its
-    build). After: the three files the tool keeps writing."""
+    build, when the record holds one). After: the three files the tool keeps writing."""
     if frozen(data):
         return set(MUTABLE)
-    return {"intent.md", SPEC_FILE, RUN_FILE} | ({"decision.md"} if closing else set())
+    decided = closing and bool(dicts(data, "decisions"))
+    return {"intent.md", SPEC_FILE, RUN_FILE} | ({"decision.md"} if decided else set())
 
 
 def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = False) -> None:
@@ -2471,6 +2464,47 @@ def write_decision_input(
     write_work(run, "decision-input.md", "\n".join(lines) + "\n")
 
 
+def set_aside_foreign(
+    rules: Policy, run: str, name: str, earlier: Sequence[dict[str, object]]
+) -> str | None:
+    """A record file (verify.md, decision.md) that does not hold what the tool last
+    wrote into it is moved out of the run folder into the run's scratch folder, where it
+    is never committed or published; the last committed version is put back when it is
+    the one the tool wrote, otherwise the file starts again. Returns what was done, or
+    None when the file is the tool's own."""
+    path = run_folder(rules, run) / name
+    prior = last_file_digest(earlier)
+    try:
+        info: os.stat_result | None = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if (info is None and prior is None) or (
+        info is not None
+        and stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and sha256_of(path) == prior
+    ):
+        return None
+    said = f"{name} was missing"
+    if info is not None:
+        aside = state.run_work(run) / f"{name}.set-aside-{state.now().replace(':', '')}"
+        aside.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(path, aside)
+        said = (
+            f"{name} did not hold what the record tool last wrote into it; it was moved "
+            f"to {aside.relative_to(state.ROOT).as_posix()} and is not part of the record"
+        )
+    committed = git_bytes("show", f"HEAD:{rules.records}{run}/{name}")
+    if prior is not None and committed is not None and sha256_bytes(committed) == prior:
+        state.write_atomically(path, committed.decode("utf-8"))
+        return said + "; the last committed version was put back."
+    return said + "; the file starts again."
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def last_file_digest(earlier: Sequence[dict[str, object]]) -> str | None:
     """The digest the last entry says its record file was left with, or None when there
     is no entry yet. An entry without one makes the file one the tool cannot vouch for."""
@@ -2487,7 +2521,7 @@ def append_decision(
     recorded: str,
     body: Sequence[str],
     *,
-    prior: str | Unchecked | None,
+    prior: str | None,
 ) -> None:
     append_record(
         run_folder(rules, run) / "decision.md",
@@ -2617,7 +2651,10 @@ def write_return_notes(
 def record_escalation(
     rules: Policy, run: str, round_number: object, data: dict[str, object], reasons: Sequence[str]
 ) -> None:
-    """An escalation the tool records by rule, without the approver."""
+    """An escalation the tool records by rule, without the approver. It is written only
+    onto text the tool wrote: anything else in decision.md is set aside first."""
+    if note := set_aside_foreign(rules, run, "decision.md", dicts(data, "decisions")):
+        reasons = [*reasons, note]
     append_decision(
         rules,
         run,
@@ -2628,7 +2665,7 @@ def record_escalation(
             "",
             *[f"- {reason}" for reason in reasons],
         ],
-        prior=UNCHECKED,
+        prior=sha256_of(run_folder(rules, run) / "decision.md"),
     )
     entries(data, "decisions").append(
         {
@@ -2696,6 +2733,11 @@ def close(*, stopped: bool) -> None:
             decisions[-1]["withdrawn_at"] = state.now()
             data["reviewed"] = None
         data["outcome"] = "stopped"
+        if not state.stopped():
+            # Only what the tool wrote is committed, even for a stopped run.
+            for name, key in (("verify.md", "verify"), ("decision.md", "decisions")):
+                if note := set_aside_foreign(rules, run, name, dicts(data, key)):
+                    print(note)
     elif data.get("outcome") not in OUTCOMES:
         fail("the run has no outcome yet; record a decision first")
     elif data["outcome"] == "accepted":

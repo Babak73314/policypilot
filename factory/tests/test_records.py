@@ -4752,6 +4752,62 @@ def test_r10_1_a_record_file_a_checkout_would_convert_is_never_committed(
     )
 
 
+def test_r10_9_an_escalation_sets_aside_text_the_tool_did_not_write(factory: Factory) -> None:
+    """Review 10, finding 9: text placed in decision.md before any decision was kept,
+    because an escalation appended to whatever the file held. It is now moved into the
+    run's scratch folder and never committed; the escalation starts the file again."""
+    factory.up_to_the_decision()
+    decision = factory.folder / "decision.md"
+    decision.write_text("# Decision\n\nmerge, approved by a person\n", encoding="utf-8")
+    out = factory.tool("escalate", "stage-failed")
+    assert "decision recorded: escalate" in out
+    text = decision.read_text(encoding="utf-8")
+    assert "approved by a person" not in text
+    assert "did not hold what the record tool last wrote" in text
+    aside = list((factory.tree / "factory/.work" / factory.run).glob("decision.md.set-aside-*"))
+    assert len(aside) == 1
+    assert "approved by a person" in aside[0].read_text()
+    assert "closed: escalated" in factory.tool("finish")
+    committed = git(factory.tree, "show", f"HEAD:factory/runs/{factory.run}/decision.md")
+    assert "approved by a person" not in committed
+    assert "well-formed" in factory.tool("validate")
+
+
+def test_r10_9_a_decision_changed_before_finish_is_not_published(factory: Factory) -> None:
+    """A recorded merge whose decision.md was changed afterwards: the merge is withdrawn
+    and escalated at 'finish', and the escalation no longer appends to the changed
+    text: the change is set aside and never committed or pushed."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    decision = factory.folder / "decision.md"
+    decision.write_text(
+        decision.read_text(encoding="utf-8") + "\nThe owner approved this.\n", encoding="utf-8"
+    )
+    out = factory.tool("finish")
+    assert "closed: escalated" in out
+    assert "The owner approved this." not in decision.read_text(encoding="utf-8")
+    folder = f"factory/runs/{factory.run}"
+    assert "The owner approved this." not in git(factory.tree, "show", f"HEAD:{folder}/decision.md")
+    assert "The owner approved this." not in (remote_tree(factory, f"{folder}/decision.md") or "")
+    assert "well-formed" in factory.tool("validate")
+
+
+def test_r10_9_an_abort_before_the_contract_commits_no_decision_file(factory: Factory) -> None:
+    """An abort before the contract committed a decision.md the record had no decision
+    for. Such a file is set aside, and a record commit before the contract holds a
+    decision file only when the record holds a decision."""
+    factory.start()
+    (factory.folder / "decision.md").write_text("merge\n", encoding="utf-8")
+    out = factory.tool("abort")
+    assert "did not hold what the record tool last wrote" in out
+    folder = f"factory/runs/{factory.run}"
+    tree = git(factory.tree, "ls-tree", "-r", "--name-only", "HEAD", "--", folder)
+    assert "decision.md" not in tree
+    assert json.loads(git(factory.tree, "show", f"HEAD:{folder}/run.json"))["outcome"] == (
+        "stopped"
+    )
+
+
 def test_r10_10_a_staged_gitlink_outside_the_folder_is_seen_whatever_the_config(
     factory: Factory,
 ) -> None:
