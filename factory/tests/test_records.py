@@ -5190,3 +5190,85 @@ def test_r10_6_the_poll_request_is_noted_whatever_refuses_the_command(
     assert "not the one asked for last" in out or "the evidence changed" in out, out
     assert factory.record()["decisions"] == []
     assert "Traceback" not in refused, refused
+
+
+# ------------------------------------------------------------------ review 10: finding 12
+
+
+def _review_10_case(data: dict[str, object], case: str) -> None:
+    stages = data["stages"]
+    checks = data["checks"]
+    assert isinstance(stages, list)
+    assert isinstance(checks, list)
+    build = next(s for s in stages if s["stage"] == "build")
+    verify = next(s for s in stages if s["stage"] == "verify")
+    last = checks[-1]
+    published = data["published"]
+    assert isinstance(published, dict)
+    if case == "a verify stage that ended years after the run":
+        verify["ended_at"] = "2036-01-01T00:00:00Z"
+    elif case == "a publication confirmed before the run was created":
+        published["confirmed_at"] = "2000-01-01T00:00:00Z"
+    elif case == "a build that captured no agent but gives the hooks' times":
+        build["agents_captured"] = 0
+    elif case == "an earlier poll with a negative count and no digest":
+        earlier = {key: value for key, value in last.items() if key != "results"}
+        earlier["superseded_results"] = {"count": -1, "sha256": "not a digest"}
+        checks.insert(len(checks) - 1, earlier)
+    elif case == "a poll with its results and their digest":
+        last["superseded_results"] = {"count": len(last["results"]), "sha256": "0" * 64}
+    elif case == "the latest poll with only a digest":
+        results = last.pop("results")
+        last["superseded_results"] = {"count": len(results), "sha256": "0" * 64}
+    elif case == "a reported model that is not a name beside a late model":
+        build["models_reported"] = [{"name": "model-a"}]
+        build["models_late"] = ["model-a"]
+
+
+REVIEW_10_CONTRADICTIONS = [
+    ("a verify stage that ended years after the run", "ended after the run ended"),
+    (
+        "a publication confirmed before the run was created",
+        "'published.confirmed_at' is before the run was created",
+    ),
+    (
+        "a build that captured no agent but gives the hooks' times",
+        "it captured no agent, but gives the hooks' times or token counts",
+    ),
+    (
+        "an earlier poll with a negative count and no digest",
+        "'superseded_results' is not a count and a digest",
+    ),
+    (
+        "a poll with its results and their digest",
+        "a poll keeps its results or their digest, not both",
+    ),
+    (
+        "the latest poll with only a digest",
+        "the latest poll of its round keeps only a digest of its results",
+    ),
+    (
+        "a reported model that is not a name beside a late model",
+        "'models_reported' is not a list of model names",
+    ),
+]
+
+
+def test_r10_12_validate_refuses_contradictions_in_a_genuine_record(factory: Factory) -> None:
+    """Review 10, finding 12: from a genuine accepted run, each change (with the evidence
+    digest recomputed where it covers the change) passed 'validate' in a full clone, or,
+    for the model, gave only the generic unexpected-shape diagnostic."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record = factory.folder / "run.json"
+    good = record.read_text()
+    assert "well-formed" in factory.tool("validate")
+    for case, problem in REVIEW_10_CONTRADICTIONS:
+        data = json.loads(good)
+        _review_10_case(data, case)
+        record.write_text(json.dumps(rebound(data)))
+        out = factory.tool("validate", expect=1)
+        assert problem in out, (case, out)
+    record.write_text(good)
+    assert "well-formed" in factory.tool("validate")

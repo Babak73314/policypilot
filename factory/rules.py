@@ -628,8 +628,23 @@ def _poll_problems(index: int, entry: dict[str, object]) -> list[str]:
     if error is not None and not (isinstance(error, str) and error):
         problems.append(f"{where}: 'error' is not a reason")
     # A judged poll that a later poll of its round superseded keeps the digest of its
-    # results in their place (the record stays within its bound).
-    judged = results is not None or isinstance(entry.get("superseded_results"), dict)
+    # results in their place (the record stays within its bound): a count and a digest,
+    # never beside the results themselves.
+    superseded = entry.get("superseded_results")
+    if superseded is not None:
+        count, digest = field(superseded, "count"), field(superseded, "sha256")
+        if not (
+            isinstance(superseded, dict)
+            and sorted(superseded) == ["count", "sha256"]
+            and type(count) is int
+            and count >= 0
+            and isinstance(digest, str)
+            and _HEX64.fullmatch(digest) is not None
+        ):
+            problems.append(f"{where}: 'superseded_results' is not a count and a digest")
+        if results is not None:
+            problems.append(f"{where}: a poll keeps its results or their digest, not both")
+    judged = results is not None or isinstance(superseded, dict)
     if judged == (error is not None):
         problems.append(
             f"{where}: a poll is either judged, with results, or refused, with an error"
@@ -702,6 +717,7 @@ def _stage_problems(stages: list[object]) -> list[str]:
             and late
             and all(isinstance(m, str) and m for m in late)
             and isinstance(reported, list)
+            and all(isinstance(m, str) for m in reported)
             and set(late) <= set(reported)
         ):
             problems.append(f"{where}: 'models_late' names a model the stage does not report")
@@ -719,6 +735,12 @@ def _stage_problems(stages: list[object]) -> list[str]:
                 problems.append(
                     f"{where}: a captured result, but the stage's times are not the hooks'"
                 )
+        if captured == 0 and (
+            stage.get("time_source") == TIME_SOURCES[0] or stage.get("tokens") is not None
+        ):
+            problems.append(
+                f"{where}: it captured no agent, but gives the hooks' times or token counts"
+            )
         if stage.get("cost_usd") is not None:
             problems.append(f"{where}: 'cost_usd' must stay empty; no tool reports it")
         tokens = stage.get("tokens")
@@ -913,9 +935,22 @@ def _validate_run(
         problems.append("the run ended before it was created")
     listed = data.get("stages")
     for index, stage in enumerate(listed if isinstance(listed, list) else []):
-        started = field(stage, "started_at")
+        started, finished = field(stage, "started_at"), field(stage, "ended_at")
         if isinstance(created, str) and isinstance(started, str) and started < created:
             problems.append(f"stages[{index}] started before the run was created")
+        if isinstance(ended_at, str) and isinstance(finished, str) and finished > ended_at:
+            problems.append(f"stages[{index}] ended after the run ended")
+    published = data.get("published")
+    at, confirmed = field(published, "at"), field(published, "confirmed_at")
+    for key, value in (("at", at), ("confirmed_at", confirmed)):
+        if value is not None and not (isinstance(value, str) and TIME.fullmatch(value)):
+            problems.append(f"'published.{key}' is not a time the record tool wrote")
+        elif isinstance(value, str) and isinstance(created, str) and value < created:
+            problems.append(f"'published.{key}' is before the run was created")
+        elif isinstance(value, str) and isinstance(ended_at, str) and value > ended_at:
+            problems.append(f"'published.{key}' is after the run ended")
+    if isinstance(at, str) and isinstance(confirmed, str) and confirmed < at:
+        problems.append("the publication was confirmed before it was made")
     outcome = data.get("outcome")
     if outcome is not None and outcome not in OUTCOMES:
         problems.append(f"'outcome' must be one of {', '.join(OUTCOMES)} or empty")
@@ -930,6 +965,18 @@ def _validate_run(
                 problems.append(f"{key}[{index}] does not name its round")
             elif key == "checks":
                 problems += _poll_problems(index, entry)
+                # Only a poll a later poll of its round superseded keeps a digest in
+                # place of its results: the latest poll of each round keeps them all.
+                later = [
+                    other
+                    for other in entries[index + 1 :]  # type: ignore[index]
+                    if isinstance(other, dict) and other.get("round") == entry.get("round")
+                ]
+                if "superseded_results" in entry and not later:
+                    problems.append(
+                        f"checks[{index}]: the latest poll of its round keeps only a digest "
+                        "of its results"
+                    )
                 # A judged poll (one with results) carries the four lists; a poll that
                 # was refused or did not finish carries an error instead.
                 for listed in ("required", "missing", "pending", "failed"):
