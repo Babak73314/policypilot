@@ -3150,7 +3150,17 @@ def close(*, stopped: bool) -> None:
             data["reviewed"] = None
     if git("rev-parse", "--abbrev-ref", "HEAD") != branch:
         fail(f"the current branch is not {branch}; switch to it and run this again")
-    if data.get("ended_at") is None:
+    # The run ends with its last closing step. A close run again after its push failed
+    # can withdraw a merge or record an escalation after the end the first attempt
+    # wrote; the end then moves with them, so no entry is dated after it.
+    written = [
+        str(value)
+        for entry in dicts(data, "decisions")
+        for value in (entry.get("at"), entry.get("withdrawn_at"))
+        if isinstance(value, str)
+    ]
+    ended_at = data.get("ended_at")
+    if ended_at is None or any(value > str(ended_at) for value in written):
         data["ended_at"] = state.now()
     save(rules, run, data)
     if problems := validate_run(data, rules.required_checks, rules.event_of, rules.max_returns):

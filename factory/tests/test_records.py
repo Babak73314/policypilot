@@ -6105,3 +6105,32 @@ def test_r11_13_the_contract_is_fixed_only_on_the_spec_that_was_checked(
     out = factory.tool("commit", "a record commit", expect=1)
     assert "nothing is committed" in out, out
     assert git(factory.tree, "rev-parse", "HEAD") == tip
+
+
+@pytest.mark.parametrize("then", ["abort", "a changed decision.md, then finish"])
+def test_r11_9_a_close_run_again_after_a_failed_push_ends_after_its_last_entry(
+    factory: Factory, then: str
+) -> None:
+    """Found while fixing review 11, finding 9: the first 'finish' wrote the run's end
+    and its push was refused; run again a second later, 'abort' or 'finish' withdrew
+    the merge after that end, and the record no longer validated, so the run could
+    not be closed."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    refuse_pushes(factory, True)
+    factory.tool("finish", expect=1)
+    first_end = str(factory.record()["ended_at"])
+    time.sleep(1.1)
+    refuse_pushes(factory, False)
+    if then == "abort":
+        assert "closed: stopped" in factory.tool("abort")
+    else:
+        decision = factory.folder / "decision.md"
+        decision.write_text(decision.read_text() + "\nA line the tool did not write.\n")
+        assert "closed: escalated" in factory.tool("finish")
+    data = factory.record()
+    assert str(data["ended_at"]) > first_end
+    assert data["decisions"][0]["withdrawn_at"] <= data["ended_at"]  # type: ignore[index]
+    on_origin = json.loads(str(remote_tree(factory, f"factory/runs/{factory.run}/run.json")))
+    assert on_origin["ended_at"] == data["ended_at"]
+    assert "well-formed" in factory.tool("validate")
