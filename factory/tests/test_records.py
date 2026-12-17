@@ -4698,3 +4698,73 @@ def test_r09_14_a_shown_identity_changed_after_the_proposal_voids_it(
     out = factory.tool("record-decision", expect=1)
     assert "the evidence changed after the approver was given it" in out, out
     assert factory.record()["decisions"] == []
+
+
+# ----------------------------------------------------------- review 10: record commits
+
+
+def test_r10_1_a_spec_that_allows_gitattributes_is_escalated(factory: Factory) -> None:
+    """Review 10, finding 1: a spec that allowed `.gitattributes`, and a builder that asked
+    Git to write a record file with CRLF line endings on checkout. Git stored the bytes
+    the file held, so the commit checks passed, but a fresh clone checked out other
+    bytes and failed 'validate'. `.gitattributes` is now high risk: such a spec is
+    escalated before any build."""
+    factory.start()
+    factory.tool("begin", "spec")
+    write(factory.folder, "spec.md", spec_text(factory.run, ["docs/", ".gitattributes"]))
+    factory.tool("end", "spec")
+    out = factory.tool("check-spec", expect=records.EXIT_ESCALATE)
+    assert "high-risk path in the spec's allowed paths: **/.gitattributes" in out
+
+
+@pytest.mark.parametrize("record", ["verify.md", "decision.md"])
+def test_r10_1_a_record_file_a_checkout_would_convert_is_never_committed(
+    factory: Factory, record: str
+) -> None:
+    """The record commit itself holds to the bytes a checkout writes: with a conversion
+    asked for elsewhere (here the clone's own attributes file), the commit that would
+    hold the converted record file is refused, and nothing of it is committed."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    info = factory.tree / ".git/info/attributes"
+    info.parent.mkdir(exist_ok=True)
+    info.write_text(f"factory/runs/*/{record} eol=crlf\n", encoding="utf-8")
+    factory.stage("verify", PASS)
+    factory.tool("record-verify")
+    if record == "verify.md":
+        out = factory.tool("commit", "gates and verification", expect=1)
+    else:
+        info.write_text("", encoding="utf-8")
+        factory.tool("commit", "gates and verification")
+        info.write_text(f"factory/runs/*/{record} eol=crlf\n", encoding="utf-8")
+        factory.tool("escalate", "stage-failed")
+        out = factory.tool("finish", expect=1)
+    assert "a checkout would write other bytes" in out
+    folder = f"factory/runs/{factory.run}"
+    assert (
+        subprocess.run(
+            ["git", "-C", str(factory.tree), "cat-file", "-e", f"HEAD:{folder}/{record}"],
+            check=False,
+        ).returncode
+        != 0
+    )
+
+
+def test_r10_10_a_staged_gitlink_outside_the_folder_is_seen_whatever_the_config(
+    factory: Factory,
+) -> None:
+    """Review 10, finding 10: with diff.ignoreSubmodules=all, a gitlink staged outside
+    the run folder was not listed, and the record commit took it in."""
+    factory.start()
+    git(factory.tree, "config", "diff.ignoreSubmodules", "all")
+    head = git(factory.tree, "rev-parse", "HEAD")
+    git(factory.tree, "update-index", "--add", "--cacheinfo", f"160000,{head},docs/linked")
+    (factory.folder / "run.json").write_text(
+        json.dumps(factory.record(), indent=2) + "\n", encoding="utf-8"
+    )
+    out = factory.tool("commit", "record the run", expect=1)
+    assert "something outside the run folder is staged" in out
+    assert "docs/linked" in out
+    assert "docs/linked" not in git(factory.tree, "ls-tree", "-r", "--name-only", "HEAD")

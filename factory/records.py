@@ -635,9 +635,26 @@ def refuse_contract_changes(rules: Policy, run: str, data: dict[str, object]) ->
         )
 
 
+def checked_out(blob: str) -> bytes | None:
+    """The bytes a checkout writes for `blob` (`:path` in the index, `rev:path`), with
+    the attributes of the working tree applied: line endings, filters, an encoding."""
+    return git_bytes("cat-file", "--filters", blob)
+
+
 def staged_paths(*pathspec: str) -> list[bytes]:
     """Paths whose staged content differs from HEAD, byte for byte as git names them."""
-    raw = git_bytes("diff", "--cached", "--name-only", "--no-renames", "-z", "--", *pathspec)
+    # '--ignore-submodules=none': a gitlink is a path like any other, whatever
+    # diff.ignoreSubmodules or a submodule's own setting says.
+    raw = git_bytes(
+        "diff",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        "--",
+        *pathspec,
+    )
     if raw is None:
         fail("git diff --cached failed")
     return [part for part in raw.split(b"\0") if part]
@@ -705,12 +722,15 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
         )
     found: list[str] = []
     differs: list[str] = []
+    converted: list[str] = []
     for name in RECORD_FILES:
         working = run_folder(rules, run) / name
         held = working.read_bytes() if working.is_file() and not working.is_symlink() else None
         stored = git_bytes("show", f":{folder}/{name}")
         if held != stored:
             differs.append(name)
+        elif checked_out(f":{folder}/{name}") != held:
+            converted.append(name)
         if stored is None or f"{folder}/{name}".encode() not in staged:
             continue
         # Scan what git will store, not the working file; public data is reported
@@ -736,6 +756,14 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
             f"{differs[0]}: git would store other bytes than the file holds (a filter, an "
             "encoding setting or an index flag such as assume-unchanged); nothing is committed"
         )
+    if converted:
+        # 'validate' in a fresh clone reads what a checkout writes, not what git stores.
+        git("reset", "--quiet", "--", folder)
+        fail(
+            f"{converted[0]}: a checkout would write other bytes than the file holds (an "
+            "attribute such as eol, text or a filter applies to it); nothing is committed. "
+            "Record files are kept byte for byte."
+        )
     if not staged:
         return
     message = (
@@ -748,11 +776,29 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
     for name in RECORD_FILES:
         working = run_folder(rules, run) / name
         held = working.read_bytes() if working.is_file() and not working.is_symlink() else None
-        if git_bytes("show", f"HEAD:{folder}/{name}") != held:
+        if git_bytes("show", f"HEAD:{folder}/{name}") != held or (
+            checked_out(f"HEAD:{folder}/{name}") != held
+        ):
             fail(
                 f"the record commit does not hold {name} as the file holds it; nothing more "
                 "is done. Look at the last commit before going on."
             )
+    # The paths of the commit, read back: the folder's files and nothing else.
+    listed = git_bytes(
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        "HEAD",
+    )
+    if listed is None or any(part not in allowed for part in listed.split(b"\0") if part):
+        fail(
+            "the record commit changes a path outside what a record commit may change; "
+            "nothing more is done. Look at the last commit before going on."
+        )
 
 
 def settle(rules: Policy, run: str, subject: str) -> None:

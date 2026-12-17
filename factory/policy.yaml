@@ -140,6 +140,8 @@ high:
     reason: The workflows that run the checks.
   - path: .gitmodules
     reason: Submodule configuration.
+  - path: "**/.gitattributes"
+    reason: Decides the bytes a checkout writes, the run records' included.
 
   # The agents, the gates and the rules themselves.
   - path: .claude/
