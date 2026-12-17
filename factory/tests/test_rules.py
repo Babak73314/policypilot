@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from factory import rules
@@ -21,6 +23,7 @@ PROPOSAL_SHA = "f" * 64
 DIFF_SHA = "d" * 64
 VERIFY_FILE_SHA = "9" * 64
 INPUTS_SHA = "8" * 64
+VERIFY_INPUTS_SHA = "4" * 64
 PUBLISHED = "c" * 40
 DECISION_FILE_SHA = "7" * 64
 DESTINATION_SHA = "6" * 64
@@ -43,6 +46,8 @@ def green_checks(impl: str = IMPL, **changed: object) -> dict[str, object]:
         "repository": "owner/name",
         "pull_request": 7,
         "head_commit": PUBLISHED,
+        "poll": "0123456789abcdef",
+        "base_commit": BASE,
         "results": [required_result(name) for name in REQUIRED],
     }
     entry.update(changed)
@@ -75,7 +80,15 @@ def gate_results(
     differences: object = 0,
 ) -> dict[str, object]:
     return {
-        "scope": {"status": scope},
+        # What the scope gate records: the run and what its spec says.
+        "scope": {
+            "status": scope,
+            "data": {
+                "run": "20261201-0900-add-note",
+                "price_change": False,
+                "allowed_paths": ["docs/"],
+            },
+        },
         "risk": {"status": risk, "data": {"level": level}},
         "price": {"status": price, "data": {"differences": differences}},
     }
@@ -130,6 +143,7 @@ def evidence(
                 "stage_id": "verify-1-0000",
                 "result_sha256": VERDICT_SHA,
                 "diff_sha256": DIFF_SHA,
+                "inputs_sha256": VERIFY_INPUTS_SHA,
                 "file_sha256": VERIFY_FILE_SHA,
             }
         ]
@@ -636,6 +650,8 @@ def stage(name: str, round_number: int = 1) -> dict[str, object]:
         entry["result_sha256"] = VERDICT_SHA if name == "verify" else PROPOSAL_SHA
     if name == "approve":
         entry["inputs_sha256"] = INPUTS_SHA
+    if name == "verify":
+        entry["inputs_sha256"] = VERIFY_INPUTS_SHA
     return entry
 
 
@@ -667,7 +683,12 @@ def accepted() -> dict[str, object]:
             "base_commit": BASE,
             "branch": "factory/20261201-0900-add-note",
             "intent_sha256": "0" * 64,
-            "spec": {"sha256": "5" * 64, "price_change": False, "high_risk_paths": []},
+            "spec": {
+                "sha256": "5" * 64,
+                "price_change": False,
+                "high_risk_paths": [],
+                "allowed_paths": ["docs/"],
+            },
             "contract": {"commit": "d" * 40, "at": "2026-12-01T09:02:00Z"},
             "risk": "low",
             "rounds": 1,
@@ -1359,3 +1380,102 @@ def test_r07_10_a_shared_job_blocks_the_merge_before_it_is_recorded() -> None:
     data["checks"] = [required_twice(job=10001)]
     blockers = rules.merge_blockers(data, 1, IMPL, list(REQUIRED))
     assert any("name one job" in blocker for blocker in blockers), blockers
+
+
+# --------------------------------------------------------------------------- review 08
+
+
+def _rebind(data: dict[str, object]) -> dict[str, object]:
+    for entry in rules.dicts(data, "stages") + rules.dicts(data, "decisions"):
+        entry.pop("evidence_sha256", None)
+    bind_evidence(data)
+    return data
+
+
+def _second_verdict(data: dict[str, object]) -> None:
+    # A failing verdict, then a passing one, on the same verify stage.
+    first = rules.dicts(data, "verify")[0]
+    data["verify"] = [{**first, "verdict": "fail"}, first]
+
+
+def _returns_on_one_proposal(data: dict[str, object]) -> None:
+    merge = rules.dicts(data, "decisions")[0]
+    back = {**merge, "recorded": "return", "proposed": "return"}
+    data["decisions"] = [dict(back), dict(back), dict(back), merge]
+    data["returns"] = 3
+
+
+REVIEW_08_CONTRADICTIONS = [
+    (
+        "the verifier stage's input digest removed",
+        lambda data: rules.dicts(data, "stages")[2].pop("inputs_sha256"),
+        "does not name the files its verifier was given",
+    ),
+    (
+        "the verifier stage's input digest changed",
+        lambda data: rules.dicts(data, "stages")[2].update(inputs_sha256="3" * 64),
+        "does not name the files its verifier was given",
+    ),
+    (
+        "an opposing verdict for the same stage",
+        _second_verdict,
+        "two verify entries rest on one verify stage",
+    ),
+    (
+        "three returns on one proposal, then its merge",
+        _returns_on_one_proposal,
+        "two returns were recorded in one round",
+    ),
+    (
+        "a poll without an id",
+        lambda data: rules.dicts(data, "checks")[0].pop("poll"),
+        "has no id the record tool gives",
+    ),
+    (
+        "a poll with a malformed base",
+        lambda data: rules.dicts(data, "checks")[0].update(base_commit="main"),
+        "names no base commit",
+    ),
+    (
+        "scope judged against other allowed paths",
+        lambda data: rules.dicts(data, "gates")[0]["gates"]["scope"]["data"].update(  # type: ignore[index]
+            allowed_paths=["docs/", "apps/"]
+        ),
+        "the scope gate judged the work against another spec",
+    ),
+    (
+        "a failed job marked required that the policy does not require",
+        lambda data: rules.dicts(data, "checks")[0]["results"].append(  # type: ignore[union-attr]
+            required_result("ci.yml/extra", "failure", run=100, job=10002)
+        ),
+        "is recorded as required, but the policy does not require it",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [(change, problem) for _, change, problem in REVIEW_08_CONTRADICTIONS],
+    ids=[name for name, _, _ in REVIEW_08_CONTRADICTIONS],
+)
+def test_r08_10_an_accepted_record_agrees_with_itself(
+    change: Callable[[dict[str, object]], object], problem: str
+) -> None:
+    """Review 08, finding 10: each change, with the evidence digest recomputed as a
+    record written to look consistent would have it, passed validation."""
+    data = accepted()
+    change(data)
+    found = validate_run(_rebind(data), REQUIRED)
+    assert any(problem in item for item in found), found
+
+
+def test_r08_10_no_more_returns_than_the_policy_allows() -> None:
+    data = accepted()
+    merge = rules.dicts(data, "decisions")[0]
+    data["decisions"] = [
+        {**merge, "recorded": "return", "proposed": "return", "round": number}
+        for number in (1, 2, 3)
+    ] + [{**merge, "round": 4}]
+    data["returns"] = 3
+    found = validate_run(_rebind(data), REQUIRED, max_returns=2)
+    assert "3 returns were recorded; the policy allows 2" in found

@@ -158,6 +158,11 @@ def checks_blockers(checks: object, required: Sequence[str]) -> list[str]:
             elif result not in NOT_BLOCKING:
                 problems.append(f"The check {name} did not succeed ({result}).")
             continue
+        if name not in required:
+            problems.append(
+                f"The check {name} is recorded as required, but the policy does not require it "
+                f"({item.get('result')})."
+            )
         if name in results:
             problems.append(f"The required check {name} was recorded more than once.")
         results[name] = item.get("result")
@@ -659,6 +664,22 @@ def _accepted_round_problems(
         problems.append("the verdict does not name the verify.md it left")
     if field(checks, "finished") is not True:
         problems.append("the merge rests on a poll of the checks that did not finish")
+    if not re.fullmatch(r"[0-9a-f]{16}", str(field(checks, "poll"))):
+        problems.append("the poll the merge rests on has no id the record tool gives")
+    if not _SHA.fullmatch(str(field(checks, "base_commit"))):
+        problems.append("the poll the merge rests on names no base commit")
+    scope = field(field(gates, "gates"), "scope")
+    said = field(scope, "data")
+    spec = data.get("spec")
+    if (
+        field(scope, "status") != "pass"
+        or field(said, "run") != data.get("run")
+        or field(said, "price_change") != field(spec, "price_change")
+        or field(said, "allowed_paths") != field(spec, "allowed_paths")
+    ):
+        problems.append(
+            "the scope gate judged the work against another spec than the one the record checked"
+        )
     approve = [
         stage for stage in dicts(data, "stages") if stage.get("stage_id") == last.get("stage_id")
     ]
@@ -683,17 +704,19 @@ def validate_run(
     data: object,
     required: Sequence[str] | None = None,
     event_of: Callable[[str], str] | None = None,
+    max_returns: int | None = None,
 ) -> list[str]:
     """Problems with a `run.json`; an empty list means it is well-formed and that what
     it claims as its outcome is carried by what it holds. With `required`, the checks
     are read against that list of required checks; with `event_of`, each required job
-    must come from the event its workflow runs on.
+    must come from the event its workflow runs on; with `max_returns`, no more returns
+    than the policy allows.
 
     This is consistency, not authenticity: a record written by hand to be consistent
     passes. Malformed values are reported, never raised."""
     try:
-        return _validate_run(data, required, event_of)
-    except (TypeError, ValueError, KeyError, AttributeError) as error:
+        return _validate_run(data, required, event_of, max_returns)
+    except (TypeError, ValueError, KeyError, AttributeError, RecursionError) as error:
         return [f"the record holds a value of an unexpected shape ({type(error).__name__})"]
 
 
@@ -701,6 +724,7 @@ def _validate_run(
     data: object,
     required: Sequence[str] | None,
     event_of: Callable[[str], str] | None,
+    max_returns: int | None,
 ) -> list[str]:
     if not isinstance(data, dict):
         return ["the record is not an object"]
@@ -841,6 +865,40 @@ def _validate_run(
                 f"the verdict of round {entry.get('round')} is marked as captured, but no "
                 "verify stage holds it"
             )
+        if entry.get("eligible") is True:
+            # The verdict names the files its verifier was given, as its stage does.
+            given = [
+                stage.get("inputs_sha256")
+                for stage in dicts(data, "stages")
+                if stage.get("stage_id") == entry.get("stage_id")
+            ]
+            digest = entry.get("inputs_sha256")
+            if not _HEX64.fullmatch(str(digest)) or given != [digest]:
+                problems.append(
+                    f"the verdict of round {entry.get('round')} does not name the files its "
+                    "verifier was given"
+                )
+    # One verdict for one verify stage, one decision for one approve stage, and at most
+    # one return in a round: the record tool writes no more.
+    for key, stage_name in (("verify", "verify"), ("decisions", "approve")):
+        named = [repr(e.get("stage_id")) for e in dicts(data, key) if e.get("stage_id") is not None]
+        if len(named) != len(set(named)):
+            problems.append(f"two {key} entries rest on one {stage_name} stage")
+    returned = [entry.get("round") for entry in decisions if entry.get("recorded") == "return"]
+    if len(returned) != len(set(map(repr, returned))):
+        problems.append("two returns were recorded in one round")
+    if (
+        decisions
+        and any(
+            isinstance(number, int)
+            and isinstance(decisions[-1].get("round"), int)
+            and number >= decisions[-1]["round"]  # type: ignore[operator]
+            for number in returned[: -1 if decisions[-1].get("recorded") == "return" else None]
+        )
+    ):
+        problems.append("a return was recorded in or after the round of the last decision")
+    if max_returns is not None and len(returned) > max_returns:
+        problems.append(f"{len(returned)} returns were recorded; the policy allows {max_returns}")
     last = decisions[-1] if decisions else None
     if outcome == "accepted":
         if (

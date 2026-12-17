@@ -2441,7 +2441,7 @@ def close(*, stopped: bool) -> None:
     if data.get("ended_at") is None:
         data["ended_at"] = state.now()
     save(rules, run, data)
-    if problems := validate_run(data, rules.required_checks, rules.event_of):
+    if problems := validate_run(data, rules.required_checks, rules.event_of, rules.max_returns):
         fail("the record is not well-formed: " + "; ".join(problems))
     if state.stopped():
         # The stop file freezes everything, the tool's own commits included.
@@ -2606,14 +2606,27 @@ def repository_problems(rules: Policy, run: str, data: object) -> list[str] | No
     # commits are the ones the record names; and the history never touched either.
     if field(gates, "base_commit") != base:
         problems.append("the gates judged the work against another base than the run's")
-    if git_try("merge-base", "--is-ancestor", str(base), str(contract))[0]:
+    if base == contract or git_try("merge-base", "--is-ancestor", str(base), str(contract))[0]:
         problems.append(f"the run's base commit ({base}) does not come before the contract")
         return problems
+    # The run began after its base: the base does not hold the run's intent, and one
+    # commit between the base and the contract added it, and no other touched it.
+    folder = f"{rules.records}{run}"
+    if git_bytes("cat-file", "-e", f"{base}:{folder}/intent.md") is not None:
+        problems.append("the run's base commit already holds the run's intent")
+        return problems
+    touching = git_try("log", "--format=%H", f"{base}..{contract}", "--", f"{folder}/intent.md")
+    added = git_try(
+        "log", "--format=%H", "--diff-filter=A", f"{base}..{contract}", "--", f"{folder}/intent.md"
+    )
+    if touching[0] or added[0] or len(touching[1].split()) != 1 or touching[1] != added[1]:
+        problems.append(
+            "the intent was not added by exactly one commit between the base and the contract"
+        )
     if git_try("merge-base", "--is-ancestor", str(contract), str(chain[0]))[0]:
         problems.append("the commit that fixed the contract does not come before the work")
         return problems
     # (The commits before the contract are checked with the contract's history below.)
-    folder = f"{rules.records}{run}"
     head = _INTENT_HEAD.format(run=run).encode("utf-8")
     for what, commit in (("contract", contract), ("gated", chain[0]), ("reviewed", chain[-1])):
         spec = git_bytes("show", f"{commit}:{folder}/{SPEC_FILE}")
@@ -2682,7 +2695,7 @@ def folder_problems(rules: Policy, folder: Path, data: object) -> tuple[list[str
     same before it commits an accepted record, so a record it publishes validates.
     Returns the problems and whether the history could be checked."""
     run = folder.name
-    problems = list(validate_run(data, rules.required_checks, rules.event_of))
+    problems = list(validate_run(data, rules.required_checks, rules.event_of, rules.max_returns))
     checked = True
     if field(data, "outcome") == "accepted":
         for name in (SPEC_FILE, "verify.md", "decision.md"):

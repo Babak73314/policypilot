@@ -3135,6 +3135,12 @@ def contradicted(factory: Factory, case: str, good: str) -> dict[str, object]:
         data["destination_sha256"] = None
     elif case == "checks of another pull request":
         data["checks"][-1]["pull_request"] = 8
+    elif case == "base is the contract commit":
+        data["base_commit"] = data["gates"][-1]["base_commit"] = data["contract"]["commit"]
+    elif case == "base is the commit that added the intent":
+        intent = (factory.folder / "intent.md").relative_to(factory.tree).as_posix()
+        added = git(factory.tree, "log", "--format=%H", "--diff-filter=A", "--", intent)
+        data["base_commit"] = data["gates"][-1]["base_commit"] = added
     return rebound(data)
 
 
@@ -3165,6 +3171,27 @@ def test_r07_10_validate_refuses_a_record_that_contradicts_itself_or_its_history
     good = record.read_text()
     assert "well-formed" in factory.tool("validate")
     for case, problem in CONTRADICTIONS:
+        record.write_text(json.dumps(contradicted(factory, case, good)))
+        assert problem in factory.tool("validate", expect=1), case
+    record.write_text(good)
+    assert "well-formed" in factory.tool("validate")
+
+
+REVIEW_08_CONTRADICTIONS = [
+    ("base is the contract commit", "does not come before the contract"),
+    ("base is the commit that added the intent", "already holds the run's intent"),
+]
+
+
+def test_r08_10_the_base_comes_before_the_run_began(factory: Factory) -> None:
+    """Review 08, finding 10: a base equal to the contract commit, or one that already
+    holds the run's intent, passed 'validate' in a full clone."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record = factory.folder / "run.json"
+    good = record.read_text()
+    for case, problem in REVIEW_08_CONTRADICTIONS:
         record.write_text(json.dumps(contradicted(factory, case, good)))
         assert problem in factory.tool("validate", expect=1), case
     record.write_text(good)
