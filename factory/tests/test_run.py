@@ -1207,3 +1207,57 @@ def test_r08_11_the_anchor_judges_one_base_branch_throughout(
     # And the ordinary run still passes.
     code, _ = anchor(answers, small, tmp_path, monkeypatch, "synchronize")
     assert code == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "an addition with a blank event type",
+        "one id with two descriptions in the earlier listing",
+        "one id with two descriptions in the later listing",
+    ],
+)
+def test_r10_13_the_reset_does_not_reconcile_an_unreadable_or_doubled_event(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    """Review 10, finding 13: an event whose type was only blanks, and listings that gave
+    one id two descriptions (before the removal, or only after it), let the reset delete
+    the label and report success. Each is now an event that cannot be read."""
+    old_approval = {
+        "id": 11,
+        "event": "labeled",
+        "label": {"name": LABEL},
+        "created_at": "2026-12-16T09:00:00Z",
+    }
+    base: list[object] = [
+        {"id": 10, "event": "committed", "created_at": "2026-12-16T08:00:00Z"},
+        old_approval,
+    ]
+    at = "2026-12-16T10:04:00Z"
+    removal = {"id": 13, "event": "unlabeled", "label": {"name": LABEL}, "created_at": at}
+    earlier, later = base, [*base, removal]
+    if case.startswith("an addition with a blank"):
+        later = [*base, {"id": 12, "event": "   ", "label": {"name": LABEL}, "created_at": at}]
+    elif case.endswith("in the earlier listing"):
+        earlier = [*base, {**old_approval, "event": "unlabeled"}]
+        later = [*base, old_approval, removal]
+    else:
+        added = {"id": 12, "event": "labeled", "label": {"name": LABEL}, "created_at": at}
+        later = [*base, added, {**added, "event": "unlabeled"}]
+    on, off = {"labels": [{"name": LABEL}]}, {"labels": []}
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(earlier, earlier, later),
+        pull=Then(on, on, off),
+    )
+    assert (code, canned.deleted) == (1, [LABEL_PATH])
+    assert "could not all be read" in capsys.readouterr().out

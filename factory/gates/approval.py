@@ -116,7 +116,8 @@ def unclear_additions(events: Sequence[object], label: str) -> int:
         if not isinstance(entry, Mapping)
         # An event without a readable type could be an addition of any label.
         or not isinstance(entry.get("event"), str)
-        or not entry["event"]
+        or not entry["event"].strip()
+        or entry["event"] != entry["event"].strip()
         or (
             entry.get("event") == "labeled"
             and (
@@ -161,6 +162,12 @@ def new_additions(earlier: Sequence[object], later: Sequence[object], label: str
     approval stand in for an old event that went missing."""
     if unclear_additions(later, label):
         return None
+    # Within each listing, an id names one event: listed twice, or with two
+    # descriptions, the listing is not one answer.
+    for listing in (earlier, later):
+        ids = Counter(_identity(entry) for entry in listing)
+        if any(identity.startswith("id ") and count > 1 for identity, count in ids.items()):
+            return None
     remaining = Counter(_identity(entry) for entry in earlier)
     seen: dict[str, set[str]] = {}
     for entry in earlier:
