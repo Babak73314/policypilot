@@ -341,3 +341,31 @@ Changes to existing tests, none of them made to let a test pass:
 
 Part 3 of the review (finding 7 of review 07) proposed carrying the base branch in the
 anchor's run name and checking it in the anchor itself; that is what `da66b8f` built.
+
+## Corrections after review 09 (17 December 2026)
+
+[Review 09](09-agent-factory-remediation-review.md) checked this triage against the
+code. The text above is kept as written; these points correct it.
+
+- The statuses were too strong. Review 09 judged one finding fixed (4) and the other
+  seventeen partly fixed, each with a variant the fix did not cover; its own findings
+  1 to 18 and the triage of review 09 say how each was answered.
+- `01bfbe5`: the literal selector gives seven failures on the parent, but two of them
+  are setup failures (`AttributeError`: the parent has neither `MAX_RECORD_DEPTH` nor
+  `MAX_RECORD_BYTES`). The classification above was made with those two bounds written
+  into the tests as numbers, and that adaptation was not stated.
+- `01bfbe5`: the case of a record over the size bound wrote spaces only, which is not
+  JSON, so the parent refused it as "not JSON" and the case said nothing about a size
+  bound. The case now writes a valid record over the bound (`32a5a67`). Run against the
+  record tool of the commit before `01bfbe5`, with the bound written as a number,
+  `validate` reported that record well-formed: behavioural.
+- `7931a69`: the census counted 1,611 replacements at `af9b2d9`, of which 1,590 change
+  a value and 1,577 are held to a problem of their own (the other 13 put a value an
+  accepted record may hold in that place). "1,577 replacements that change a value"
+  named the last number for the second.
+- The README and this triage gave guarantees that review 09 showed were too broad: an
+  accepted record could be published without a record file an ignore rule left out, or
+  larger than `validate` reads; a closing command could create the branch on origin;
+  the poll fallback needed the policy; a shallow clone validated with status 0. The
+  README now states what the fixes for review 09 do, and its Limits say what they do
+  not.
