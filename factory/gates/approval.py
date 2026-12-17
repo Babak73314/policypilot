@@ -93,6 +93,26 @@ def additions(events: Sequence[object], label: str) -> int:
     return len(_added_at(events, label))
 
 
+def unclear_additions(events: Sequence[object], label: str) -> int:
+    """How many events look like an addition of `label` but cannot be read as one: no
+    label object, or no time in GitHub's form. Such an event cannot be placed before or
+    after anything."""
+    return sum(
+        1
+        for entry in events
+        if not isinstance(entry, Mapping)
+        or (
+            entry.get("event") == "labeled"
+            and (not isinstance(entry.get("label"), Mapping) or entry["label"].get("name") == label)
+            and not (
+                isinstance(entry.get("label"), Mapping)
+                and isinstance(entry.get("created_at"), str)
+                and _TIME.fullmatch(entry["created_at"])
+            )
+        )
+    )
+
+
 def is_stale(events: Sequence[object], label: str, head_changed_at: object) -> bool:
     """Whether the label on a pull request is older than the change of its head.
 

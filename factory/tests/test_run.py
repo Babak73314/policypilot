@@ -934,3 +934,55 @@ def test_f10_an_approval_added_during_the_removal_does_not_vanish_silently(
     )
     assert (code, canned.deleted) == (1, [LABEL_PATH])
     assert "too many events to tell" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "an addition without a time",
+        "an addition with a time in another form",
+        "an addition without a label object",
+        "an event that is not an object",
+        "an earlier event gone",
+    ],
+)
+def test_r07_14_the_reset_fails_when_the_events_after_the_removal_cannot_be_read(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    after: str,
+) -> None:
+    """Review 07's case: an addition of the label with no usable time was left out of
+    the count, and the reset reported success though it may have removed it."""
+    added = {"event": "labeled", "label": {"name": LABEL}}
+    old = [
+        {"event": "committed", "created_at": "2026-12-16T08:00:00Z"},
+        {**added, "created_at": "2026-12-16T09:00:00Z"},
+    ]
+    later: list[object] = {
+        "an addition without a time": [*old, dict(added)],
+        "an addition with a time in another form": [
+            *old,
+            {**added, "created_at": "16 December 2026 10:04"},
+        ],
+        "an addition without a label object": [
+            *old,
+            {"event": "labeled", "created_at": "2026-12-16T10:04:00Z"},
+        ],
+        "an event that is not an object": [*old, "labeled"],
+        "an earlier event gone": old[1:],
+    }[after]
+    on, off = {"labels": [{"name": LABEL}]}, {"labels": []}
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(old, old, later),
+        pull=Then(on, on, off),
+    )
+    assert (code, canned.deleted) == (1, [LABEL_PATH])
+    assert "could not all be read" in capsys.readouterr().out
