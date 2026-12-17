@@ -123,14 +123,14 @@ name a symbolic link gives the file or a folder above it (links inside folders o
 the tree that a link of the tree leads to included: those folders are walked once, up to
 10,000 entries, and their links are named under every name of the tree that leads
 there), and by the file it resolves to (the names on the way collected part by part as
-the system resolves the path, so a `..` after a link skips no link), and to files with a
-second name (a hard link); when a folder cannot be read, or there is more outside to
+the system resolves the path, so a `..` in a link's target skips no link), and to files
+with a second name (a hard link); when a folder cannot be read, or there is more outside to
 walk than that, a file's names cannot be told and the edit is denied. A hard link to a
 `.env` file outside the tree is not recognised: nothing in the tree names it. Two
-prepared layouts are not accounted for either (review 10, finding 11): a `..` in the
-path the tool is given, after a link, which the guard resolves before it collects the
-names on the way, and a protected name reached through a cycle of links outside the
-tree. It denies
+prepared layouts are not accounted for either (review 10, finding 11): a `..` after a
+link in the path the tool is given, which the guard removes as text before it follows
+the links, so it does not collect the names the system passes on the way; and a
+protected name reached through a cycle of links outside the tree. It denies
 a check or gate run that writes its output to a high-risk path. The spec writer may
 write and rewrite its run's spec, and nothing else. A factory agent pushes nothing, does
 not use `gh`, does not run the record tool and does not rewrite or move its branch, and
