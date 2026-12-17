@@ -175,7 +175,10 @@ What a recorded `merge` rests on (`factory/rules.py`):
 - No verifier of the run ran on a model that a builder of the run used, up to the
   accepted round. A reported model is kept whether or not its token counts were
   complete, and when the agent is started again; when a builder or a verifier reported
-  none, independence is recorded as "not established", never as confirmed.
+  none, independence is recorded as "not established", never as confirmed. A model
+  that a resumed builder reports after its stage ended is added to that stage the
+  next time the run is opened, and at closing, where it can withdraw an acceptance
+  that a conflicting verifier carried.
 - From `begin build`, before the builder is given its prompt, the intent and the spec
   are fixed: the record names the commit that fixed them, a record commit may change
   only `verify.md`, `decision.md` and `run.json`, staged or not, and no commit after
@@ -188,19 +191,31 @@ What a recorded `merge` rests on (`factory/rules.py`):
   not listed commit by commit. A run that cannot be published safely keeps its record
   local. Every record commit after `begin build` checks the contract's history first,
   so a record commit never extends a history in which the spec was changed and undone.
+  `begin build` itself fixes the contract only when the commits after the base hold
+  the intent and the spec alone and the intent is the same in HEAD, the index and the
+  working tree.
+- The closing push (`finish`, `abort`) goes only on top of the commit the run last
+  published: the publication is recorded before its push, the branch on origin must
+  still be at that commit, it must be the verified work, and the contract's history
+  must be intact. Otherwise the final record stays local, and the tool says so. No
+  tag follows a push. Every Git command of the factory runs without replacement
+  objects and without a grafts file, so the history it checks is the history a push
+  sends; a shallow clone is refused as incomplete history.
 - The verifier starts only on an unchanged contract, and its verdict is bound to a
   digest of the spec and the diff it was given, taken when its stage begins and ends;
   the verdict is recorded only if they are still the same.
 - `checks` notes a new poll (`factory/.work/poll-requested.json`) before it reads the
   stop file, the policy or the record, so a poll refused for any reason leaves no
   earlier poll that counts: a decision is recorded only on the poll asked for last,
-  and only when that note can be read and names it. The note is replaced, not edited,
-  and an unreadable, half-written or missing note counts as a request for a new poll.
-  A `checks` that cannot write the note still records the poll as being read, so the
-  earlier poll is no longer the last; the gap left is a `checks` that can write
-  neither the note nor the record, which leaves no trace that a poll was asked for. A
-  poll holds the record's lock; an older poll that finishes after a newer one is
-  dropped, and none writes to a run that has closed.
+  and only when that note can be read and names it. The note is replaced, not edited;
+  where the old note cannot be removed it is written over in place. An unreadable,
+  half-written or missing note counts as a request for a new poll, and a partial note
+  an interrupted poll left is cleared by the next one. A `checks` that can write no
+  note records the poll as being read in the run's record before the stop file or a
+  missing policy can refuse it, so the earlier poll is no longer the last; the gap
+  left is a `checks` that can write neither the note nor the record, which leaves no
+  trace that a poll was asked for. A poll holds the record's lock; an older poll that
+  finishes after a newer one is dropped, and none writes to a run that has closed.
 - A required workflow is resolved once per poll to one run and attempt of this pull
   request's branch into its base, with the event its file runs on
   (`pull_request_target` for the anchor, `pull_request` otherwise), and its jobs are
@@ -227,9 +242,17 @@ What a recorded `merge` rests on (`factory/rules.py`):
   (its inputs, the spec and `verify.md`, as written before it starts). A change to
   them during its stage voids the stage; after it, the decision is not recorded. A
   decision is recorded only while that evidence is current; otherwise the approver
-  is asked again, or the round ends with the escalation `evidence-incomplete`.
+  is asked again, or the round ends with the escalation `evidence-incomplete`. Its
+  input file shows what the proposal is bound to: the repository, the pull request,
+  the published commit, the base, the implementation digest, the gated commit and the
+  poll. `verify.md` and `decision.md` are appended to only as ordinary files with one
+  link (a link or a hard link to an input is refused), and the inputs' digests are
+  checked again after the record is written.
 - A final decision is final: nothing is recorded after it, `finish` checks it once
-  more against what is committed, and `abort` withdraws it.
+  more against what is committed, and `abort` withdraws it. `finish` holds an accepted
+  record to everything `validate` checks, the Git history included, before it commits
+  it: a record that would not validate is withdrawn, never committed or pushed as
+  accepted.
 
 `validate` checks an accepted record against these rules: the checks against their
 summary (each required check once, from one run, from the event its workflow runs
@@ -241,15 +264,24 @@ low, that the gates judged the run's own base, that the verifier judged the diff
 gates wrote, that the publication names the run's repository, destination and branch,
 and that the recorded independence is the one the reported models give; `verify.md`
 and `decision.md` must be the files the last verdict and the last decision left, and
-the record's title, price change and allowed paths those of its spec. In a full
-clone also the commits the record names and that only record files changed between
-them, that the base commit comes before the commit that fixed the contract and only
-the intent and the spec changed in between, that the contract commit comes before
+the record's title, price change and allowed paths those of its spec. Each verdict
+names the input digest of its own verify stage; one verdict rests on one verify stage
+and one decision on one approve stage; a round has at most one return, none is
+recorded in or after the round of the last decision, and there are no more than the
+policy allows; the accepted poll has the id the tool gives and its base commit; the
+scope gate judged the run's own spec; and a job recorded as required is one the policy
+requires. In a full clone also the commits the record names and that only record
+files changed between them, that the base commit comes strictly before the commit
+that fixed the contract, does not already hold the run's intent, and that exactly one
+commit in between added the intent and only the intent and the spec changed, that the contract commit comes before
 the work, that the contract, the gated and the reviewed commits hold the intent and
 the spec the record names, that the spec's allowed paths reach no high-risk path in
 the files of the contract commit, and that no commit touched them after the contract
 was fixed. A value of an unexpected shape is reported, not raised: no value reaches a
-Git command unless it is a commit id. These rules show that a record is
+Git command unless it is a commit id. `validate` reads a `run.json` of at most
+2,000,000 bytes, as UTF-8 text nested at most 64 levels deep, and the intent as UTF-8
+text; anything else is a problem that names the file. A value it prints is escaped
+where it is not printable (a control character, a lone surrogate). These rules show that a record is
 consistent, not that it is authentic: a record can be written by hand, and the files
 a verdict rests on are local.
 
