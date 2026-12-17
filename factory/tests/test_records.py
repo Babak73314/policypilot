@@ -4554,3 +4554,52 @@ def test_r09_11_validate_refuses_contradictions_in_a_genuine_record(factory: Fac
         assert problem in factory.tool("validate", expect=1), case
     record.write_text(good)
     assert "well-formed" in factory.tool("validate")
+
+
+# ------------------------------------------------------------ review 09: findings 15, 16
+
+
+def test_r09_15_validate_escapes_what_standard_output_cannot_encode(factory: Factory) -> None:
+    """Review 09, finding 15: with an ASCII standard output, a check's conclusion holding
+    an accented letter made 'validate' raise UnicodeEncodeError while printing."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record = factory.folder / "run.json"
+    good = record.read_text()
+    data = json.loads(good)
+    data["checks"][-1]["results"][0]["result"] = "caf\u00e9"
+    record.write_text(json.dumps(data))
+    factory.env["PYTHONIOENCODING"] = "ascii"
+    try:
+        out = factory.tool("validate", expect=1)
+    finally:
+        del factory.env["PYTHONIOENCODING"]
+    assert "Traceback" not in out, out
+    assert "caf\\xe9" in out, out
+    record.write_text(good)
+    assert "well-formed" in factory.tool("validate")
+
+
+def test_r09_16_a_push_url_is_checked_as_configured(factory: Factory) -> None:
+    """Review 09, finding 16: a configured push URL holding U+034F, rewritten by git to
+    the printable place the run fetches from, was never checked as written."""
+    marked = f"{factory.origin}\u034f"
+    git(factory.tree, "config", "remote.origin.pushurl", marked)
+    git(factory.tree, "config", "--add", f"url.{factory.origin}.insteadOf", marked)
+    assert git(factory.tree, "remote", "get-url", "--push", "origin") == str(factory.origin)
+    out = factory.tool("new", "--slug", "add-note", stdin="Add a note.\n", expect=1)
+    assert "or a character outside printable ASCII" in out
+    assert not [path for path in (factory.tree / "factory/runs").iterdir() if path.is_dir()]
+    assert git(factory.tree, "branch", "--list", "factory/*") == ""
+    # A printable push URL that git rewrites to the same place is accepted.
+    git(
+        factory.tree,
+        "config",
+        "--fixed-value",
+        "--unset",
+        f"url.{factory.origin}.insteadOf",
+        marked,
+    )
+    git(factory.tree, "config", "remote.origin.pushurl", GITHUB_URL)
+    factory.start()

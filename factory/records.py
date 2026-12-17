@@ -922,6 +922,10 @@ def remote_identity() -> tuple[str, str]:
     of each, the same place."""
     configured = _exact_lines("config", "--null", "--get-all", "remote.origin.url", separator=b"\0")
     found = _REMOTE.fullmatch(configured[0]) if len(configured) == 1 else None
+    # A configured push URL is checked as written too, before git rewrites it: the
+    # character rule holds for every URL of 'origin', not only for the effective ones.
+    if git_try("config", "--get-all", "remote.origin.pushurl")[0] == 0:
+        _exact_lines("config", "--null", "--get-all", "remote.origin.pushurl", separator=b"\0")
     if found is None:
         fail("the 'origin' remote is not one GitHub repository")
     fetch = _exact_lines("remote", "get-url", "--all", "origin")
@@ -3063,10 +3067,20 @@ def parse_record(raw: bytes) -> tuple[object, str | None]:
 
 def printable(text: str) -> str:
     """A diagnostic as it is printed: a value from a record that is not printable (a
-    control character, a lone surrogate) is shown escaped, so that printing never fails
-    and never sends a control sequence to the terminal."""
+    control character, a lone surrogate) is shown escaped, and so is one that standard
+    output cannot encode (an accented letter on an ASCII terminal), so that printing
+    never fails and never sends a control sequence to the terminal."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+
+    def fits(char: str) -> bool:
+        try:
+            char.encode(encoding)
+        except (UnicodeEncodeError, LookupError):
+            return False
+        return True
+
     return "".join(
-        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        char if char.isprintable() and fits(char) else char.encode("unicode_escape").decode("ascii")
         for char in text
     )
 
