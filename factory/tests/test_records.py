@@ -2631,9 +2631,15 @@ def test_r06_5_a_verification_record_changed_after_the_decision_costs_the_accept
     out = factory.tool("finish")
     assert "closed: accepted" not in out
     assert factory.record()["outcome"] == "escalated"
+    # Since review 11 (finding 8) `finish` sets the changed file aside before it
+    # compares digests, so the reason names that step; the outcome is unchanged.
     assert any(
-        "verify.md is not the record the verdict left" in line
+        "verify.md did not hold what the record tool last wrote" in line
         for line in (factory.folder / "decision.md").read_text().splitlines()
+    )
+    assert "whatever was found" not in verify.read_text()
+    assert "whatever was found" not in str(
+        remote_tree(factory, f"factory/runs/{factory.run}/verify.md")
     )
 
 
@@ -3309,9 +3315,15 @@ def test_r08_6_finish_never_publishes_an_accepted_record_that_would_not_validate
     data = factory.record()
     merge, escalation = data["decisions"][-2:]
     assert merge.get("withdrawn_at")
+    # Since review 11 (finding 8) `finish` sets the changed file aside before it
+    # compares digests, so the reason names that step; the outcome is unchanged.
     assert any(
-        "decision.md is not the record the last decision left" in reason
+        "decision.md did not hold what the record tool last wrote" in reason
         for reason in escalation["changed_by_rule"]
+    )
+    # The hand edit replaced every "Recorded: merge"; the published text is the tool's.
+    assert "- Recorded: merge\n" in str(
+        remote_tree(factory, f"factory/runs/{factory.run}/decision.md")
     )
     on_origin = json.loads(str(remote_tree(factory, f"factory/runs/{factory.run}/run.json")))
     assert on_origin["outcome"] == "escalated"
