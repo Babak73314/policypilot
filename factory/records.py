@@ -40,6 +40,7 @@ import secrets
 import subprocess
 import sys
 import time
+import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -90,8 +91,16 @@ _REMOTE = re.compile(
     r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
     r"(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?"
 )
-# Whitespace or a control character anywhere in a URL of 'origin'.
-_UNSAFE_URL = re.compile(r"[\x00-\x20\x7f]")
+# What a URL of 'origin' may not hold anywhere: whitespace of any script (the
+# no-break space as well as the ASCII space), and control, format, separator, private
+# or unassigned characters, which can make two different places look alike.
+_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Cn", "Co", "Cs", "Zl", "Zp", "Zs"})
+
+
+def unsafe_in_url(value: str) -> bool:
+    return any(char.isspace() or unicodedata.category(char) in _UNSAFE_CATEGORIES for char in value)
+
+
 _MAX_MESSAGE = 20_000
 _MAX_INTENT = 20_000
 _MAX_CHECK_PAGES = 10
@@ -659,8 +668,11 @@ def _exact_lines(*args: str, separator: bytes = b"\n") -> list[str]:
         decoded = [value.decode("utf-8") for value in values]
     except UnicodeDecodeError:
         fail("a URL of 'origin' is not UTF-8 text")
-    if any(_UNSAFE_URL.search(value) for value in decoded):
-        fail("a URL of 'origin' holds a space or a control character; nothing is pushed")
+    if any(unsafe_in_url(value) for value in decoded):
+        fail(
+            "a URL of 'origin' holds whitespace or a control, format or separator "
+            "character; nothing is pushed"
+        )
     return decoded
 
 

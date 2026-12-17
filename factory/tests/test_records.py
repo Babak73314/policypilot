@@ -2360,9 +2360,31 @@ def test_r06_10_a_place_that_differs_by_a_space_is_another_place(factory: Factor
     # origin. Stripped of the space, the two would look like one place.
     git(factory.tree, "config", f"url.{spaced}.pushInsteadOf", GITHUB_URL)
     out = factory.tool("publish", expect=1)
-    assert "space or a control character" in out
+    assert "holds whitespace or a control, format or separator character" in out
     assert git(spaced, "for-each-ref") == ""
     assert git(factory.origin, "branch", "--list", f"factory/{factory.run}") == ""
+
+
+@pytest.mark.parametrize(
+    "mark",
+    [" ", "\u00a0", "\u2003", "\u200b", "\u2028", "\ufeff"],
+    ids=["space", "no-break space", "em space", "zero-width space", "line separator", "bom"],
+)
+def test_r07_16_a_place_with_an_invisible_character_is_refused_when_the_run_starts(
+    factory: Factory, mark: str
+) -> None:
+    """Review 07's case: a place whose name ends in a no-break space was accepted,
+    because only ASCII spaces and controls were refused. Origin is pointed at such a
+    place, which holds main, before the run starts."""
+    marked = Path(f"{factory.origin}{mark}")
+    subprocess.run(["git", "init", "--quiet", "--bare", "-b", "main", str(marked)], check=True)
+    git(factory.tree, "push", "--quiet", str(marked), "main")
+    factory.connect(marked)
+    out = factory.tool("new", "--slug", "add-note", stdin="Add a note.\n", expect=1)
+    assert "holds whitespace or a control, format or separator character" in out
+    assert git(marked, "for-each-ref", "--format=%(refname)") == "refs/heads/main"
+    assert not [path for path in (factory.tree / "factory/runs").iterdir() if path.is_dir()]
+    assert git(factory.tree, "branch", "--list", "factory/*") == ""
 
 
 def test_r06_15_an_ssh_origin_starts_a_run_and_stays_off_the_record(factory: Factory) -> None:
