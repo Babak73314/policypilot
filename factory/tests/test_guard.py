@@ -1002,3 +1002,73 @@ def test_r07_6_a_loop_of_links_ends_and_ordinary_files_stay_editable(project: Pa
     # A loop next to a protected folder does not hide it.
     (project / "data/seed/loop").symlink_to(project / "data", target_is_directory=True)
     assert edit(project, "data/seed/loop/seed/x.yaml", agent="builder", tool="Write") is not None
+
+
+# --------------------------------------------------------------------------- review 08
+
+
+def test_r08_7_a_link_to_an_env_file_outside_the_tree_is_an_env_file(project: Path) -> None:
+    """Review 08, finding 7: a dummy `.env` outside the repository, and `docs/normal` a
+    link to it. Reading the outside file was refused, reading it through the link was
+    allowed: the name it resolved to was dropped for lying outside the tree."""
+    outside = project.parent / "outside-env"
+    outside.mkdir()
+    (outside / ".env").write_text("TOKEN=dummy\n")
+    (outside / "relay").symlink_to(outside / ".env")
+    (outside / ".env.example").write_text("TOKEN=\n")
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/normal").symlink_to(outside / ".env")
+    (project / "docs/relayed").symlink_to(outside / "relay")
+    (project / "docs/example").symlink_to(outside / ".env.example")
+    for path in ("docs/normal", "docs/relayed"):
+        assert call(project, "Read", {"file_path": str(project / path)}) is not None, path
+        assert edit(project, path) is not None, path
+    # A link named .env outside, to an ordinary file: the name on the way counts.
+    (outside / "plain.txt").write_text("plain\n")
+    (outside / "named").mkdir()
+    (outside / "named/.env").symlink_to(outside / "plain.txt")
+    (project / "docs/through").symlink_to(outside / "named/.env")
+    assert call(project, "Read", {"file_path": str(project / "docs/through")}) is not None
+    # The example file stays readable through a link.
+    assert call(project, "Read", {"file_path": str(project / "docs/example")}) is None
+
+
+@pytest.mark.parametrize("tool", ["Edit", "Write", "NotebookEdit"])
+@pytest.mark.parametrize("name", ["docs/plain/existing.yaml", "docs/plain/new.yaml"])
+def test_r08_7_a_link_back_from_outside_a_protected_folder_is_followed(
+    project: Path, tool: str, name: str
+) -> None:
+    """Review 08, finding 7: `data/seed` a link to a folder outside the repository that
+    holds a link back to `docs/plain`. The protected spelling was refused, the ordinary
+    one allowed: the walk never saw the link outside."""
+    outside = project.parent / "outside-seed"
+    (project / "data/seed").rename(outside)
+    (project / "data/seed").symlink_to(outside, target_is_directory=True)
+    plain = project / "docs/plain"
+    plain.mkdir(parents=True)
+    (plain / "existing.yaml").write_text("rates: []\n")
+    (outside / "back").symlink_to(plain, target_is_directory=True)
+    reason = edit(project, name, agent="builder", tool=tool)
+    assert reason is not None
+    assert "data/seed/back/" in reason
+
+
+def test_r08_7_folders_outside_are_walked_within_a_bound(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder outside that a link leads to is walked once, a loop out there ends, an
+    ordinary edit stays allowed, and more entries than the bound leaves the guard
+    unable to tell, so it refuses."""
+    outside = project.parent / "outside-loop"
+    (outside / "deep").mkdir(parents=True)
+    (outside / "deep/loop").symlink_to(outside, target_is_directory=True)
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/out").symlink_to(outside, target_is_directory=True)
+    (project / "docs/plain.md").write_text("plain\n")
+    assert edit(project, "docs/plain.md", agent="builder") is None
+    for index in range(5):
+        (outside / f"file-{index}.txt").write_text("x\n")
+    monkeypatch.setattr(guard, "_MAX_OUTSIDE", 3)
+    reason = edit(project, "docs/plain.md", agent="builder")
+    assert reason is not None
+    assert "cannot be identified" in reason

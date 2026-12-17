@@ -111,12 +111,16 @@ commit or the base branch it reads differs from the event's, or changes while it
 ## Local guardrails
 
 `.claude/settings.json` runs `factory/hooks/guard.py` before tool calls. It denies
-reading `.env` files (in any letter case, by name, through a link or as a hard link to
-one), adding labels, pushing to `main` and merging. During a build it denies edits to
-high-risk paths, judged by the name given (taken literally, quote characters included),
-by every name a symbolic link gives the file or a folder above it, and by the file it
-resolves to, and to files with a second name (a hard link); when a folder of the
-working tree cannot be read, a file's names cannot be told and the edit is denied. It
+reading `.env` files (in any letter case, by name, by any name on a chain of links to
+it, inside the working tree or outside it, or as a hard link to one of the tree), adding
+labels, pushing to `main` and merging. During a build it denies edits to high-risk
+paths, judged by the name given (taken literally, quote characters included), by every
+name a symbolic link gives the file or a folder above it (links inside folders outside
+the tree that a link of the tree leads to included: those folders are walked, up to
+10,000 entries), and by the file it resolves to, and to files with a second name (a
+hard link); when a folder cannot be read, or there is more outside to walk than that,
+a file's names cannot be told and the edit is denied. A hard link to a `.env` file
+outside the tree is not recognised: nothing in the tree names it. It
 denies a check or gate run that writes its output to a high-risk path. The spec writer
 may write and rewrite its run's spec, and nothing else. A factory agent pushes nothing, does not use `gh`, does not
 run the record tool and does not rewrite or move its branch, and only the builder runs

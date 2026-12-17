@@ -200,6 +200,57 @@ def _tree_entries() -> list[tuple[str, str]]:
 
 
 _MAX_ALIASES = 4096
+_MAX_OUTSIDE = 10_000
+
+
+def _inside(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + os.sep)
+
+
+def _links() -> list[tuple[str, str]]:
+    """(name, resolved target) of every link a path of the tree can pass through: the
+    tree's own links, and the links inside each folder outside the tree that a link of
+    the tree leads to, named through that link (`data/seed/back` for a link `back` in
+    the folder `data/seed` points at). Folders outside are walked without following
+    their links, each once; a folder outside that leads to another is walked too. One
+    that cannot be read, or more entries outside than can be looked at, raises
+    UnclearIdentityError, and the guard refuses."""
+    root = os.path.realpath(state.ROOT)
+    links = [
+        (relative, os.path.realpath(absolute))
+        for absolute, relative in _tree_entries()
+        if os.path.islink(absolute)
+    ]
+    pending = [
+        (relative, target)
+        for relative, target in links
+        if os.path.isdir(target) and not _inside(target, root)
+    ]
+    visited: set[str] = set()
+    seen = 0
+
+    def unreadable(error: OSError) -> None:
+        raise UnclearIdentityError(str(error.filename)) from error
+
+    while pending:
+        named, folder = pending.pop()
+        if folder in visited:
+            continue
+        visited.add(folder)
+        for current, directories, files in os.walk(folder, onerror=unreadable):
+            for name in files + directories:
+                seen += 1
+                if seen > _MAX_OUTSIDE:
+                    raise UnclearIdentityError(folder)
+                absolute = os.path.join(current, name)
+                if not os.path.islink(absolute):
+                    continue
+                alias = named + "/" + Path(os.path.relpath(absolute, folder)).as_posix()
+                target = os.path.realpath(absolute)
+                links.append((alias, target))
+                if os.path.isdir(target) and not _inside(target, root):
+                    pending.append((alias, target))
+    return links
 
 
 def link_aliases(real: str) -> set[str]:
@@ -207,15 +258,12 @@ def link_aliases(real: str) -> set[str]:
     `real`, one link after another: the link's own name when it points at the path,
     and the link's name followed by the rest of the path when it points at a folder
     the path lies in; and so on for each name found, so a link inside a folder that
-    another link leads to counts too. A chain never uses one link twice, so a loop of
-    links ends; a new file counts as well as an existing one. More names than can be
-    looked at raise UnclearIdentityError, and the guard refuses."""
+    another link leads to counts too, inside the tree or outside it (`_links`). A chain
+    never uses one link twice, so a loop of links ends; a new file counts as well as
+    an existing one. More names than can be looked at raise UnclearIdentityError, and
+    the guard refuses."""
     root = os.path.realpath(state.ROOT)
-    links = [
-        (relative, os.path.realpath(absolute))
-        for absolute, relative in _tree_entries()
-        if os.path.islink(absolute)
-    ]
+    links = _links()
     found: set[str] = set()
     queue: list[tuple[str, frozenset[str]]] = [(real, frozenset())]
     while queue:
@@ -268,14 +316,41 @@ def high_risk_identities(policy: Policy, besides: str | None = None) -> set[tupl
     return found
 
 
+_MAX_HOPS = 40
+
+
+def chain_names(path: str) -> set[str]:
+    """The last part of every name a path passes through on its way to a file: its own,
+    each link's target in turn, and the file it ends at, inside the tree or outside it.
+    More links in a row than a system follows raise UnclearIdentityError."""
+    names = {os.path.basename(os.path.normpath(path))}
+    current = path
+    for _ in range(_MAX_HOPS):
+        if not os.path.islink(current):
+            names.add(os.path.basename(os.path.realpath(path)))
+            return names
+        try:
+            target = os.readlink(current)
+        except OSError as error:
+            raise UnclearIdentityError(path) from error
+        current = os.path.normpath(os.path.join(os.path.dirname(current), target))
+        names.add(os.path.basename(current))
+    raise UnclearIdentityError(path)
+
+
 def names_env_file(raw: str, cwd: Path) -> bool:
-    """Whether a path is a .env file: by any of its names, or by being the same file as
-    one, however that came about. Raises UnclearIdentityError for a file that cannot be
-    identified."""
-    if is_env_file(raw) or any(is_env_file(name) for name in spellings(raw, cwd)):
+    """Whether a path is a .env file: by any of its names, by any name on the way to it
+    (a link to a .env file outside the tree is one), or by being the same file as one of
+    the tree, however that came about. Raises UnclearIdentityError for a file that
+    cannot be identified."""
+    joined = os.path.join(cwd, os.path.expanduser(raw))
+    if (
+        is_env_file(raw)
+        or any(is_env_file(name) for name in spellings(raw, cwd))
+        or any(is_env_file(name) for name in chain_names(joined))
+    ):
         return True
     # The path as the tool takes it: a quote character is part of the name.
-    joined = os.path.join(cwd, os.path.expanduser(raw))
     identity = _identity(joined)  # UnclearIdentityError goes to the caller
     return identity is not None and identity in env_identities()
 
