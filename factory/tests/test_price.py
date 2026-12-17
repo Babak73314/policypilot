@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -633,24 +635,40 @@ def test_f09_a_new_version_recorded_at_the_end_is_accepted() -> None:
 
 def give_kestrel_a_new_version(tree: Path) -> None:
     """What the declared fixture does to the catalog, built from what the files hold
-    rather than applied as a diff at fixed lines: version 2026.2 of Kestrel Term Life 20
+    rather than applied as a diff at fixed lines: a new version of Kestrel Term Life 20
     with one rate raised, and its entry appended to the history, wherever the history
     ends. A legitimate entry added to the history later does not disturb it (review 08,
-    finding 17)."""
+    finding 17), and neither does a version of Kestrel itself that is no longer 2026.1:
+    the version, its date and the rate are read from the product's own block and the
+    new version is one the history does not hold yet (review 09, finding 17)."""
     products = tree / "data/seed/products.yaml"
     text = products.read_text(encoding="utf-8")
     start = text.index("  - code: KESTREL-TERM-20\n")
-    before, rest = text[:start], text[start:]
+    end = text.find("\n  - code: ", start + 1)
+    end = len(text) if end < 0 else end
+    block = text[start:end]
+    version = re.search(r'\n      version: "(\d{4})\.(\d+)"', block)
+    effective = re.search(r'\n      effective_from: "(\d{4})-(\d{2}-\d{2})"', block)
+    rate = re.search(r'"40-49": \{non_smoker: "(\d+\.\d{3})"', block)
+    assert version, "the Kestrel block has no version"
+    assert effective, "the Kestrel block has no date"
+    assert rate, "the Kestrel block has no rate for 40-49"
+    history = json.loads((tree / price.HISTORY_FILE).read_text(encoding="utf-8"))
+    taken = {
+        entry["version"] for entry in history["tables"] if entry["product"] == "KESTREL-TERM-20"
+    }
+    year, number = version.group(1), int(version.group(2))
+    while f"{year}.{number}" in taken or number == int(version.group(2)):
+        number += 1
+    raised = f"{Decimal(rate.group(1)) + Decimal('0.010'):.3f}"
+    later = f"{int(effective.group(1)) + 1}-{effective.group(2)}"
     for old, new in (
-        (
-            'version: "2026.1"\n      effective_from: "2026-01-01"',
-            'version: "2026.2"\n      effective_from: "2027-01-01"',
-        ),
-        ('"40-49": {non_smoker: "0.140"', '"40-49": {non_smoker: "0.150"'),
+        (version.group(0), f'\n      version: "{year}.{number}"'),
+        (effective.group(0), f'\n      effective_from: "{later}"'),
+        (rate.group(0), f'"40-49": {{non_smoker: "{raised}"'),
     ):
-        assert old in rest, old
-        rest = rest.replace(old, new, 1)
-    products.write_text(before + rest, encoding="utf-8")
+        block = block.replace(old, new, 1)
+    products.write_text(text[:start] + block + text[end:], encoding="utf-8")
     append_history(tree, "KESTREL-TERM-20")
 
 
@@ -805,6 +823,23 @@ def test_r08_17_the_catalog_tests_hold_after_another_legitimate_version(tree: Pa
     assert price.history_problems(first, first) == []
     give_kestrel_a_new_version(tree)
     second = take_snapshot(tree, sys.executable)
+    assert price.history_problems(first, second) == []
+    before = current_tables_are_recorded(first)
+    after = current_tables_are_recorded(second)
+    assert set(before) < set(after)
+    assert len(after) == len(before) + 1
+
+
+def test_r09_17_the_catalog_tests_hold_after_a_legitimate_kestrel_upgrade(tree: Path) -> None:
+    """Review 09, finding 17: after a legitimate Kestrel 2026.2 with its history entry,
+    the helper still looked for version 2026.1 and the rate 0.140, so the catalog test
+    failed. It now reads them from the product's block and takes the next free version."""
+    give_kestrel_a_new_version(tree)
+    first = take_snapshot(tree, sys.executable)
+    assert first["products"]["KESTREL-TERM-20"]["rate_table_version"] == "2026.2"  # type: ignore[index]
+    give_kestrel_a_new_version(tree)
+    second = take_snapshot(tree, sys.executable)
+    assert second["products"]["KESTREL-TERM-20"]["rate_table_version"] == "2026.3"  # type: ignore[index]
     assert price.history_problems(first, second) == []
     before = current_tables_are_recorded(first)
     after = current_tables_are_recorded(second)
