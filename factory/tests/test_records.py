@@ -4647,3 +4647,51 @@ def test_r09_13_validate_in_a_shallow_clone_is_not_a_pass(factory: Factory, tmp_
         code, out = validate("--shape-only")
         assert code == 0, out
         assert "their Git history was not checked" in out
+
+
+# ------------------------------------------------------------------ review 09: finding 14
+
+
+def test_r09_14_the_approver_sees_the_poll_base_and_the_job_identities(factory: Factory) -> None:
+    """Review 09, finding 14: the rendered input showed the run's base but not the base
+    of the poll, nor the run, attempt and job of each required check."""
+    factory.up_to_the_decision()
+    factory.tool("begin", "approve")
+    shown = (factory.tree / f"factory/.work/{factory.run}/decision-input.md").read_text()
+    checks = factory.record()["checks"][-1]  # type: ignore[index]
+    assert f"against base commit {checks['base_commit']}" in shown  # type: ignore[index]
+    required = [item for item in checks["results"] if item["required"]]  # type: ignore[index]
+    assert required
+    for item in required:
+        assert (
+            f"{item['name']}: {item['result']} "
+            f"(run {item['run']}, attempt {item['attempt']}, job {item['job']})"
+        ) in shown, item
+
+
+@pytest.mark.parametrize("changed", ["the run's base", "the pull request's address"])
+def test_r09_14_a_shown_identity_changed_after_the_proposal_voids_it(
+    factory: Factory, changed: str
+) -> None:
+    """Review 09, finding 14: the run's base and the pull request's address were shown to
+    the approver but not bound to its proposal; changed after the proposal, the merge was
+    recorded (and withdrawn only at closure)."""
+    factory.up_to_the_decision()
+    factory.tool("begin", "approve")
+    factory.agent_stops("approver", factory.agent_starts("approver"), MERGE)
+    factory.tool("end", "approve")
+    record = factory.folder / "run.json"
+    data = json.loads(record.read_text())
+    if changed == "the run's base":
+        # A base one commit later, past the commit that added the intent: the contract's
+        # history from there still holds only the intent, the spec and run.json.
+        intent = (factory.folder / "intent.md").relative_to(factory.tree).as_posix()
+        data["base_commit"] = git(
+            factory.tree, "log", "--format=%H", "--diff-filter=A", "--", intent
+        )
+    else:
+        data["pull_request"]["url"] = "https://github.com/owner/name/pull/8"
+    record.write_text(json.dumps(data, indent=2))
+    out = factory.tool("record-decision", expect=1)
+    assert "the evidence changed after the approver was given it" in out, out
+    assert factory.record()["decisions"] == []

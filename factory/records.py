@@ -2379,7 +2379,7 @@ def write_decision_input(
         f"- Implementation digest: {impl}",
         f"- Commit the gates judged: {field(gates, 'head_commit')}",
         f"- Poll of the checks: {field(checks, 'poll')}, read for commit "
-        f"{field(checks, 'head_commit')}",
+        f"{field(checks, 'head_commit')} against base commit {field(checks, 'base_commit')}",
         "",
         "## Gates (local run)",
         "",
@@ -2395,7 +2395,12 @@ def write_decision_input(
     if checks:
         lines.append(f"- Finished: {checks.get('finished')}; all green: {checks.get('passed')}")
         for item in dicts(checks, "results"):
-            lines.append(f"  - {item.get('name')}: {item.get('result')}")
+            where = (
+                f" (run {item.get('run')}, attempt {item.get('attempt')}, job {item.get('job')})"
+                if item.get("required") is True
+                else ""
+            )
+            lines.append(f"  - {item.get('name')}: {item.get('result')}{where}")
         for label in ("missing", "pending", "failed"):
             if checks.get(label):
                 lines.append(f"  - {label}: {checks.get(label)}")

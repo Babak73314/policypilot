@@ -109,16 +109,21 @@ def latest(data: object, key: str, round_number: object) -> dict[str, object] | 
 
 def evidence_digest(data: object, round_number: object, impl: object) -> str:
     """A digest of what the approver of a round decides on: the implementation, the
-    round's gate results, verdict and checks, and the pull request. A proposal counts
-    only for the evidence it was given; any change to these makes it stale."""
-    number = field(field(data, "pull_request"), "number")
+    round's gate results, verdict and checks, the pull request with its address, the
+    published commit and the run's base: every identity its input file shows. A
+    proposal counts only for the evidence it was given; any change to these makes it
+    stale."""
+    pull = field(data, "pull_request")
     payload = {
         "impl": impl,
         "gates": latest(data, "gates", round_number),
         "verify": latest(data, "verify", round_number),
         "checks": latest(data, "checks", round_number),
-        "pull_request": number,
+        "pull_request": field(pull, "number"),
+        "pull_request_url": field(pull, "url"),
         "repository": field(data, "repository"),
+        "published": field(field(data, "published"), "head"),
+        "base_commit": field(data, "base_commit"),
     }
     text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(text.encode("ascii")).hexdigest()
