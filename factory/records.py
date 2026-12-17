@@ -412,7 +412,18 @@ def append_record(path: Path, header: str, addition: str, *, prior: str | Unchec
 
     `prior` is the digest the record says the file has now, or None where the record
     holds no entry for it yet and the file must not exist: text the tool did not write
-    is never carried into a verdict or a decision."""
+    is never carried into a verdict or a decision. A link is refused first, before its
+    target is read for the comparison."""
+    try:
+        info: os.stat_result | None = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+        fail(
+            f"{path.name} is not an ordinary file of its own (a link or a hard link); "
+            f"nothing is recorded. Restore it (git checkout HEAD -- {path.name}) or "
+            "remove it if it was never committed, and run this again."
+        )
     if not isinstance(prior, Unchecked) and sha256_of(path) != prior:
         fail(
             f"{path.name} is not what the tool last wrote into it"
@@ -420,17 +431,9 @@ def append_record(path: Path, header: str, addition: str, *, prior: str | Unchec
             + f"; nothing is recorded. Restore it (git checkout HEAD -- {path.name}), or "
             "remove it if it was never committed, and run this again."
         )
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
+    if info is None:
         existing = header
     else:
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            fail(
-                f"{path.name} is not an ordinary file of its own (a link or a hard link); "
-                f"nothing is recorded. Restore it (git checkout HEAD -- {path.name}) or "
-                "remove it if it was never committed, and run this again."
-            )
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(descriptor, encoding="utf-8") as handle:
             existing = handle.read()
@@ -705,10 +708,10 @@ def commit_records(rules: Policy, run: str, subject: str, *, closing: bool = Fal
         stored = git_bytes("show", f":{folder}/{name}")
         if held != stored:
             differs.append(name)
-            continue
         if stored is None or f"{folder}/{name}".encode() not in staged:
             continue
-        # Scan what git will store, not the working file.
+        # Scan what git will store, not the working file; public data is reported
+        # before a difference in bytes, which refuses the commit as well.
         try:
             kinds = public.kinds(stored.decode("utf-8"))
         except UnicodeDecodeError:
