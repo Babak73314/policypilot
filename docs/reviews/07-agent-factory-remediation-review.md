@@ -278,3 +278,34 @@ Part 3 of the review (finding 5's residual risk) judged the stated limit fair. T
 the digests of the approver's files also when its agent starts and stops would narrow
 the window it names; it was not built, because no sequence of digests shows what an
 agent read while another process controls the same files.
+
+## Corrections after review 08 (17 December 2026)
+
+[Review 08](08-agent-factory-remediation-review.md) checked this triage against the
+code. The text above is kept as written; these points correct it.
+
+- The statuses were too strong. Review 08 judged three findings fixed (2, 14 and 15)
+  and the other thirteen partly fixed, each with a variant the fix did not cover; its
+  own findings 1 to 15 and the triage of review 08 say how each was answered.
+- The README still gave the anchor's earlier run name and did not state the exception
+  for closing a run over a changed contract, nor that a poll note which could not be
+  removed left the earlier green usable. Fixed in `da66b8f`, `2dc2c98`, `525d7a7` and
+  `16f8778`.
+- `f8219ce`: of the six failures on the parent, the name with a leading line break was
+  already refused; it failed on the message's quoting only.
+- `aec7acc`: the 13 record tests were a selection. With the old anchor title, the
+  record tests collected 15 new cases, of which 14 failed: the wrong-base title case
+  already passed on the parent, and two poll cases failed at setup, because the parent
+  kept the poll note elsewhere. The anchor's stale-base case failed as stated.
+- `917246c`: of the ten contradictions that failed, nine records were accepted by the
+  parent and one (checks of another pull request) was already refused with other
+  wording; of the five malformed commits, the four NUL cases raised, and the fifth (a
+  ref name as the gated commit) differed in wording only. In `test_rules.py` the new
+  cases did not collect on the parent (they use a constant the fix adds); with the
+  fixture's earlier value, all fourteen failed, four of them only on wording.
+- The malformed-value test's `assert found` accepted any problem: 41 replacements met
+  only the catch-all for an unexpected shape, and six only the evidence digest. Fixed
+  in `7931a69`.
+- The poll test of finding 9 removed the previous valid note before it simulated the
+  failed write, so it could not see that a note which cannot be removed leaves the
+  earlier green poll usable. Fixed in `2dc2c98`.

@@ -7,16 +7,17 @@ deterministic checks decide what is acceptable and a person approves anything ri
 > gates, the local guard, the record tool, the four agents and the skill exist, and
 > their unit tests pass. Independent reviews on 16 December 2026 found 24, then 30,
 > then 5, then 16 problems, and on 17 December 2026 17 more in the fixes for the
-> fourth and then 16 more in the fixes for the fifth; the reviews and what was
-> changed for each finding are in
+> fourth, 16 more in the fixes for the fifth and 18 more in the fixes for the sixth;
+> the reviews and what was changed for each finding are in
 > [review 03](../docs/reviews/03-agent-factory-review.md),
 > [review 04](../docs/reviews/04-agent-factory-fixes-review.md),
 > [report 05](../docs/reviews/05-agent-factory-remediation.md), which covers the 13
 > findings of the fourth review to be fixed before merging (three more wait for a later
-> pull request), [review 06](../docs/reviews/06-agent-factory-remediation-review.md)
-> and [review 07](../docs/reviews/07-agent-factory-remediation-review.md). Report 05
-> and the triages of reviews 06 and 07 are written by the author of the fixes, and
-> the fixes for review 07 have not been reviewed by anyone else yet. No factory run
+> pull request), [review 06](../docs/reviews/06-agent-factory-remediation-review.md),
+> [review 07](../docs/reviews/07-agent-factory-remediation-review.md) and
+> [review 08](../docs/reviews/08-agent-factory-remediation-review.md). Report 05
+> and the triages of reviews 06 to 08 are written by the author of the fixes, and
+> the fixes for review 08 have not been reviewed by anyone else yet. No factory run
 > has taken place, the hooks have not been exercised in a live Claude Code session,
 > and the base-anchored workflow has never run.
 >
