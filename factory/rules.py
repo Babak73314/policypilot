@@ -20,6 +20,7 @@ The checks GitHub runs, and the person who merges, do not depend on them.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import re
@@ -62,6 +63,20 @@ TOKEN_KEYS = (
 # The run started from the protected branch as fetched from origin.
 FETCHED = "fetched"
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+
+def is_time(value: object) -> bool:
+    """A time as the record tool writes it: UTC, to the second, and a date and time that
+    exist (no 30 February, no hour 24)."""
+    if not isinstance(value, str) or TIME.fullmatch(value) is None:
+        return False
+    try:
+        datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
+
+
 COMMIT_ID = re.compile(r"[0-9a-f]{40}")
 _SHA = COMMIT_ID
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -330,7 +345,7 @@ def merge_blockers(
             "The pull request and its checks are not tied to the repository the run was bound to."
         )
     published = field(data, "published")
-    if not (isinstance(published, dict) and TIME.fullmatch(str(published.get("confirmed_at")))):
+    if not (isinstance(published, dict) and is_time(published.get("confirmed_at"))):
         blockers.append("The publication of the work was not confirmed on origin.")
     head = field(checks, "head_commit")
     if checks is not None and (
@@ -646,13 +661,78 @@ def _poll_problems(index: int, entry: dict[str, object]) -> list[str]:
             problems.append(f"{where}: 'superseded_results' is not a count and a digest")
         if results is not None:
             problems.append(f"{where}: a poll keeps its results or their digest, not both")
+    if isinstance(results, list):
+        for position, item in enumerate(results):
+            if isinstance(item, dict) and (bad := _result_problem(item)):
+                problems.append(f"{where}: results[{position}] {bad}")
     judged = results is not None or isinstance(superseded, dict)
+    if judged and error is None:
+        problems += _judged_poll_problems(where, entry, results, superseded)
     if judged == (error is not None):
         problems.append(
             f"{where}: a poll is either judged, with results, or refused, with an error"
         )
     if error is not None and entry.get("passed") is not False:
         problems.append(f"{where}: a poll that carries an error did not pass")
+    return problems
+
+
+def _result_problem(item: dict[str, object]) -> str | None:
+    """Why one recorded check result is not one the record tool writes, or None."""
+    name, result, required = item.get("name"), item.get("result"), item.get("required")
+    if not (isinstance(name, str) and name and isinstance(result, str) and result):
+        return "does not give a check's name and result"
+    if not isinstance(required, bool):
+        return "does not say whether the check is required"
+    for key in ("workflow", "event"):
+        value = item.get(key)
+        if value is not None and not (isinstance(value, str) and value):
+            return f"has a '{key}' that is not a name"
+    for key in ("run", "attempt", "job"):
+        value = item.get(key)
+        if value is not None and not _whole(value):
+            return f"has a '{key}' that is not an id"
+    return None
+
+
+def _judged_poll_problems(
+    where: str, entry: dict[str, object], results: object, superseded: object
+) -> list[str]:
+    """What a judged poll says of itself must hold together, kept whole or as a digest:
+    a poll that passed finished and names nothing missing, pending or failed; a finished
+    poll names nothing missing or pending and has a result for every check it required;
+    a finished poll that did not pass names a failure; one that did not finish did not
+    pass."""
+    problems: list[str] = []
+    passed, finished = entry.get("passed"), entry.get("finished")
+    if not isinstance(passed, bool) or not isinstance(finished, bool):
+        return [f"{where}: a judged poll says whether it finished and whether it passed"]
+    lists = {name: entry.get(name) for name in ("required", "missing", "pending", "failed")}
+    if not all(isinstance(value, list) for value in lists.values()):
+        return problems  # reported as lists that are not lists of check names
+    required, missing, pending, failed = (
+        lists["required"], lists["missing"], lists["pending"], lists["failed"]
+    )  # fmt: skip
+    assert isinstance(required, list)
+    count = len(results) if isinstance(results, list) else field(superseded, "count")
+    if passed and not finished:
+        problems.append(f"{where}: a poll that did not finish passed")
+    if finished and (missing or pending):
+        problems.append(f"{where}: a finished poll names a check that is missing or pending")
+    if finished and entry.get("complete_list") is False:
+        problems.append(f"{where}: a finished poll read an incomplete list of check runs")
+    if passed and failed:
+        problems.append(f"{where}: a poll that passed names a failed check")
+    if finished and not passed and not failed:
+        problems.append(f"{where}: a finished poll that did not pass names no failed check")
+    if finished and not (type(count) is int and count >= len(required)):
+        problems.append(f"{where}: a finished poll has fewer results than the checks it requires")
+    if finished and isinstance(results, list):
+        named = {
+            item.get("name") for item in results if isinstance(item, dict) and item.get("required")
+        }
+        if not set(map(str, required)) <= named:
+            problems.append(f"{where}: a finished poll has no result for a check it requires")
     return problems
 
 
@@ -672,7 +752,7 @@ def _stage_problems(stages: list[object]) -> list[str]:
         ):
             problems.append(f"{where}: unknown stage or agent")
         for key in ("started_at", "ended_at"):
-            if not isinstance(stage.get(key), str) or not TIME.fullmatch(stage[key]):
+            if not is_time(stage.get(key)):
                 problems.append(f"{where}: '{key}' is not a time the record tool wrote")
         for key in ("stage_id", "time_source", "tokens_note", "cost_note"):
             if not isinstance(stage.get(key), str) or not stage[key]:
@@ -736,6 +816,11 @@ def _stage_problems(stages: list[object]) -> list[str]:
             and set(late) <= set(reported)
         ):
             problems.append(f"{where}: 'models_late' names a model the stage does not report")
+        shown = stage.get("rules_shown_sha256")
+        if shown is not None and not (
+            stage.get("stage") == "approve" and isinstance(shown, str) and _HEX64.fullmatch(shown)
+        ):
+            problems.append(f"{where}: 'rules_shown_sha256' is not a digest of an approve stage")
         if stage.get("stage") in ("verify", "approve"):
             digest = stage.get("result_sha256")
             if (stage.get("result") == CAPTURED) != (
@@ -941,9 +1026,7 @@ def _validate_run(
         problems.append("'base_commit' is not a commit id")
     for key, optional in (("created_at", False), ("ended_at", True)):
         value = data.get(key)
-        if not (value is None and optional) and not (
-            isinstance(value, str) and TIME.fullmatch(value)
-        ):
+        if not (value is None and optional) and not is_time(value):
             problems.append(f"'{key}' is not a time the record tool wrote")
     created, ended_at = data.get("created_at"), data.get("ended_at")
     if isinstance(created, str) and isinstance(ended_at, str) and ended_at < created:
@@ -957,8 +1040,12 @@ def _validate_run(
             problems.append(f"stages[{index}] ended after the run ended")
     published = data.get("published")
     at, confirmed = field(published, "at"), field(published, "confirmed_at")
+    if published is not None and at is None:
+        # 'publish' writes the time of the push with the commit it pushes; a confirmation
+        # without it confirms nothing the record shows.
+        problems.append("'published.at' is missing from a record that says it published")
     for key, value in (("at", at), ("confirmed_at", confirmed)):
-        if value is not None and not (isinstance(value, str) and TIME.fullmatch(value)):
+        if value is not None and not is_time(value):
             problems.append(f"'published.{key}' is not a time the record tool wrote")
         elif isinstance(value, str) and isinstance(created, str) and value < created:
             problems.append(f"'published.{key}' is before the run was created")
@@ -978,7 +1065,20 @@ def _validate_run(
         for index, entry in enumerate(entries if isinstance(entries, list) else []):
             if not isinstance(entry, dict) or not _whole(entry.get("round")):
                 problems.append(f"{key}[{index}] does not name its round")
-            elif key == "checks":
+                continue
+            for stamp in ("at", "withdrawn_at"):
+                value = entry.get(stamp)
+                if value is None and stamp == "withdrawn_at":
+                    continue
+                if not is_time(value):
+                    problems.append(
+                        f"{key}[{index}]: '{stamp}' is not a time the record tool wrote"
+                    )
+                elif isinstance(created, str) and str(value) < created:
+                    problems.append(f"{key}[{index}]: '{stamp}' is before the run was created")
+                elif isinstance(ended_at, str) and str(value) > ended_at:
+                    problems.append(f"{key}[{index}]: '{stamp}' is after the run ended")
+            if key == "checks":
                 problems += _poll_problems(index, entry)
                 # Only a poll a later poll of its round superseded keeps a digest in
                 # place of its results: the latest poll of each round keeps them all.
@@ -1028,7 +1128,7 @@ def _validate_run(
     if (built or contract is not None) and not (
         isinstance(contract, dict)
         and _SHA.fullmatch(str(contract.get("commit")))
-        and TIME.fullmatch(str(contract.get("at")))
+        and is_time(contract.get("at"))
     ):
         problems.append(
             "a build began without the record naming the commit that fixed the contract"

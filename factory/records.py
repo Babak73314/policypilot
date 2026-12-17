@@ -60,7 +60,6 @@ from factory.rules import (
     FETCHED,
     OUTCOMES,
     SCHEMA,
-    TIME,
     TIME_SOURCES,
     TOKEN_KEYS,
     VERDICTS,
@@ -68,6 +67,7 @@ from factory.rules import (
     dicts,
     evidence_digest,
     field,
+    is_time,
     judge_checks,
     keyword,
     latest,
@@ -1020,10 +1020,7 @@ def complete(entry: dict[str, object], stage_id: str) -> bool:
         entry.get("stage_id") == stage_id
         and entry.get("stopped_in") == stage_id
         and entry.get("starts") == 1
-        and all(
-            isinstance(entry.get(key), str) and TIME.fullmatch(str(entry[key]))
-            for key in ("started_at", "ended_at")
-        )
+        and all(is_time(entry.get(key)) for key in ("started_at", "ended_at"))
     )
 
 
@@ -1517,10 +1514,7 @@ def cmd_end(args: argparse.Namespace) -> None:
     timed = [
         entry
         for entry in involved
-        if all(
-            isinstance(entry.get(key), str) and TIME.fullmatch(str(entry[key]))
-            for key in ("started_at", "ended_at")
-        )
+        if all(is_time(entry.get(key)) for key in ("started_at", "ended_at"))
     ]
     if timed:
         stage["started_at"] = min(str(entry["started_at"]) for entry in timed)

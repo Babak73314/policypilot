@@ -5950,3 +5950,99 @@ def test_r11_8_an_escalation_never_appends_to_text_written_after_its_look(
     assert escalation.returncode == 1, out
     assert "decision.md is not what the tool last wrote into it" in out, out
     assert factory.record()["decisions"] == []
+
+
+# ----------------------------------------- review 11: what 'validate' holds a record to
+
+
+def _review_11_case(data: dict[str, object], case: str) -> None:
+    checks, stages = data["checks"], data["stages"]
+    assert isinstance(checks, list)
+    assert isinstance(stages, list)
+    last = checks[-1]
+    if case == "a confirmed publication without its time":
+        published = data["published"]
+        assert isinstance(published, dict)
+        del published["at"]
+    elif case == "a verdict dated before the run was created":
+        data["verify"][-1]["at"] = "2000-01-01T00:00:00Z"  # type: ignore[index]
+    elif case == "gates dated after the run ended":
+        data["gates"][-1]["at"] = "2099-01-01T00:00:00Z"  # type: ignore[index]
+    elif case == "a poll dated before the run was created":
+        last["at"] = "2000-01-01T00:00:00Z"
+    elif case == "a decision dated after the run ended":
+        data["decisions"][-1]["at"] = "2099-01-01T00:00:00Z"  # type: ignore[index]
+    elif case == "an end on a day that does not exist":
+        data["ended_at"] = "2026-02-30T12:00:00Z"
+    elif case == "an earlier poll that passed with no results":
+        earlier = {key: value for key, value in last.items() if key != "results"}
+        empty = hashlib.sha256(b"[]").hexdigest()
+        earlier["superseded_results"] = {"count": 0, "sha256": empty}
+        checks.insert(len(checks) - 1, earlier)
+    elif case == "an earlier finished poll that failed nothing yet did not pass":
+        earlier = {key: value for key, value in last.items() if key != "results"}
+        earlier.update(passed=False, failed=[])
+        earlier["superseded_results"] = {"count": len(last["results"]), "sha256": "0" * 64}
+        checks.insert(len(checks) - 1, earlier)
+    elif case == "a result whose run is not an id":
+        last["results"][0]["run"] = "the latest"
+    elif case == "an object in place of the rules digest":
+        approve = next(s for s in stages if s["stage"] == "approve")
+        approve["rules_shown_sha256"] = {"sha256": "0" * 64}
+
+
+REVIEW_11_CONTRADICTIONS = [
+    (
+        "a confirmed publication without its time",
+        "'published.at' is missing from a record that says it published",
+    ),
+    ("a verdict dated before the run was created", "'at' is before the run was created"),
+    ("gates dated after the run ended", "'at' is after the run ended"),
+    ("a poll dated before the run was created", "'at' is before the run was created"),
+    ("a decision dated after the run ended", "'at' is after the run ended"),
+    ("an end on a day that does not exist", "'ended_at' is not a time the record tool wrote"),
+    (
+        "an earlier poll that passed with no results",
+        "a finished poll has fewer results than the checks it requires",
+    ),
+    (
+        "an earlier finished poll that failed nothing yet did not pass",
+        "a finished poll that did not pass names no failed check",
+    ),
+    ("a result whose run is not an id", "has a 'run' that is not an id"),
+    (
+        "an object in place of the rules digest",
+        "'rules_shown_sha256' is not a digest of an approve stage",
+    ),
+]
+
+
+def test_r11_9_validate_refuses_chronology_and_poll_contradictions(factory: Factory) -> None:
+    """Review 11, finding 9: from a genuine accepted record (the evidence digest
+    recomputed where it covers the change), each of these passed 'validate' in a full
+    clone. Each is now refused with its own diagnostic."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record = factory.folder / "run.json"
+    good = record.read_text()
+    assert "well-formed" in factory.tool("validate")
+    missed = []
+    for case, problem in REVIEW_11_CONTRADICTIONS:
+        data = json.loads(good)
+        _review_11_case(data, case)
+        record.write_text(json.dumps(rebound(data)))
+        done = subprocess.run(
+            [sys.executable, str(factory.tree / "factory/bin/run_record.py"), "validate"],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=factory.tree,
+            env=factory.env,
+        )
+        out = done.stdout + done.stderr
+        if done.returncode != 1 or problem not in out:
+            missed.append((case, done.returncode, out))
+    record.write_text(good)
+    assert "well-formed" in factory.tool("validate")
+    assert missed == []
