@@ -2109,10 +2109,10 @@ _BRANCH_PART = re.compile(r"[^\x00-\x20\x7f~^:?*\[\\]+")
 def branch_ref(value: object) -> bool:
     """A branch name Git accepts (the rules of `git check-ref-format --branch`, read
     here without Git): no space or control character, none of `~^:?*[\\`, no `..` and
-    no `@{`, not `@`, no empty part between slashes, no part that begins with a dot or
-    ends with `.lock`, and no dot or slash at the end. A name that breaks them is not
-    a branch: a run that gives one does not say which branch it ran on."""
-    if not isinstance(value, str) or not value or value == "@" or len(value) > 255:
+    no `@{`, not `@` and not `HEAD`, no empty part between slashes, no part that begins
+    with a dot or ends with `.lock`, and no dot or slash at the end. A name that breaks
+    them is not a branch: a run that gives one does not say which branch it ran on."""
+    if not isinstance(value, str) or value in ("", "@", "HEAD") or len(value) > 255:
         return False
     if ".." in value or "@{" in value or value.endswith((".", "/")) or value.startswith("-"):
         return False
@@ -2289,7 +2289,12 @@ def attempt_jobs(
     """The jobs of one attempt of one run, and why they cannot be used, if they cannot.
     A job that names a commit must name the commit its run gives."""
     listed = gh_api(f"repos/{slug}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
-    jobs = dicts(listed, "jobs")
+    raw = field(listed, "jobs")
+    # The listing is read as a whole: an entry that is not a job is not dropped before
+    # the jobs are counted.
+    if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
+        return [], "the list of the attempt's jobs holds an entry that is not a job"
+    jobs: list[dict[str, object]] = raw
     total = field(listed, "total_count")
     if not _api_count(total) or total != len(jobs):
         return [], "the jobs could not be read completely"

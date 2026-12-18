@@ -6271,3 +6271,63 @@ def test_r12_2_a_builder_started_between_stages_counts_for_the_builds(
     out = factory.decide()
     assert "decision recorded: merge" not in out, out
     assert factory.record().get("outcome") != "accepted"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "a newer failed run whose base branch is HEAD",
+        "a newer unreadable anchor run listed for HEAD",
+        "a job listing with an entry that is not a job",
+    ],
+)
+def test_r12_3_a_reserved_branch_name_or_a_non_job_leaves_the_workflow_unresolved(
+    factory: Factory, case: str
+) -> None:
+    """Review 12, finding 3: `HEAD`, which Git refuses as a branch name, was read as
+    one, so a newer failed run naming this pull request into `HEAD` was passed over as a
+    run from before a retarget, and a newer unreadable anchor run listed for `HEAD` as
+    another branch's; a job listing with `null` beside the jobs was counted without it.
+    Each made a green poll."""
+    factory.up_to_the_decision()
+    if case.startswith("a newer failed run"):
+        green_run, green_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+        newer, newer_jobs = ci_run(301, dict.fromkeys(CI_JOBS, "failure"))
+        newer.update(
+            run_number=2,
+            pull_requests=[{"number": 7, "head": {"ref": "@BRANCH"}, "base": {"ref": "HEAD"}}],
+        )
+        store_update(
+            factory,
+            **{
+                runs_key("ci.yml"): {"workflow_runs": [newer, green_run]},
+                jobs_key(300): green_jobs,
+                jobs_key(301): newer_jobs,
+            },
+        )
+    elif case.startswith("a newer unreadable anchor"):
+        anchor = "factory-anchor.yml"
+        found = listed_run(anchor, run_id=400, run_number=5)
+        other = listed_run(
+            anchor, run_id=401, conclusion="failure", run_number=6,
+            head_branch="HEAD", display_title="",
+        )  # fmt: skip
+        store_update(
+            factory,
+            **{
+                runs_key(anchor): {"workflow_runs": [other, found]},
+                jobs_key(400): run_jobs(400, 1, [("factory-anchor", "success")]),
+                jobs_key(401): run_jobs(401, 1, [("factory-anchor", "failure")]),
+            },
+        )
+    else:
+        green_run, green_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+        jobs = green_jobs["jobs"]
+        assert isinstance(jobs, list)
+        jobs.append(None)
+        assert green_jobs["total_count"] == len(CI_JOBS)
+        store_update(
+            factory,
+            **{runs_key("ci.yml"): {"workflow_runs": [green_run]}, jobs_key(300): green_jobs},
+        )
+    unresolved_poll(factory)
