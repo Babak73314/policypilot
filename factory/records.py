@@ -1897,8 +1897,10 @@ def cmd_publish(args: argparse.Namespace) -> None:
     # Resolved once: the commit checked here is the commit pushed, even if HEAD moves
     # while this command runs.
     head = git("rev-parse", "HEAD")
-    if problems := publication_problems(rules, run, data, head) + evidence_problems(
-        rules, run, data, head
+    if problems := (
+        publication_problems(rules, run, data, head)
+        + evidence_problems(rules, run, data, head)
+        + evidence_history_problems(rules, run, data, head)
     ):
         fail("nothing is published: " + "; ".join(problems))
     # Recorded before the push: closing the run later must know which commit the branch
@@ -2955,6 +2957,51 @@ def evidence_problems(
     return problems
 
 
+def evidence_history_problems(
+    rules: Policy, run: str, data: dict[str, object], end: str
+) -> list[str]:
+    """Where a commit between the run's base and `end` holds verify.md or decision.md
+    as anything but text the record tool wrote. A push sends every commit, not only the
+    last, and the repository may be public: each version of the two files in the
+    history must be an ordinary file whose digest an entry of the record gives (a
+    version that removes the file is allowed). run.json is not checked this way."""
+    base = data.get("base_commit")
+    if (
+        not isinstance(base, str)
+        or git_try("cat-file", "-e", f"{base}^{{commit}}")[0]
+        or git_try("merge-base", "--is-ancestor", base, end)[0]
+    ):
+        return [f"the run's base commit does not come before {end[:12]}"]
+    problems: list[str] = []
+    for name, key in EVIDENCE:
+        allowed = {
+            digest
+            for entry in dicts(data, key)
+            if isinstance(digest := entry.get("file_sha256"), str)
+        }
+        path = f"{rules.records}{run}/{name}"
+        for commit in git("rev-list", "--full-history", f"{base}..{end}", "--", path).split():
+            listed = git_bytes("ls-tree", "-z", "--full-tree", commit, "--", path)
+            if listed is None:
+                problems.append(f"{name} in commit {commit[:12]} could not be read")
+                break
+            if not listed:
+                continue  # removed in this commit
+            meta = listed.split(b"\t", 1)[0].split(b" ")
+            stored = (
+                git_bytes("cat-file", "blob", meta[2].decode("ascii", errors="replace"))
+                if meta[:2] == [b"100644", b"blob"] and len(meta) == 3
+                else None
+            )
+            if stored is None or sha256_bytes(stored) not in allowed:
+                problems.append(
+                    f"{name} in commit {commit[:12]} is not text the record tool wrote, "
+                    "and a push would publish it"
+                )
+                break
+    return problems
+
+
 def last_file_digest(earlier: Sequence[dict[str, object]]) -> str | None:
     """The digest the last entry says its record file was left with, or None when there
     is no entry yet. An entry without one makes the file one the tool cannot vouch for."""
@@ -3389,7 +3436,9 @@ def closing_push_problem(
             + ", ".join(touched[:10])
             + ")"
         )
-    if problems := evidence_problems(rules, run, data, closing):
+    if problems := evidence_problems(rules, run, data, closing) + evidence_history_problems(
+        rules, run, data, closing
+    ):
         return "; ".join(problems)
     return ""
 

@@ -6455,3 +6455,66 @@ def test_r12_6_a_request_that_could_only_mark_the_record_outranks_an_earlier_not
     # The control: a poll asked for after the mark counts.
     assert "checks: all green" in factory.tool("checks", "--wait", "0")
     assert "decision recorded: merge" in factory.decide()
+
+
+def _foreign_text_committed_then_restored(factory: Factory, name: str) -> str:
+    """Commit a line the tool did not write into a record file, then commit its own
+    text again; returns the commit that held the line."""
+    path = factory.folder / name
+    kept = path.read_bytes()
+    path.write_bytes(kept + b"\nA line the tool did not write.\n")
+    git(factory.tree, "add", "--", str(path))
+    git(factory.tree, "commit", "--quiet", "-m", f"change {name}")
+    held = git(factory.tree, "rev-parse", "HEAD")
+    path.write_bytes(kept)
+    git(factory.tree, "add", "--", str(path))
+    git(factory.tree, "commit", "--quiet", "-m", f"restore {name}")
+    return held
+
+
+def origin_holds(factory: Factory, commit: str) -> bool:
+    done = subprocess.run(
+        ["git", "-C", str(factory.origin), "cat-file", "-e", f"{commit}^{{commit}}"],
+        capture_output=True,
+        check=False,
+    )
+    return done.returncode == 0
+
+
+@pytest.mark.parametrize("push", ["publish again", "the closing push"])
+def test_r12_8_text_committed_and_restored_never_reaches_origin(
+    factory: Factory, push: str
+) -> None:
+    """Review 12, finding 8: after a publication, a commit added a line to verify.md and
+    the next commit put the tool's text back. Publishing again, and the closing push
+    after a merge, sent both commits: the line was on origin, in the intermediate
+    commit, although the tip held the tool's text."""
+    factory.up_to_the_decision()
+    published = origin_head(factory)
+    if push == "publish again":
+        held = _foreign_text_committed_then_restored(factory, "verify.md")
+        out = factory.tool("publish", expect=1)
+        assert "nothing is published" in out, out
+    else:
+        assert "decision recorded: merge" in factory.decide()
+        held = _foreign_text_committed_then_restored(factory, "verify.md")
+        out = factory.tool("finish")
+        assert "the final record was not pushed" in out, out
+    assert "verify.md in commit" in out, out
+    assert not origin_holds(factory, held)
+    assert origin_head(factory) == published
+
+
+def test_r12_8_the_tools_own_versions_are_all_published(factory: Factory) -> None:
+    """The control: two rounds, each version of verify.md and decision.md the tool's,
+    and the closing push goes out."""
+    factory.up_to_the_decision()
+    assert "decision recorded: return" in factory.decide("DECISION: return\n\nAdd more.")
+    factory.tool("commit", "decision")
+    factory.build(text="A longer note.\n")
+    factory.tool("gates")
+    factory.verify()
+    factory.publish()
+    assert "decision recorded: merge" in factory.decide()
+    assert "the final record was pushed" in factory.tool("finish")
+    assert origin_head(factory) == git(factory.tree, "rev-parse", "HEAD")
