@@ -1047,16 +1047,25 @@ def _count(value: object) -> int | None:
 
 
 def _runs(entry: dict[str, object]) -> bool:
-    """Whether an agent may still run: started (or resumed) and not stopped since, or
-    started more often than it stopped, since two starts of one id can overlap and a
-    stop does not say which ended. A record that does not count its starts and stops
-    leaves it open."""
-    if not isinstance(entry.get("started_at"), str):
-        return False
-    if entry.get("ended_at") is None:
+    """Whether an agent may still run: any sign of a start that no stop matches. The
+    counts decide first, whatever the times say: two starts of one id can overlap and
+    a stop does not say which ended, so more starts than stops leaves it open, and so
+    does a count that is there but not a whole number. Then a start time with no end
+    after it, or a start time beside counts that are missing. A record with no sign of
+    a start (no start time and no start counted) is not counted running; an agent an
+    earlier count found running stays open all the same (see `open_agents`)."""
+    starts_given, stops_given = entry.get("starts"), entry.get("stops")
+    starts, stops = _count(starts_given), _count(stops_given)
+    if (starts_given is not None and starts is None) or (stops_given is not None and stops is None):
         return True
-    starts, stops = _count(entry.get("starts")), _count(entry.get("stops"))
-    return starts is None or stops is None or starts > stops
+    if (starts or 0) > (stops or 0):
+        return True
+    started, ended = entry.get("started_at"), entry.get("ended_at")
+    if not isinstance(started, str):
+        return False
+    if not isinstance(ended, str) or ended < started:
+        return True
+    return starts is None or stops is None
 
 
 def _stopped(entry: dict[str, object]) -> bool:

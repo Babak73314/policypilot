@@ -6601,3 +6601,81 @@ def test_r12_9_validate_refuses_contradictory_polls_and_an_impossible_order(
     record.write_text(good)
     assert "well-formed" in factory.tool("validate")
     assert missed == []
+
+
+# ------------------------------------------ review 12: a hook record that lost its start
+
+
+@pytest.mark.parametrize(
+    ("entry", "running"),
+    [
+        pytest.param(
+            {"starts": 2, "stops": 1, "ended_at": "2026-12-18T09:05:00Z"},
+            True,
+            id="more starts than stops, no start time",
+        ),
+        pytest.param({"starts": 1, "ended_at": "2026-12-18T09:05:00Z"}, True, id="no stop count"),
+        pytest.param(
+            {"starts": "2", "stops": 2, "ended_at": "2026-12-18T09:05:00Z"},
+            True,
+            id="a count that is not a number",
+        ),
+        pytest.param(
+            {"started_at": "2026-12-18T09:06:00Z", "ended_at": "2026-12-18T09:05:00Z"},
+            True,
+            id="a start after the last stop",
+        ),
+        pytest.param(
+            {
+                "starts": 1,
+                "stops": 1,
+                "started_at": "2026-12-18T09:00:00Z",
+                "ended_at": "2026-12-18T09:05:00Z",
+            },
+            False,
+            id="started and stopped once",
+        ),
+        pytest.param(
+            {"starts": 1, "stops": 1, "ended_at": "2026-12-18T09:05:00Z"},
+            False,
+            id="matched counts, no start time",
+        ),
+        pytest.param({"stops": 1, "ended_at": "2026-12-18T09:05:00Z"}, False, id="only a stop"),
+    ],
+)
+def test_r12_11_counts_of_an_unmatched_start_keep_an_agent_running(
+    entry: dict[str, object], running: bool
+) -> None:
+    """Review 12, finding 11: a record that counted two starts and one stop was read as
+    stopped once its start time was gone. The counts now decide first."""
+    assert records.running_agents([entry]) == (1 if running else 0)
+
+
+def test_r12_11_a_record_that_lost_its_start_time_before_the_stage_ended_stays_open(
+    factory: Factory,
+) -> None:
+    """Review 12, finding 11, the review's sequence: two starts of one builder, one
+    stop, then the start time removed before `end build`. The build ended with no
+    builder running and the run was accepted."""
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.hook("SubagentStart", "builder", agent)
+    factory.agent_stops("builder", agent)
+    name = hashlib.sha256(agent.encode()).hexdigest()[:32]
+    path = factory.tree / "factory/.work" / factory.run / "agents" / f"{name}.json"
+    entry = json.loads(path.read_text(encoding="utf-8"))
+    assert (entry["starts"], entry["stops"]) == (2, 1)
+    del entry["started_at"]
+    path.write_text(json.dumps(entry), encoding="utf-8")
+    factory.work()
+    factory.tool("end", "build")
+    assert builder_stage(factory)["agents_running"] == 1
+    assert builder_stage(factory)["agents_open"] == [name]
+    factory.tool("gates")
+    factory.verify()
+    factory.publish()
+    out = factory.decide()
+    assert "decision recorded: merge" not in out, out
+    assert factory.record().get("outcome") != "accepted"
