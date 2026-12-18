@@ -1,0 +1,152 @@
+# Risk by path for the agent factory.
+#
+# A change to a path listed under `high` fails the risk gate unless a person has added
+# the approval label to the pull request after the last push. The gates read this file
+# from the base branch, so a pull request cannot relax the rules that judge it; it can
+# only add entries, and those apply to it at once.
+#
+# The format is a strict subset of YAML (see factory/gates/subset_yaml.py). A path that
+# ends with "/" covers everything under that directory. Paths are compared without
+# regard to case.
+
+version: 1
+approval_label: human-approved
+protected_branch: main
+
+# How many times the approver may send one change back to the builder.
+max_returns: 2
+
+# The checks a pull request must show, finished and successful, before the record tool
+# will record a change as accepted: each is one job of one workflow file of this
+# repository, `<file>/<job id>`. A check that is missing counts as not passed.
+required_checks:
+  - ci.yml/api
+  - ci.yml/web
+  - ci.yml/evals
+  - ci.yml/compose-smoke
+  - ci.yml/security
+  - factory-gates.yml/factory-tests
+  - factory-gates.yml/factory-gates
+  - factory-anchor.yml/factory-anchor
+
+# The workflows above that GitHub runs on `pull_request_target`, from the protected
+# branch and for the base commit. The record tool counts a run of each of these only
+# from that event, and a run of any other required workflow only from `pull_request`.
+pull_request_target_workflows:
+  - factory-anchor.yml
+
+# Run records. A pull request may add one new run folder here, holding the five record
+# files. Editing or deleting a record that is already on the base branch is high risk,
+# like the entries below.
+records: factory/runs/
+
+high:
+  # What a premium is computed from. The price gate runs these files, and fails if it
+  # ever loads a project file that is not listed here.
+  - path: apps/api/src/policypilot/domain/rating/
+    reason: The rating engine computes every premium.
+  - path: data/seed/
+    reason: The seed holds the rate tables, the catalog and the policy wordings.
+  - path: apps/api/src/policypilot/seed/
+    reason: The seed package reads the rate tables and writes them to the database.
+  - path: apps/api/src/policypilot/__init__.py
+    reason: Imported by the price gate before the engine.
+  - path: apps/api/src/policypilot/domain/__init__.py
+    reason: Imported by the price gate before the engine.
+
+  # What carries a premium from the engine to the customer. The price gate does not
+  # exercise these, so a person reviews every change to them.
+  - path: apps/api/src/policypilot/services/quoting.py
+    reason: The only path from inputs to a stored premium.
+  - path: apps/api/src/policypilot/services/catalog.py
+    reason: Chooses the rate table a quote is priced with.
+  - path: apps/api/src/policypilot/i18n/formatting.py
+    reason: The only way a premium is written in customer text.
+  - path: apps/web/src/components/QuoteCard.tsx
+    reason: Displays premiums to the customer.
+  - path: apps/web/src/lib/format.ts
+    reason: Turns minor units into the amount the customer reads.
+  - path: apps/api/src/policypilot/agents/guardrails.py
+    reason: Writes every premium into an assistant reply and checks price statements.
+  - path: apps/api/src/policypilot/db/models.py
+    reason: Defines the columns a premium is stored in.
+  - path: apps/api/migrations/
+    reason: Changes the columns a premium is stored in.
+  - path: apps/api/src/policypilot/agents/__init__.py
+    reason: Runs before every module of a package that carries a premium.
+  - path: apps/api/src/policypilot/services/__init__.py
+    reason: Runs before every module of a package that carries a premium.
+  - path: apps/api/src/policypilot/i18n/__init__.py
+    reason: Runs before every module of a package that carries a premium.
+  - path: apps/api/src/policypilot/db/__init__.py
+    reason: Runs before every module of a package that carries a premium.
+
+  # The checks and what configures them.
+  - path: apps/api/tests/unit/rating/
+    reason: The golden premiums and the tests that hold the engine to them.
+  - path: apps/api/tests/unit/test_quote_text.py
+    reason: Holds the text a customer reads for a quote to fixed amounts.
+  - path: apps/api/evals/
+    reason: The eval suite judges the assistant's behaviour.
+  - path: "**/pyproject.toml"
+    reason: Configures the tests, the linter and the type checker.
+  - path: apps/api/uv.lock
+    reason: Pins every Python dependency the checks and the price gate run on.
+  - path: apps/api/pip-audit-ignore.txt
+    reason: Lists the security advisories the audit is told to accept.
+  - path: scripts/audit_exceptions.py
+    reason: Decides which accepted advisories reach the audit.
+  - path: apps/api/tests/unit/test_audit_exceptions.py
+    reason: Checks what the accepted advisories rest on.
+  - path: "**/conftest.py"
+    reason: Test setup that can skip or redirect tests.
+  - path: "**/pytest.ini"
+    reason: A test configuration that would override the one in pyproject.toml.
+  - path: "**/.pytest.ini"
+    reason: A test configuration that would override the one in pyproject.toml.
+  - path: "**/pytest.toml"
+    reason: A test configuration that would override the one in pyproject.toml.
+  - path: "**/.pytest.toml"
+    reason: A test configuration that would override the one in pyproject.toml.
+  - path: "**/tox.ini"
+    reason: A test configuration pytest reads when pyproject.toml has none.
+  - path: "**/setup.cfg"
+    reason: A test configuration pytest reads when pyproject.toml has none.
+  - path: "**/sitecustomize.py"
+    reason: Runs at interpreter start, before any check.
+  - path: "**/sitecustomize/**"
+    reason: Runs at interpreter start, before any check (as a package).
+  - path: "**/usercustomize.py"
+    reason: Runs at interpreter start, before any check.
+  - path: "**/usercustomize/**"
+    reason: Runs at interpreter start, before any check (as a package).
+  - path: apps/web/package.json
+    reason: Defines the web lint, type and test commands.
+  - path: apps/web/package-lock.json
+    reason: Pins every web dependency.
+  - path: apps/web/eslint.config.js
+    reason: Configures the web linter.
+  - path: apps/web/vite.config.ts
+    reason: Configures the web build and tests.
+  - path: "apps/web/vitest.config.*"
+    reason: A test configuration that would take over from vite.config.ts.
+  - path: "apps/web/tsconfig*.json"
+    reason: Configures the web type check.
+  - path: scripts/smoke.py
+    reason: The end-to-end smoke test CI runs.
+  - path: scripts/mcp_smoke.py
+    reason: The MCP smoke test CI runs.
+  - path: .github/
+    reason: The workflows that run the checks.
+  - path: .gitmodules
+    reason: Submodule configuration.
+  - path: "**/.gitattributes"
+    reason: Decides the bytes a checkout writes, the run records' included.
+
+  # The agents, the gates and the rules themselves.
+  - path: .claude/
+    reason: The agents, the skill and the local guardrails.
+  - path: factory/
+    reason: The policy, the gates, the hooks and the record tool.
+  - path: CLAUDE.md
+    reason: The rules every agent reads.

@@ -36,8 +36,14 @@ Thumbs.db
 *.log
 .data/
 
-# Local Claude Code session config
-.claude/
+# Claude Code: the shared configuration is tracked; local settings and session files are not
+.claude/*
+!.claude/agents/
+!.claude/skills/
+!.claude/settings.json
+
+# Agent factory scratch files (diffs for the verifier, hook records, the active-run marker)
+factory/.work/
 
 # Eval reports (a reviewed summary of a live run goes to docs/evals/ by hand)
 apps/api/evals/reports/

@@ -1,0 +1,13 @@
+# The same rules as apps/api, applied to the factory's own code.
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC", "RUF", "SIM", "PT", "N"]
+ignore = ["S101"]  # assert is fine in tests and invariants
+
+[lint.isort]
+known-first-party = ["factory", "conftest"]
+
+[lint.per-file-ignores]
+"tests/**" = ["S", "PT011"]

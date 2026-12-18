@@ -1,0 +1,68 @@
+# The part of the agent factory's gates that a pull request cannot edit.
+#
+# `pull_request_target` takes this file, the gate code and the policy from the base
+# branch. Nothing here checks out the pull request or runs anything from it: the changed
+# file names, the commits and the run's spec are read through the GitHub API, as data,
+# by code from the base branch. No text from the pull request (title, branch name, file
+# name) is put into a shell command. No secret is used and no model is called.
+#
+#   factory-approval-reset   when the head commit changes, withdraws an approval label
+#                            that is older than that change
+#   factory-anchor           the scope and risk gates, judged from the base branch
+#
+# The price gate has to run the pull request's code, so it is in factory-gates.yml.
+name: Factory anchor
+# The run is listed for the base branch's commit, not for the pull request's head. Its
+# name gives the pull request's number, the head it judged, and the base branch and
+# base commit it judged it against (the anchor fails if any of them moved since the
+# event), so that the record tool can find it, and not a run for another pull request
+# with the same commit or a run against another base. The record tool matches the whole
+# name. The base branch is one of this repository's own branches, which a pull request
+# targets but cannot name freely, and a branch name holds no spaces; the name is a
+# display name, never a command.
+run-name: factory-anchor ${{ github.event.pull_request.number }} ${{ github.event.pull_request.head.sha }} ${{ github.event.pull_request.base.ref }} ${{ github.event.pull_request.base.sha }}
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+permissions: {}
+
+jobs:
+  factory-approval-reset:
+    # A person approves the commit they reviewed, not what is pushed after it. This is
+    # the only job in the repository whose token can write, and it can write to pull
+    # requests only. The code it runs comes from the base branch.
+    if: github.event.action != 'labeled' && github.event.action != 'unlabeled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out the base branch (never the pull request)
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Withdraw an approval that is older than the head commit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m factory.gates reset-approval
+
+  factory-anchor:
+    needs: factory-approval-reset
+    if: ${{ !cancelled() && needs.factory-approval-reset.result != 'failure' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the base branch (never the pull request)
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Scope and risk gates, read through the API
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m factory.gates anchor

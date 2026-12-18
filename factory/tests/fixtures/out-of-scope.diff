@@ -1,0 +1,49 @@
+diff --git a/docs/rounding-note.md b/docs/rounding-note.md
+new file mode 100644
+index 0000000..1a8abec
+--- /dev/null
++++ b/docs/rounding-note.md
+@@ -0,0 +1,3 @@
++# Rounding
++
++Each premium is rounded once, half-up, to a whole minor unit.
+diff --git a/factory/runs/20261201-0910-add-rounding-note/intent.md b/factory/runs/20261201-0910-add-rounding-note/intent.md
+new file mode 100644
+index 0000000..ce6e8ac
+--- /dev/null
++++ b/factory/runs/20261201-0910-add-rounding-note/intent.md
+@@ -0,0 +1,7 @@
++# Intent of run 20261201-0910-add-rounding-note
++
++A fixture for the gate tests, not a real request.
++
++---
++
++Explain in the docs how premiums are rounded.
+diff --git a/factory/runs/20261201-0910-add-rounding-note/spec.md b/factory/runs/20261201-0910-add-rounding-note/spec.md
+new file mode 100644
+index 0000000..997129c
+--- /dev/null
++++ b/factory/runs/20261201-0910-add-rounding-note/spec.md
+@@ -0,0 +1,14 @@
++---
++run: "20261201-0910-add-rounding-note"
++title: "Add a note on rounding to the docs"
++price_change: false
++allowed_paths:
++  - docs/rounding-note.md
++---
++
++# Spec: Add a note on rounding to the docs
++
++## Behaviour
++
++Add `docs/rounding-note.md` with one paragraph on half-up rounding.
++
+diff --git a/scripts/extra_tool.py b/scripts/extra_tool.py
+new file mode 100644
+index 0000000..8df5a54
+--- /dev/null
++++ b/scripts/extra_tool.py
+@@ -0,0 +1 @@
++"""A file the spec never asked for."""

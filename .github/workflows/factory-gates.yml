@@ -1,0 +1,139 @@
+# The agent factory's own checks. No job here uses a configured secret or calls a model.
+# The gates job reads the pull request's labels with its own read-only token, in one step
+# that runs before anything of the pull request is installed or run.
+#
+#   factory-tests   lint, types and unit tests of the gates, the hooks and the record tool
+#   factory-gates   the three deterministic gates on a pull request's merge commit:
+#                   scope, risk and price difference
+#
+# A `pull_request` workflow runs from the pull request's own copy of this file, so a pull
+# request could edit it. Two things limit what that buys: the gate code and the policy
+# are taken from the base branch, and factory-anchor.yml repeats the scope and risk
+# gates from the base branch's copy of everything, where a pull request cannot reach.
+# The price gate has to run the pull request's code, which is why it lives here.
+#
+# The approval label is read once, in the one step that holds the token, before anything
+# of the pull request is installed or run. Its answer is what the label was at that
+# moment, for that head; a withdrawal after it starts a run of its own, and the anchor
+# reads the label again at its end.
+#
+# Bootstrap: the one pull request that adds the factory finds no gate code and no policy
+# on the base branch. Then both steps below run the pull request's own copy, and the
+# anchor does not run at all (GitHub takes it from the base branch, which has none).
+# That pull request is judged only by itself and by the person who reviews it. Which
+# copy runs is decided by the base tree alone, which a pull request cannot change; the
+# token stays read-only and in the approval step only.
+name: Factory gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: factory-gates-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.9"
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  factory-tests:
+    runs-on: ubuntu-24.04
+    # The suite grew from 755 tests (under four minutes on GitHub's runner, 16 December
+    # 2026) to 1,288 (24 minutes 30 seconds there, at c7e6614 on 18 December 2026), most
+    # of it the end-to-end tests of the record tool, which run Git and the gates in a
+    # copied tree. The limit leaves room for that and for installation and linting. A
+    # job stopped at the limit does not succeed, and a required check counts only when
+    # it succeeded: a timeout stays a failed check. The record tool's 'checks' waits
+    # longer than this limit by default.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The whole history: the committed run records are validated against it.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.3  # no moving major tag is published
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+      - name: Install
+        working-directory: apps/api
+        run: uv sync --frozen
+      - name: Lint, format and types
+        working-directory: apps/api
+        run: |
+          uv run ruff check ../../factory
+          uv run ruff format --check ../../factory
+          uv run mypy --config-file pyproject.toml --exclude 'factory/tests/' ../../factory
+      - name: Tests
+        working-directory: apps/api
+        run: uv run pytest ../../factory/tests -q
+
+  factory-gates:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the merge commit
+        uses: actions/checkout@v7
+        with:
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Add the base commit as a second tree
+        run: git -C head worktree add --detach ../base 'HEAD^1'
+      - name: Approval, read before anything of the pull request runs
+        id: approval
+        env:
+          # Read-only, and for this step only. Nothing of the pull request has been
+          # installed or run yet; the gate code comes from the base branch. The answer
+          # leaves the step as an output, which later steps cannot change.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gates=base
+          if [ ! -f base/factory/gates/run.py ]; then
+            gates=head
+            echo "Bootstrap: the base branch has no gate code yet; using the pull request's copy."
+          fi
+          cd "${gates}"
+          python3 -m factory.gates approval \
+            --base-root "${GITHUB_WORKSPACE}/base" \
+            --head-root "${GITHUB_WORKSPACE}/head"
+      - uses: astral-sh/setup-uv@v10.3.3  # no moving major tag is published
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: head/apps/api/uv.lock
+      - name: Install each side's own locked dependencies
+        run: |
+          (cd base/apps/api && uv sync --frozen)
+          (cd head/apps/api && uv sync --frozen)
+      - name: Scope, risk and price-difference gates
+        env:
+          # No token here: the pull request's engine runs in this step.
+          FACTORY_APPROVAL: ${{ steps.approval.outputs.approval }}
+        run: |
+          # The gate code and the fixed price inputs come from the base branch. Only a pull
+          # request that introduces the factory is judged by its own copy.
+          gates=base
+          if [ ! -f base/factory/gates/run.py ]; then
+            gates=head
+          fi
+          cd "${gates}"
+          python3 -m factory.gates ci \
+            --base-root "${GITHUB_WORKSPACE}/base" \
+            --head-root "${GITHUB_WORKSPACE}/head" \
+            --base-python "${GITHUB_WORKSPACE}/base/apps/api/.venv/bin/python" \
+            --head-python "${GITHUB_WORKSPACE}/head/apps/api/.venv/bin/python"

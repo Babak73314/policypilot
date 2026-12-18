@@ -147,22 +147,18 @@ jobs:
         working-directory: apps/api
         run: |
           uv export --frozen --no-dev --no-emit-project --format requirements-txt > /tmp/requirements.txt
-          # Advisories accepted for now are listed in pip-audit-ignore.txt, each with its
-          # reason and a review date. An entry past its review date fails the job.
-          today=$(date -u +%F)
-          ignored=()
-          while read -r advisory review; do
-            if [[ ! "${review}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
-              echo "::error file=apps/api/pip-audit-ignore.txt::${advisory} has no review date."
-              exit 1
-            fi
-            if [[ "${today}" > "${review}" ]]; then
-              echo "::error file=apps/api/pip-audit-ignore.txt::The exception for ${advisory} was due for review on ${review}."
-              exit 1
-            fi
-            ignored+=(--ignore-vuln "${advisory}")
-          done < <(grep -vE '^[[:space:]]*(#|$)' pip-audit-ignore.txt)
-          uvx pip-audit -r /tmp/requirements.txt --disable-pip --require-hashes "${ignored[@]}"
+          # The audit ignores nothing and writes every finding as JSON; it exits with 1
+          # when it found any, so its status is kept rather than stopping the step.
+          # audit_exceptions.py then decides: a finding passes only when an entry of
+          # pip-audit-ignore.txt names it for that package and locked version, with a
+          # reason and a review date that has not passed. Any other finding, an entry
+          # that accepts nothing, or an output that cannot be read fails the job.
+          status=0
+          uvx pip-audit -r /tmp/requirements.txt --disable-pip --require-hashes \
+            --format json --output /tmp/pip-audit.json || status=$?
+          echo "pip-audit exited with ${status}"
+          python3 ../../scripts/audit_exceptions.py pip-audit-ignore.txt uv.lock \
+            --audit /tmp/pip-audit.json
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}

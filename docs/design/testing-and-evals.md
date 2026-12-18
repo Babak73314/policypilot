@@ -132,6 +132,16 @@ The judge is never the only check for prices or citations; those are always dete
 | `web` | `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build` |
 | `evals` | `make eval` (offline) |
 | `compose-smoke` | Runs the **exact README path**: `python scripts/init_env.py`, `docker compose up -d --build --wait`, then `make smoke` (which includes an n8n event reaching Mailpit), and `docker compose logs` on failure. Docker layer caching (`actions/cache` with buildx) keeps the image's baked embedding model from being downloaded on every run. The `embeddings` quality tests run here, inside the API image. |
-| `security` | gitleaks; `pip-audit` and `npm audit --omit=dev` (fail on high severity). Advisories accepted for now are listed in `apps/api/pip-audit-ignore.txt`, each with its reason and a review date; an entry past its date fails the job |
+| `security` | gitleaks; `pip-audit` and `npm audit --omit=dev` (fail on high severity). `pip-audit` ignores nothing; `scripts/audit_exceptions.py` judges its findings against `apps/api/pip-audit-ignore.txt`, where each accepted advisory has a reason, the package version it was assessed for and a review date. A finding passes only when an entry names it for that package and version; the job fails on any other finding, on an entry that accepts nothing, and on an entry without a reason, with a version no longer locked, past its date or dated more than 92 days ahead |
 
 There is no workflow that deploys.
+
+Two more workflows belong to the agent factory ([`factory/README.md`](../../factory/README.md)).
+Neither uses a configured secret or calls a model; each reads the pull request's labels
+and files with the job's own short-lived token.
+
+| Workflow | Job | Steps |
+|---|---|---|
+| `factory-gates.yml` | `factory-tests` | ruff, mypy and pytest for `factory/` (the gates, the hooks, the record tool, and format checks of the agent and workflow files) |
+| `factory-gates.yml` | `factory-gates` | On a pull request's merge commit: the scope gate, the risk gate and the price-difference gate, which prices a fixed grid of inputs with the engine of the base commit and of the head commit |
+| `factory-anchor.yml` | `factory-approval-reset`, `factory-anchor` | Run by `pull_request_target` from the base branch, with the base branch's gate code: a new head commit withdraws a `human-approved` label that is older than it (and the job fails if an addition made during that removal was removed with it, or if there were too many events to tell), and the scope and risk gates are repeated through the GitHub API without checking out the pull request |
