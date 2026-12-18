@@ -515,6 +515,15 @@ def run_reset(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRes
                 looked is None
                 or approval.unreadable_listing(looked, label)
                 or approval.is_stale(looked, label, pull_request.get("updated_at"))
+                # A readable first listing that the second contradicts (an event gone,
+                # or listed again with another time or label) cannot show the label
+                # fresh either (review 13, finding 6): it is withdrawn, and the
+                # reconciliation after the removal fails on the contradiction.
+                or (
+                    first is not None
+                    and not approval.unreadable_listing(first, label)
+                    and approval.new_additions(first, looked, label) is None
+                )
             ):
                 # Between this last look and the removal a person could still add the
                 # label again, and the removal by name would take that addition too. The

@@ -1380,3 +1380,60 @@ def test_r12_13_the_reset_never_passes_on_a_listing_it_cannot_read(
     out = capsys.readouterr().out
     assert (code, canned.deleted) == (1, [LABEL_PATH]), out
     assert "could not all be read" in out
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "the approval's time changed between the two looks",
+        "the old approval is missing from the second look",
+        "a new approval beside the events of the first look",
+    ],
+)
+def test_r13_6_two_readable_listings_that_disagree_do_not_keep_the_label(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    """Review 13, finding 6: the first listing showed the approval older than the head
+    change, and the look before the removal, read on its own, showed it fresh: under the
+    same id with another time, or under another id with the old event gone. The label
+    stayed and the job passed, without the two listings ever being reconciled. A second
+    look that contradicts a readable first one now withdraws the label and fails."""
+    old_approval = {
+        "id": 11,
+        "event": "labeled",
+        "label": {"name": LABEL},
+        "created_at": "2026-12-16T09:00:00Z",
+    }
+    commit = {"id": 10, "event": "committed", "created_at": "2026-12-16T08:00:00Z"}
+    fresh = "2026-12-16T10:03:00Z"
+    new_approval = {"id": 12, "event": "labeled", "label": {"name": LABEL}, "created_at": fresh}
+    first: list[object] = [commit, old_approval]
+    if case.startswith("the approval's time"):
+        looked: list[object] = [commit, {**old_approval, "created_at": fresh}]
+    elif case.startswith("the old approval is missing"):
+        looked = [commit, new_approval]
+    else:
+        looked = [commit, old_approval, new_approval]
+    removal = {"id": 13, "event": "unlabeled", "label": {"name": LABEL}, "created_at": fresh}
+    on, off = {"labels": [{"name": LABEL}]}, {"labels": []}
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(first, looked, [*looked, removal]),
+        pull=Then(on, on, off),
+    )
+    out = capsys.readouterr().out
+    if case.startswith("a new approval"):
+        assert (code, canned.deleted) == (0, []), out
+        assert "added again after this change; it stays" in out
+    else:
+        assert (code, canned.deleted) == (1, [LABEL_PATH]), out
+        assert "missing from a later one or changed in it" in out
