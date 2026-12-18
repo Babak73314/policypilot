@@ -3,14 +3,16 @@
 A small loop in which coding agents change this repository from a written intent, while
 deterministic checks decide what is acceptable and a person approves anything risky.
 
-> **Status on 18 December 2026: built and reviewed twelve times, not yet run.** The
+> **Status on 18 December 2026: built and reviewed thirteen times, not yet run.** The
 > gates, the local guard, the record tool, the four agents and the skill exist, and
 > their unit tests pass. Independent reviews on 16 December 2026 found 24, then 30,
 > then 5, then 16 problems, on 17 December 2026 17 more in the fixes for the
 > fourth, 16 more in the fixes for the fifth, 18 more in the fixes for the sixth,
 > 18 more in the fixes for the seventh, 16 more in the fixes for the eighth and 16
 > more in the fixes for the ninth, and on 18 December 2026 16 more in the fixes for
-> the tenth and 11 more in the fixes for the eleventh;
+> the tenth and 11 more in the fixes for the eleventh, and a targeted check of the
+> fixes for the twelfth found five of them partly done, two statements inaccurate and
+> four regressions;
 > the reviews and what was changed for each finding are in
 > [review 03](../docs/reviews/03-agent-factory-review.md),
 > [review 04](../docs/reviews/04-agent-factory-fixes-review.md),
@@ -22,14 +24,17 @@ deterministic checks decide what is acceptable and a person approves anything ri
 > [review 09](../docs/reviews/09-agent-factory-remediation-review.md),
 > [review 10](../docs/reviews/10-agent-factory-remediation-review.md),
 > [review 11](../docs/reviews/11-agent-factory-remediation-review.md),
-> [review 12](../docs/reviews/12-agent-factory-remediation-review.md) and
-> [review 13](../docs/reviews/13-agent-factory-remediation-review.md). Report 05
-> and the triages of reviews 06 to 13 are written by the author of the fixes, and
-> the fixes for review 13 have not been reviewed by anyone else yet. The owner made
+> [review 12](../docs/reviews/12-agent-factory-remediation-review.md),
+> [review 13](../docs/reviews/13-agent-factory-remediation-review.md) and
+> [review 14](../docs/reviews/14-agent-factory-remediation-review.md). Report 05
+> and the triages of reviews 06 to 14 are written by the author of the fixes, and
+> the fixes for review 14 have not been reviewed by anyone else yet. The owner made
 > review 13's round the last of this pull request: each of its eleven findings was
 > fixed in code or narrowed here as the owner classified it, so that this file
 > claims what the code does, and what is left is listed under Limits for a later
-> pull request. No factory run has taken place, the hooks have not been exercised in
+> pull request. Review 14 checked those fixes only; what it asked before merging was
+> fixed in code (findings 1, 2, 3, 7 with regression 4, and 8) or reworded here
+> (findings 4 and 9). No factory run has taken place, the hooks have not been exercised in
 > a live Claude Code session, and the base-anchored workflow has never run.
 >
 > **The base-anchored workflow is allowed, and has not run yet.** Since 2 December
@@ -150,24 +155,40 @@ another name that reaches the same file without passing the link (review 12, fin
 14). A Grep or Glob search is judged by the `.env` files its file filter (Grep's
 `glob`, Glob's `pattern`) can select, not by how the filter is spelled: each pattern of
 the filter (apart by blanks or commas, `{a,b}` groups expanded) is matched by its last
-part, ignoring letter case, against the names of the tree's `.env` files under the
-folder searched (against the common `.env` names when that folder is outside the tree),
-and a filter that can select one is denied (review 13, finding 3). A pattern that
+part, both as written and with letter case folded (review 14, finding 3: folded alone,
+`[^V]` became `[^v]`), against the names of the tree's `.env` files under the folder
+searched (against the common `.env` names when that folder is outside the tree), and a
+filter that can select one is denied (review 13, finding 3). Since only the last part is
+compared, a filter whose last part could select a `.env` name is denied even when its
+folder part rules out every `.env` file (`docs/**/*` over the whole tree, when the tree
+has a `.env`); searching from that folder works (review 14, regression 2). A pattern that
 excludes (`!...`) is not judged, nor is Grep's `type`. A search with no filter is
 allowed: it relies on Claude Code's search skipping hidden and git-ignored files, as
 ripgrep does by default, which was not checked in a live session. It denies a check or
-gate run that writes its output to a high-risk path, pytest's `--log-file`, `--debug`
-and `--cov-report TYPE:PATH` and mypy's options in the shortened forms mypy accepts
-included (review 13, finding 1). A factory agent does not touch Git's own files and
-metadata: an Edit, Write or NotebookEdit of a path in the repository's Git directory
+gate run that writes its output to a high-risk path, pytest's `--log-file`, `--debug`,
+`--cov-report TYPE:PATH` and an ini option set by `-o` or `--override-ini`
+(`log_file=PATH`, in either spelling) and mypy's options in the shortened forms mypy
+accepts included (review 13, finding 1; review 14, finding 1). A factory agent does
+not touch Git's own files and metadata: an Edit, Write or NotebookEdit of a path in the
+repository's Git directory
 (`.git` and the directories `git rev-parse --git-dir --git-common-dir` gives, by any
 name that resolves there, `.git/info/attributes` and `.git/config` included) is denied,
 and so is a command that names one there unless it is known only to read. Commands that
 change refs, configuration or index flags (`update-index`, `symbolic-ref`, `worktree`,
-`fetch`, `merge` and the like) are denied; `stash`, `reflog` and `remote` are allowed
-only in their reading forms, `branch` and `tag` only to list, and `config` only to read;
-a `checkout` counts as restoring files only with at least one path after `--` and no
-option that creates, detaches or moves a branch (review 13, finding 2). Like every rule
+`fetch`, `merge` and the like) are denied; `stash` and `reflog` are allowed only in
+their reading forms, and `remote` only to list or with `show` or `get-url` (a `-v`
+before another subcommand does not make it read). `branch` and `tag` are allowed only
+to list: every option must be one that lists or changes how a listing looks, and either
+one puts the command in its listing mode (`--list`, `--contains`, `--merged`,
+`--points-at` and the like; for a tag also `-n` and `-v`) or no name is given, so `git
+branch --no-color example`, which creates a branch, is denied; a combined short option
+of `git branch` (`-avv`) is read letter by letter. `config` is allowed only to read:
+with `--get`, `--list` or the like, or with one key and no value; `-z`, `--show-scope`
+and the other display options do not make it read (review 14, finding 2). A `checkout`
+counts as restoring files only with at least one path after `--` and no option that
+creates, detaches or moves a branch (review 13, finding 2). A listing written in a form
+these rules do not read (an option they do not know, a combined short option of `git
+tag`) is denied, though it only lists. Like every rule
 for shell commands, these read the command text: a command that reaches Git's files by a
 name the guard does not see (a variable, a script) is not recognised, and Claude Code's
 own treatment of `.git` was not tested. The verifier is given the diff Git renders with
@@ -239,10 +260,13 @@ outside Claude Code is not.
   complete, and when the agent is started again. Each build and verify stage names the
   hook records of its agents whose last stop reported no model (`models_unreported`),
   counting the agents found after the stage ended (late, between stages or still open)
-  too; while any builder or verifier of the run is in such a list, or a stage has no
-  list (a record written before the field existed), independence is recorded as "not
-  established", never as "different", so one agent's report does not stand for another
-  that reported none (review 13, finding 4). A known conflict still holds up a merge.
+  too. A model known on both sides gives "conflict" and holds up a merge, whatever else
+  was reported. Otherwise, while any builder or verifier of the run is in such a list,
+  or a stage has no list (a record written before the field existed), independence is
+  recorded as "not established", never as "different", so one agent's report does not
+  stand for another that reported none (review 13, finding 4). Revalidating a decision
+  that a record written before the field existed saved as "different" therefore fails
+  (review 14, regression 3).
   A model that a resumed builder reports after its stage ended is added to that stage
   the next time the run is opened, and at closing, where it can withdraw an acceptance
   that a conflicting verifier carried. No merge stands while a builder or verifier of
@@ -368,17 +392,22 @@ outside Claude Code is not.
   are left, and neither leaves a trace that a poll was asked for: a `checks` that can
   neither write the note nor take the record lock, and one that takes the record lock
   but cannot replace the record (a run folder it cannot write, a full disk; review 12,
-  finding 7). No command changes a record without the lock. Polls are noted in the
-  order they are asked for, but written into the record in the order they take its
-  lock: of two ordinary polls that overlap, the one asked for first can write its
-  result after the later one finished. The record's latest poll is then not the one the
-  note names, and `begin approve` and `record-decision` refuse until another `checks`
-  records a poll: the later, usable result is lost, never taken over by the earlier one
-  (review 13, finding 9). No poll writes to a run that has closed. The commands that
-  open the run through its marker (`begin`, `end`, `check-spec`, `commit`, `gates`,
-  `record-verify`, `publish`, `checks`, `record-decision`, `escalate`) refuse a marker
-  whose round is not the record's round; closing (`finish`, `abort`) does not compare
-  the marker's round: it goes by the record's decisions and state.
+  finding 7). No command changes a record without the lock. Request order is the order
+  the notes are written under the poll lock, not the order the commands were started:
+  two `checks` can overlap before that point (each first reads without a lock, as
+  above), so the one started first may write the last note. Results are written into
+  the record in the order the commands take its lock, so the record's latest poll may
+  not be the one the note names; `begin approve` and `record-decision` then refuse
+  until another `checks` records a poll. A usable result can be lost that way; it is
+  never taken over by another poll (review 13, finding 9; review 14, finding 9). If the
+  latest result and the note disagree, run `checks` again. No poll writes to a run that
+  has closed. The commands that open the run through its marker (`begin`, `end`,
+  `check-spec`, `commit`, `gates`, `record-verify`, `publish`, `checks`,
+  `record-decision`, `escalate`) first complete a return that the record holds and the
+  marker does not (an interrupted return: the marker moves to the next round), then
+  refuse a marker whose round is still not the record's round; closing (`finish`,
+  `abort`) does not compare the marker's round: it goes by the recorded decision and the
+  run's state.
 - A required workflow is resolved once per poll to one run and attempt of this pull
   request's branch into its base, with the event its file runs on
   (`pull_request_target` for the anchor, `pull_request` otherwise), and its jobs are
@@ -387,9 +416,11 @@ outside Claude Code is not.
   name Git accepts (not `HEAD` or `@`, no `..`, no `@{`, no control character, and the
   rest of `git check-ref-format`'s rules), wherever a run, an association or the
   anchor's run name gives one. A listing of jobs must hold jobs only, each with a name
-  and a status and, once completed, a conclusion GitHub's API defines for a job, before
-  any is counted or matched to a required check; otherwise the workflow is unresolved
-  (review 13, finding 7). Before
+  and a status, both text that is not blank, and, once completed, a conclusion, as text,
+  that GitHub's API defines for a job, before any is counted or matched to a required
+  check; otherwise the workflow is unresolved and the poll does not finish (review 13,
+  finding 7; review 14, finding 7 and regression 4: a conclusion that was a list or an
+  object made `checks` raise). Before
   any entry of a listing is passed over as another pull request's or another branch's,
   the listing must not give one run id or one run number twice; an association that
   names this pull request at another head commit than its run, and a job that names
@@ -472,8 +503,9 @@ or ends after it ended, the run does not end before it was created, and the
 publication is made and confirmed, in that order, within the run; a round has at most
 one verdict; and each poll carries result objects, and either results or an error (never
 both, and an error never passes), so the accepted poll is a judged one; a judged poll,
-whole or compact, names its poll id, head commit and base commit (review 13, finding 8),
-and a refused poll's are checked where it gives them. Only a poll that a later poll of
+whole or compact, names its poll id, head commit and base commit, each as text and not
+null (review 13 and review 14, finding 8), and a refused poll's are checked where it
+gives them. Only a poll that a later poll of
 its round superseded keeps, in place of its results, exactly their count and digest.
 Every time is a date and time that exist; every gate result, verdict, poll and decision
 (and a withdrawal) is dated within the run; a publication gives its time. A close run
@@ -532,7 +564,10 @@ secret of an unknown shape.
   the tree or outside it, that a link named `.env` outside the tree points to, read by
   a name that does not pass that link. A search is judged by its file filter only: a
   search with no filter, or one by Grep's `type`, relies on Claude Code's search
-  skipping hidden and git-ignored files, untested in a live session. Its rules for Git's
+  skipping hidden and git-ignored files, untested in a live session. A filter is judged
+  by its last part, so one whose last part could select a `.env` name is denied even
+  when its folder part rules out every `.env` file; the guard's matching was compared
+  with ripgrep's in tests, not with Claude Code's own search. Its rules for Git's
   own files read the path or command text the tool is given (see Local guardrails).
 - The stage hook and the record tool take one lock for the hook records, so what a
   hook process wrote is not lost to another. A builder or verifier started or resumed
@@ -633,9 +668,11 @@ secret of an unknown shape.
     that contradict each other was tested with canned answers only (findings 3, 4 and
     13); whether GitHub ever sends such answers is not known.
 - Left for a later pull request (review 13), each stated where the guarantee is:
-  - Two ordinary polls that overlap can be written in the other order; approval is
-    refused until another poll, and the later result is lost (finding 9). Closing does
-    not compare the marker's round with the record's.
+  - Two `checks` that overlap can note their requests and write their results in
+    either order; the one that wrote the last note is the one that counts, a mismatch
+    refuses approval until another poll, and a usable result can be lost (finding 9;
+    review 14, finding 9). Closing does not compare the marker's round with the
+    record's.
   - An earlier judged poll is not checked against the policy, and may name an empty
     list of required checks (finding 8): the record does not keep the policy it was
     judged under.
@@ -644,7 +681,16 @@ secret of an unknown shape.
   - The rules for Git's own files and metadata are rules on the path and command text
     the tool is given, like the guard's other command rules (finding 2).
   - A record written before `models_unreported` existed gives "not established" for
-    independence, whatever its agents reported (finding 4).
+    independence unless a model is known on both sides, which gives "conflict"; so
+    revalidating such a record's decision saved as "different" fails (finding 4;
+    review 14, regression 3). No such record is in this repository (`factory/runs/`
+    holds only `.gitkeep`), and no migration is made.
+- Left for a later pull request (review 14):
+  - The guard denies some listings and searches that change nothing: a Git listing
+    written in a form its rules do not read (an option they do not know, a combined
+    short option of `git tag`), and a search filter whose last part could select a
+    `.env` name though its folder part rules out every `.env` file (regression 2).
+    Each has a form that passes (separate options, a search from the folder itself).
 
 ## Before merging a pull request (the owner)
 
