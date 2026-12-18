@@ -123,7 +123,7 @@ _GIT_METADATA = {
 _GIT_READ_FORMS = {
     "stash": ("list", "show"),
     "reflog": ("show", "list", "exists"),
-    "remote": ("-v", "--verbose", "show", "get-url"),
+    "remote": ("show", "get-url"),
 }
 # Options of `git branch` and `git tag` that list rather than create.
 _GIT_LISTING = (
@@ -132,10 +132,17 @@ _GIT_LISTING = (
     "--points-at", "--format", "--sort", "--color", "--no-color", "--column",
     "--no-column", "-n",
 )  # fmt: skip
-_GIT_CONFIG_READS = (
-    "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l",
-    "--show-origin", "--show-scope", "--name-only", "--null", "-z",
-)  # fmt: skip
+# Of those, the options that put the command in its listing mode, in which every other
+# word is a pattern or a commit, never a new name; the others only change how a listing
+# looks, and a name after them still creates a branch or a tag (review 14, finding 2).
+_GIT_LIST_MODE = ("-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged",
+                  "--points-at")  # fmt: skip
+# Listing options whose value may follow as the next word.
+_GIT_LISTING_VALUES = ("--sort", "--format")
+# Options that make `git config` read. Those that only change how a value is shown
+# (`-z`, `--show-scope` and the like) do not (review 14, finding 2: `git config -z
+# example.key value` set a value).
+_GIT_CONFIG_READS = ("--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l")
 _GIT_CONFIG_WRITES = (
     "--add", "--unset", "--unset-all", "--replace-all", "--rename-section",
     "--remove-section", "-e", "--edit",
@@ -1030,16 +1037,15 @@ def metadata_rule(sub: str, rest: list[str]) -> str | None:
         return reason
     if sub in _GIT_READ_FORMS:
         # A bare `git stash` saves and clears the changes; a bare reflog or remote lists.
-        first = rest[0] if rest else None
+        # `git remote -v` only makes the listing verbose: the word after it still decides
+        # (review 14, finding 2: `git remote -v add review-fixture ../dummy` added one).
+        words = [arg for arg in rest if arg not in ("-v", "--verbose")] if sub == "remote" else rest
+        first = words[0] if words else None
         if first is None:
             return reason if sub == "stash" else None
         return None if first in _GIT_READ_FORMS[sub] else reason
     if sub in ("branch", "tag"):
-        listing = any(arg.split("=", 1)[0] in _GIT_LISTING for arg in rest)
-        unknown = [
-            arg for arg in rest if arg.startswith("-") and arg.split("=", 1)[0] not in _GIT_LISTING
-        ]
-        return reason if unknown or (positional and not listing) else None
+        return None if lists_only(sub, rest) else reason
     if sub == "config":
         if any(arg.split("=", 1)[0] in _GIT_CONFIG_WRITES for arg in rest):
             return reason
@@ -1049,6 +1055,39 @@ def metadata_rule(sub: str, rest: list[str]) -> str | None:
             return None
         return None if len(positional) == 1 else reason
     return None
+
+
+def lists_only(sub: str, rest: list[str]) -> bool:
+    """Whether `git branch` or `git tag` only lists (review 14, finding 2: `git branch
+    --no-color example` created a branch). Every option must list or change how a
+    listing looks, and either one puts the command in its listing mode (`--list`,
+    `--contains` and the like; for a tag also `-n` with its count, and `-v`, which
+    verifies) or no name is given. A combined short option of `git branch` (`-avv`) is
+    read letter by letter, and the value of `--sort` or `--format` may be the next word."""
+    words: list[str] = []
+    for arg in rest:
+        if sub == "branch" and re.fullmatch(r"-[alrv]{2,}", arg):
+            words += ["-" + letter for letter in arg[1:]]
+        else:
+            words.append(arg)
+    list_mode, named, index = False, False, 0
+    while index < len(words):
+        arg = words[index]
+        index += 1
+        if arg == "--":
+            named = named or index < len(words)
+            break
+        if not arg.startswith("-"):
+            named = True
+            continue
+        option = arg.split("=", 1)[0]
+        if option in _GIT_LIST_MODE or (sub == "tag" and re.fullmatch(r"-n\d*|-v", arg)):
+            list_mode = True
+        elif option not in _GIT_LISTING:
+            return False
+        if option in _GIT_LISTING_VALUES and "=" not in arg:
+            index += 1
+    return list_mode or not named
 
 
 def git_subcommand(arguments: list[str]) -> tuple[str, list[str]]:

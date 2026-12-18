@@ -1417,3 +1417,82 @@ def test_r14_1_the_long_override_option_is_an_output_target(
 def test_r14_1_an_override_that_writes_elsewhere_is_allowed(project: Path, command: str) -> None:
     start_run(project)
     assert bash(project, command, agent="builder") is None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git branch --no-color example",
+        "git branch -v example",
+        "git branch -vv example",
+        "git branch --sort refname example",
+        "git branch --sort=refname example",
+        "git branch --format '%(refname)' example",
+        "git branch --column example",
+        "git tag --no-color example",
+        "git tag --sort=refname example",
+        "git tag --column example",
+        "git remote -v add review-fixture ../dummy",
+        "git remote --verbose add review-fixture ../dummy",
+        "git remote -v set-url origin ../dummy",
+        "git remote -v remove origin",
+        "git config -z example.key value",
+        "git config --null example.key value",
+        "git config --show-scope example.key value",
+    ],
+)
+def test_r14_2_a_display_option_does_not_make_a_command_read_only(
+    project: Path, command: str
+) -> None:
+    """Review 14, finding 2: the guard took any listing or display option as proof that
+    `git branch`, `git tag`, `git remote` or `git config` only read; `git branch
+    --no-color example` created a branch and `git remote -v add review-fixture ../dummy`
+    added a remote. What the command does is decided by its operation and its operands
+    together."""
+    start_run(project)
+    reason = bash(project, command, agent="builder")
+    assert reason is not None, command
+    assert "metadata" in reason, reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git branch -avv",
+        "git branch -a -vv",
+        "git branch -vv",
+        "git branch -rv",
+        "git branch --no-color",
+        "git branch --sort=-committerdate",
+        "git branch --sort refname",
+        "git branch --format '%(refname:short)'",
+        "git branch --list 'side*'",
+        "git branch -l 'side*'",
+        "git branch --contains HEAD",
+        "git branch --merged HEAD 'side*'",
+        "git branch --points-at HEAD",
+        "git tag -n3",
+        "git tag -n",
+        "git tag --list 'v*'",
+        "git tag -n3 'v*'",
+        "git tag --contains HEAD",
+        "git tag --sort=-creatordate",
+        "git tag -v v1",
+        "git remote",
+        "git remote -v",
+        "git remote show origin",
+        "git remote -v show origin",
+        "git remote get-url origin",
+        "git config --get example.key",
+        "git config --show-origin --get example.key",
+        "git config -z --list",
+        "git config --show-scope --list",
+        "git config -z example.key",
+        "git config example.key",
+    ],
+)
+def test_r14_2_listing_and_reading_stay_allowed(project: Path, command: str) -> None:
+    """The controls, among them review 14's regression 1: `git branch -avv`, a combined
+    short option, was refused although it only lists."""
+    start_run(project)
+    assert bash(project, command, agent="builder") is None, command
