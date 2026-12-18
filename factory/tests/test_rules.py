@@ -954,11 +954,13 @@ def test_merge_blockers_reads_the_last_entry_of_the_round() -> None:
 
 
 def with_models(data: dict[str, object], models: dict[tuple[str, int], object]) -> None:
-    """Give the stages of the record the models their hooks reported."""
+    """Give the stages of the record the models their hooks reported, every agent of the
+    stage having reported (`models_unreported` empty, as `end` writes it then)."""
     for entry in rules.dicts(data, "stages"):
         key = (str(entry.get("stage")), entry.get("round"))
         if key in models:
             entry["models_reported"] = models[key]  # type: ignore[index]
+            entry["models_unreported"] = []
 
 
 def two_rounds() -> dict[str, object]:
@@ -1593,6 +1595,9 @@ def _stage_of(data: dict[str, object], name: str) -> dict[str, object]:
 def _models(data: dict[str, object], build: object, verify: object) -> None:
     _stage_of(data, "build")["models_reported"] = build
     _stage_of(data, "verify")["models_reported"] = verify
+    # Every agent of both stages reported, as `end` writes it then.
+    _stage_of(data, "build")["models_unreported"] = []
+    _stage_of(data, "verify")["models_unreported"] = []
     # What the decision would have recorded for the models as the reader takes them.
     rules.dicts(data, "decisions")[-1]["model_independence"] = rules.model_independence(data, 1)[0]
 
@@ -1782,3 +1787,67 @@ def test_r12_9_two_rounds_a_republication_and_one_second_are_in_order() -> None:
     for key in ("gates", "verify", "checks", "decisions"):
         _dated(same, key, second)
     assert validate_run(_rebind(same), REQUIRED) == []
+
+
+# ------------------------------------- review 13, finding 4: one report does not stand for all
+
+
+@pytest.mark.parametrize(
+    ("unreported", "expected"),
+    [
+        pytest.param({("build", 1): ["a" * 32]}, "not established", id="a builder reported none"),
+        pytest.param({("verify", 2): ["b" * 32]}, "not established", id="a verifier reported none"),
+        pytest.param({("build", 2): None}, "not established", id="a stage without the list"),
+        pytest.param({}, "different", id="every agent reported"),
+    ],
+)
+def test_r13_4_an_agent_without_a_model_leaves_independence_not_established(
+    unreported: dict[tuple[str, int], object], expected: str
+) -> None:
+    """Review 13, finding 4: a stage counted as reported when one of its agents named a
+    model and another named none. A stage names the agents that reported none; while it
+    names one, or a stage lacks the list (a record from before it), independence is
+    not established. A known shared model is a conflict all the same."""
+    data = two_rounds()
+    with_models(
+        data,
+        {
+            ("build", 1): ["model-a"],
+            ("build", 2): ["model-b"],
+            ("verify", 1): ["model-d"],
+            ("verify", 2): ["model-c"],
+        },
+    )
+    for entry in rules.dicts(data, "stages"):
+        key = (str(entry.get("stage")), entry.get("round"))
+        if key in unreported:
+            if unreported[key] is None:
+                del entry["models_unreported"]
+            else:
+                entry["models_unreported"] = unreported[key]
+    assert rules.model_independence(data, 2) == (expected, [])
+    with_models(data, {("verify", 2): ["model-a"]})
+    for entry in rules.dicts(data, "stages"):
+        if (entry.get("stage"), entry.get("round")) == ("verify", 2):
+            entry["models_unreported"] = ["c" * 32]
+    assert rules.model_independence(data, 2) == ("conflict", ["model-a"])
+
+
+@pytest.mark.parametrize(
+    ("stage_name", "value"),
+    [
+        pytest.param("build", "a" * 32, id="not a list"),
+        pytest.param("build", ["not a hook record"], id="not a hook record name"),
+        pytest.param("verify", ["a" * 32, "a" * 32], id="a name twice"),
+        pytest.param("approve", [], id="on an approve stage"),
+    ],
+)
+def test_r13_4_the_list_of_agents_without_a_model_is_checked(
+    stage_name: str, value: object
+) -> None:
+    data = accepted()
+    _models(data, ["model-a"], ["model-b"])
+    assert validate_run(_rebind(data), REQUIRED) == []
+    _stage_of(data, stage_name)["models_unreported"] = value
+    problems = validate_run(_rebind(data), REQUIRED)
+    assert any("'models_unreported' is not a list of hook records" in p for p in problems), problems

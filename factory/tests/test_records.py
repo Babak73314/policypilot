@@ -6891,3 +6891,79 @@ def test_r13_5_a_verifier_open_in_round_one_closes_when_it_stops_in_round_two(
     assert (second["agents_running"], second["agents_open"]) == (0, [])
     assert "model-c" in first["models_reported"]  # type: ignore[operator]
     assert "model-c" in second["models_reported"]  # type: ignore[operator]
+
+
+def _stop_without_transcript(factory: Factory, role: str, agent_id: str) -> None:
+    factory.hook("SubagentStop", role, agent_id, last_assistant_message="done")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "two builders, one without a model",
+        "two verifiers, one without a model",
+        "a verifier between stages without a model",
+        "a builder without a model beside one on the verifier's model",
+        "every agent reported",
+    ],
+)
+def test_r13_4_a_missing_model_report_is_not_hidden_by_another(factory: Factory, case: str) -> None:
+    """Review 13, finding 4: two builders worked in one build, one reported its model
+    and one reported none; the build listed the one model, and independence was recorded
+    as 'different'. A stage now names the agents that reported no model, and while one
+    did, independence is 'not established'. A known shared model still blocks."""
+    factory.models = {"builder": "model-a", "verifier": "model-b", "approver": "model-z"}
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    first = factory.agent_starts("builder")
+    if case.startswith("two builders") or "beside one" in case:
+        second = factory.agent_starts("builder")
+    factory.work()
+    if "beside one" in case:
+        factory.models["builder"] = "model-b"
+    factory.agent_stops("builder", first)
+    factory.models["builder"] = "model-a"
+    if case.startswith("two builders") or "beside one" in case:
+        _stop_without_transcript(factory, "builder", second)
+    factory.tool("end", "build")
+    factory.tool("gates")
+    if case.startswith("two verifiers"):
+        factory.tool("begin", "verify")
+        one, two = factory.agent_starts("verifier"), factory.agent_starts("verifier")
+        factory.agent_stops("verifier", one, PASS)
+        _stop_without_transcript(factory, "verifier", two)
+        factory.tool("end", "verify")
+        factory.tool("record-verify", stdin=PASS)
+        factory.tool("commit", "gates and verification")
+    else:
+        factory.verify()
+    if case.startswith("a verifier between stages"):
+        factory.hook("SubagentStart", "verifier", "late")
+        _stop_without_transcript(factory, "verifier", "late")
+    factory.publish()
+    out = factory.decide()
+    data = factory.record()
+    build, verify = (_stage_of_round(factory, name, 1) for name in ("build", "verify"))
+    independence = data["decisions"][-1]["model_independence"]  # type: ignore[index]
+    # What the decision recorded comes first, then the stage field that explains it.
+    if case == "every agent reported":
+        assert independence == "different"
+        assert "decision recorded: merge" in out, out
+        assert (build["models_unreported"], verify["models_unreported"]) == ([], [])
+    elif "beside one" in case:
+        assert independence == "conflict"
+        assert "decision recorded: merge" not in out, out
+        assert len(build["models_unreported"]) == 1  # type: ignore[arg-type]
+    else:
+        assert independence == "not established"
+        unreported = build if case.startswith("two builders") else verify
+        assert len(unreported["models_unreported"]) == 1, unreported  # type: ignore[arg-type]
+    if "decision recorded: merge" in out:
+        assert "closed: accepted" in factory.tool("finish")
+    else:
+        assert "closed: escalated" in factory.tool("finish")
+    data = factory.record()
+    assert data["decisions"][-1]["model_independence"] == independence  # type: ignore[index]
+    assert validate_run(data) == []
+    assert "well-formed" in factory.tool("validate")

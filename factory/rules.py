@@ -229,7 +229,9 @@ def checks_blockers(checks: object, required: Sequence[str]) -> list[str]:
 
 def _models(data: object, stage: str, rounds: set[object]) -> tuple[set[str], bool]:
     """The models the stages `stage` of these rounds reported, and whether every such
-    stage reported at least one (otherwise what was used is not fully known)."""
+    stage reported at least one and names no agent that reported none (otherwise what
+    was used is not fully known). A stage without the list of agents that reported
+    none, as one recorded before it existed, is not taken as complete."""
     found: set[str] = set()
     known = True
     matching = [
@@ -243,7 +245,7 @@ def _models(data: object, stage: str, rounds: set[object]) -> tuple[set[str], bo
             [m for m in reported if isinstance(m, str) and m] if isinstance(reported, list) else []
         )
         found.update(names)
-        known = known and bool(names)
+        known = known and bool(names) and entry.get("models_unreported") == []
     return found, known and bool(matching)
 
 
@@ -254,7 +256,8 @@ def model_independence(data: object, round_number: object) -> tuple[str, list[st
 
     `conflict` when a model is on both sides; `different` when every builder and every
     verifier reported its models and none is shared; `not established` when one
-    reported none. Missing evidence is never taken for independence.
+    reported none, even beside another agent of its stage that did. Missing evidence is
+    never taken for independence.
     """
     rounds = {
         entry.get("round")
@@ -815,6 +818,17 @@ def _stage_problems(stages: list[object]) -> list[str]:
         ):
             problems.append(
                 f"{where}: 'agents_open' is not a list of hook records within the running count"
+            )
+        missing = stage.get("models_unreported")
+        if missing is not None and not (
+            stage.get("stage") in ("build", "verify")
+            and isinstance(missing, list)
+            and all(isinstance(name, str) and HOOK_FILE.fullmatch(name) for name in missing)
+            and len(set(missing)) == len(missing)
+        ):
+            problems.append(
+                f"{where}: 'models_unreported' is not a list of hook records of a build or "
+                "verify stage"
             )
         # The models are names the transcripts gave, and a model that arrived late is
         # one of the models the stage reports: independence is judged on the reported.

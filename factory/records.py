@@ -926,6 +926,27 @@ def models_of(entries_: Sequence[dict[str, object]]) -> set[str]:
     }
 
 
+def reports_model(entry: dict[str, object]) -> bool:
+    """Whether the agent's last stop reported the model it ran on. A start drops what
+    the stop before reported, so an agent that runs, or that stopped without a readable
+    transcript, has not reported the model of its latest run."""
+    names = field(entry.get("usage"), "models")
+    return isinstance(names, list) and any(isinstance(m, str) and m for m in names)
+
+
+def unreported(took_part: Sequence[dict[str, object]], earlier: object) -> list[str]:
+    """The hook records (by file name) of a stage's agents whose model is not known:
+    those whose last stop reported none, and those an earlier look found so that no
+    record now shows a model for. A record that went missing does not make the models
+    of its stage known (review 13, finding 4)."""
+    now = {str(e.get("_file")) for e in took_part if not reports_model(e)}
+    known = {str(e.get("_file")) for e in took_part if reports_model(e)}
+    before = (
+        {name for name in earlier if isinstance(name, str)} if isinstance(earlier, list) else set()
+    )
+    return sorted(now | (before - known))
+
+
 def late_models(run: str, data: dict[str, object]) -> bool:
     """Add to each ended stage the models its agents reported after it ended: an agent
     started again inside the stage can stop after the stage was recorded. Independence
@@ -958,12 +979,14 @@ def late_models(run: str, data: dict[str, object]) -> bool:
             # An agent this stage found running stays one of its agents after its record
             # names a later stage: its stop there closes it here too, and its models
             # count here (review 13, finding 5).
-            open_before = stage.get("agents_open")
-            named = (
-                {n for n in open_before if isinstance(n, str)}
-                if isinstance(open_before, list)
-                else set()
-            )
+            # The same for an agent whose model this stage did not know.
+            named = {
+                n
+                for listed in (stage.get("agents_open"), stage.get("models_unreported"))
+                if isinstance(listed, list)
+                for n in listed
+                if isinstance(n, str)
+            }
             took_part += [e for e in agents if e.get("_file") in named and e not in took_part]
         # A hook record that cannot be read may be an agent of any stage that still
         # runs: it counts as one. An agent found running before stays open until its
@@ -976,6 +999,13 @@ def late_models(run: str, data: dict[str, object]) -> bool:
                 stage["agents_running"] = running
                 stage["agents_open"] = still
                 changed = True
+            # A stage recorded before this field existed keeps none: nothing it lacks is
+            # taken for every agent having reported.
+            if isinstance(stage.get("models_unreported"), list):
+                missing = unreported(took_part, stage["models_unreported"])
+                if missing != stage["models_unreported"]:
+                    stage["models_unreported"] = missing
+                    changed = True
         reported = stage.get("models_reported")
         known = {m for m in reported if isinstance(m, str)} if isinstance(reported, list) else set()
         if late := sorted(models_of(took_part) - known):
@@ -1633,6 +1663,9 @@ def cmd_end(args: argparse.Namespace) -> None:
         still = open_agents(took_part, None)
         stage["agents_open"] = still
         stage["agents_running"] = len(set(still) | unreadable)
+        # The agents whose model is not known: one agent's report does not stand for
+        # another's (review 13, finding 4).
+        stage["models_unreported"] = unreported(took_part, None)
     timed = [
         entry
         for entry in involved
