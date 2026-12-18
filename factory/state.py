@@ -173,7 +173,7 @@ def poll_lock() -> contextlib.AbstractContextManager[None]:
     return _locked(POLL_LOCK)
 
 
-def request_poll(poll: str) -> None:
+def request_poll(poll: str, fallbacks: int | None = None) -> None:
     """Note a new poll of the checks, before the policy, the stop file or the marker of
     the active run is read: whatever stops the command after this, no earlier poll
     stands in for this one. The note names the run the marker names, or none when the
@@ -184,10 +184,19 @@ def request_poll(poll: str) -> None:
     it is an ordinary file with one name; never through a link), so that it no longer
     names an earlier poll. If neither works, this raises, and the caller records the
     request in the run's record instead. Leftovers of an interrupted note are removed
-    afterwards; while one remains, no poll counts."""
+    afterwards; while one remains, no poll counts.
+
+    `fallbacks` is how many requests the run's record says could not note themselves,
+    counted before this note is written: a poll counts only while the record still
+    holds that many (`records.poll_problem`)."""
     active = active_run()
     run = active.get("run") if active else None
-    text = json.dumps({"poll": poll, "run": run if isinstance(run, str) else None}) + "\n"
+    text = (
+        json.dumps(
+            {"poll": poll, "run": run if isinstance(run, str) else None, "fallbacks": fallbacks}
+        )
+        + "\n"
+    )
     with poll_lock():
         try:
             POLL_REQUESTED.unlink(missing_ok=True)

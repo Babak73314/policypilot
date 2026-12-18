@@ -1447,6 +1447,14 @@ def poll_problem(run: str, data: dict[str, object], round_number: object) -> str
             "for again, or the note of that request is missing or could not be read); run "
             "'checks' until a poll is recorded"
         )
+    # A request whose note could not be written left its mark in the record instead;
+    # one written after this poll was noted means a later request, whatever the note
+    # still says.
+    if asked.get("fallbacks") != fallbacks_in(data):
+        return (
+            "the checks were asked for again after the poll recorded last, and the note "
+            "of that request could not be written; run 'checks' until a poll is recorded"
+        )
     return None
 
 
@@ -2551,6 +2559,43 @@ def fallback_record_folders() -> list[Path]:
     return [state.ROOT / name for name in sorted(names)]
 
 
+FALLBACK_ERROR = "being read (the note of this request could not be written)"
+
+
+def fallbacks_in(data: object) -> int | None:
+    """How many entries a record holds that `note_poll_in_record` wrote: the requests
+    whose note could not be written. None when the record cannot say."""
+    checks = field(data, "checks") if isinstance(data, dict) else None
+    if checks is None and isinstance(data, dict):
+        return 0
+    if not isinstance(checks, list):
+        return None
+    return sum(1 for entry in checks if field(entry, "error") == FALLBACK_ERROR)
+
+
+def fallbacks_now() -> int | None:
+    """`fallbacks_in` for the record of the run the marker names, read before a new poll
+    is noted (the note keeps the count): an entry added after it shows that a later
+    request could not note itself. None when the run or its record cannot be read.
+
+    Read without the record lock, before anything can refuse the command: the record is
+    only counted here, never written, and every write replaces it as a whole, so the
+    count is of one version of it."""
+    with contextlib.suppress(Exception):
+        active = state.active_run()
+        run = active.get("run") if active else None
+        if not isinstance(run, str) or not RUN_ID.fullmatch(run):
+            return None
+        working = load_policy(state.ROOT)
+        folder = working.records if working is not None else DEFAULT_RECORDS
+        path = state.ROOT / folder / run / RUN_FILE
+        if path.is_symlink() or not path.is_file():
+            return None
+        data, unreadable = parse_record(path.read_bytes())
+        return None if unreadable else fallbacks_in(data)
+    return None
+
+
 def note_poll_in_record(poll: str) -> None:
     """The record says that the checks are being read, written when the note of this
     poll could be neither removed nor written over, and before the stop file, the
@@ -2611,7 +2656,7 @@ def _note_poll_in(path: Path, poll: str) -> None:
             "at": state.now(),
             "poll": poll,
             "passed": False,
-            "error": "being read (the note of this request could not be written)",
+            "error": FALLBACK_ERROR,
         }
     )
     text = json.dumps(data, indent=2) + "\n"
@@ -2631,7 +2676,7 @@ def request_this_poll() -> tuple[str, OSError | None]:
     request."""
     poll = secrets.token_hex(8)
     try:
-        state.request_poll(poll)
+        state.request_poll(poll, fallbacks_now())
     except OSError as error:
         note_poll_in_record(poll)
         return poll, error

@@ -6420,3 +6420,38 @@ def test_r12_5_text_added_right_after_the_tool_wrote_is_not_taken_as_its_own(
     written = factory.tree / "factory/.work" / factory.run / f"{name}.written"
     recorded = [entry["file_sha256"] for entry in factory.record()[key]]  # type: ignore[union-attr,index]
     assert hashlib.sha256(written.read_bytes()).hexdigest() in recorded
+
+
+def test_r12_6_a_request_that_could_only_mark_the_record_outranks_an_earlier_note(
+    factory: Factory,
+) -> None:
+    """Review 12, finding 6: request A noted its poll and paused before the record lock;
+    request B could neither remove nor write over the note, marked the record instead
+    and was refused (the stop file); A then went on and recorded a green poll after B's
+    mark. The note still named A, and a merge stood on it. The note now keeps how many
+    such marks the record held when it was written, and a mark added since stops the
+    decision."""
+    factory.up_to_the_decision()
+    reading, go = factory.tmp / "a-noted", factory.tmp / "a-goes-on"
+    first = _paused_tool(factory, "state.request_poll", reading, go, "checks", "--wait", "0")
+    assert _wait_for(reading, first)
+    note = note_of_the_poll(factory)
+    noted = note.read_text()
+    note_cannot_be_removed(factory, nor_written=True)
+    (factory.tree / "factory/STOP").write_text("")
+    factory.tool("checks", "--wait", "0", expect=3)
+    (factory.tree / "factory/STOP").unlink()
+    note_trouble_over(factory)
+    assert note.read_text() == noted
+    assert factory.record()["checks"][-1]["error"].startswith("being read (the note")  # type: ignore[index]
+    go.write_text("go")
+    assert first.wait(timeout=120) == 0
+    assert first.stdout is not None
+    assert "checks: all green" in first.stdout.read()
+    assert json.loads(note.read_text())["poll"] == factory.record()["checks"][-1]["poll"]  # type: ignore[index]
+    out = factory.tool("begin", "approve", expect=1)
+    assert "asked for again" in out, out
+    assert factory.record()["decisions"] == []
+    # The control: a poll asked for after the mark counts.
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
+    assert "decision recorded: merge" in factory.decide()
