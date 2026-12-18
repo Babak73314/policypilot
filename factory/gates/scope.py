@@ -6,7 +6,10 @@ folder. It then checks that
 - the run has a well-formed `spec.md`;
 - every changed file is inside the spec's `allowed_paths` or inside the run folder;
 - the spec was committed once, before any file outside the run folder, and not edited
-  afterwards, so the builder cannot widen its own contract.
+  afterwards, so the builder cannot widen its own contract;
+- no commit of the change touched a file outside the allowed paths, or one the risk
+  gate would flag, that the change as a whole no longer shows: a change made and undone
+  by a later commit is still in the history that is pushed.
 
 A change without a run folder (a pull request opened by hand) is not judged by this
 gate; the risk and price gates still judge it.
@@ -19,6 +22,7 @@ from collections.abc import Callable, Sequence
 from factory.gates import patterns
 from factory.gates.model import Change, GateResult, History
 from factory.gates.policy import Policy
+from factory.gates.risk import high_risk_changes
 from factory.gates.spec import RUN_ID, SPEC_FILE, Spec, SpecError, parse_spec
 
 GATE = "scope"
@@ -51,6 +55,48 @@ def history_problems(history: History, spec_path: str, run_prefix: str) -> list[
                 f"commit {commit.sha[:12]} changes files outside the run folder before the "
                 "spec was committed on its own"
             )
+    return problems
+
+
+def changed_back_problems(
+    history: History,
+    changes: Sequence[Change],
+    base_runs: frozenset[str],
+    policy: Policy,
+    run_prefix: str,
+    allowed_paths: Sequence[str],
+) -> list[str]:
+    """What a commit of the run changed that the change as a whole no longer shows,
+    because a later commit changed it back (review 13, finding 1). Each commit is pushed
+    with the rest, so such a change is judged as the change as a whole would be: one the
+    risk gate would flag, or one outside the spec's allowed paths, fails. A path the
+    change as a whole still shows is judged there."""
+    if history.problem is not None:
+        return []  # history_problems reports it
+    shown = {change.path for change in changes}
+    problems: list[str] = []
+    for commit in history.commits:
+        for change in commit.changes:
+            if change.path in shown:
+                continue
+            flagged = high_risk_changes([change], base_runs, policy)
+            outside = not change.path.startswith(run_prefix) and not any(
+                patterns.matches(allowed, change.path) for allowed in allowed_paths
+            )
+            if flagged:
+                problem = (
+                    f"commit {commit.sha[:12]} changed the high-risk path {change.path} "
+                    f"({flagged[0][1]}), and a later commit changed it back"
+                )
+            elif outside:
+                problem = (
+                    f"commit {commit.sha[:12]} changed {change.path}, outside the spec's "
+                    "allowed paths, and a later commit changed it back"
+                )
+            else:
+                continue
+            if problem not in problems:
+                problems.append(problem)
     return problems
 
 
@@ -102,7 +148,9 @@ def scope_gate(
         }
     )
     problems = [f"outside the spec's allowed paths: {path}" for path in outside]
-    problems += history_problems(history(), spec_path, prefix)
+    past = history()
+    problems += history_problems(past, spec_path, prefix)
+    problems += changed_back_problems(past, changes, base_runs, policy, prefix, spec.allowed_paths)
     if problems:
         summary = "The change does not stay inside its spec."
         return GateResult(GATE, "fail", summary, tuple(problems), data), spec

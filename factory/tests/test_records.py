@@ -6967,3 +6967,79 @@ def test_r13_4_a_missing_model_report_is_not_hidden_by_another(factory: Factory,
     assert data["decisions"][-1]["model_independence"] == independence  # type: ignore[index]
     assert validate_run(data) == []
     assert "well-formed" in factory.tool("validate")
+
+
+# ------------------------------------------------- review 13: changes made and undone
+
+
+def _made_and_undone(factory: Factory, path: str) -> str:
+    """What review 13 did with pytest's log file: a check empties a file, the builder
+    commits it and then reverts that commit. Returns the commit in between."""
+    write(factory.tree, path, "")
+    git(factory.tree, "add", "--", path)
+    git(factory.tree, "commit", "--quiet", "-m", "a check's log")
+    between = git(factory.tree, "rev-parse", "HEAD")
+    git(factory.tree, "revert", "--quiet", "--no-edit", "HEAD")
+    return between
+
+
+@pytest.mark.parametrize(
+    ("path", "says"),
+    [
+        ("factory/README.md", "changed the high-risk path factory/README.md"),
+        ("notes/outside.md", "changed notes/outside.md, outside the spec's allowed paths"),
+    ],
+)
+def test_r13_1_a_change_made_and_undone_in_the_build_is_not_published(
+    factory: Factory, path: str, says: str
+) -> None:
+    """Review 13, finding 1: the builder emptied factory/README.md through pytest's log
+    file, committed it, reverted the commit and finished in scope. Scope, risk and price
+    passed on the change as a whole, the run was accepted, and origin held the commit
+    with the emptied file."""
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    between = _made_and_undone(factory, path)
+    factory.work("docs/test_note.md", "A test note.\n")
+    factory.agent_stops("builder", agent)
+    factory.tool("end", "build")
+    assert git(factory.tree, "diff", "--name-only", f"{between}~1", "HEAD", "--", path) == ""
+    out = factory.tool("gates")
+    assert "[FAIL] scope" in out, out
+    assert says in out, out
+    # Even past the gates, with the verifier's verdict, nothing leaves the machine.
+    factory.verify()
+    factory.github()
+    out = factory.tool("publish", expect=1)
+    assert "nothing is published" in out, out
+    assert says in out, out
+    assert origin_head(factory) is None
+    assert not origin_holds(factory, between)
+    factory.tool("escalate", "stage-failed")
+    assert "closed: escalated" in factory.tool("finish")
+    assert origin_head(factory) is None
+    assert not origin_holds(factory, between)
+
+
+def test_r13_1_a_file_of_the_spec_made_and_undone_is_part_of_the_work(factory: Factory) -> None:
+    """The control: a draft inside the spec's paths, added and removed again, with the
+    ordinary record commits around it, is accepted and pushed."""
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.work("docs/draft.md", "A draft.\n")
+    git(factory.tree, "rm", "--quiet", "--", "docs/draft.md")
+    git(factory.tree, "commit", "--quiet", "-m", "drop the draft")
+    factory.work()
+    factory.agent_stops("builder", agent)
+    factory.tool("end", "build")
+    factory.tool("gates")
+    factory.verify()
+    factory.publish()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    assert origin_head(factory) == git(factory.tree, "rev-parse", "HEAD")
+    assert validate_run(factory.record()) == []

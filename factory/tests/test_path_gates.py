@@ -546,3 +546,66 @@ def test_run_records_are_append_only() -> None:
         assert result.status == "fail", change
         assert result.data["level"] == "high"
     assert risk([INTENT, SPEC], base_runs={old}).status == "pass"
+
+
+# ------------------------------- review 13, finding 1: changes made and undone in the history
+
+
+@pytest.mark.parametrize(
+    ("changed", "detail"),
+    [
+        pytest.param(
+            Change("factory/README.md", "modified"),
+            "commit 000000000000 changed the high-risk path factory/README.md",
+            id="a protected file changed and changed back",
+        ),
+        pytest.param(
+            Change("notes/outside.md", "added"),
+            "commit 000000000000 changed notes/outside.md, outside the spec's allowed paths",
+            id="a file outside the spec added and removed",
+        ),
+        pytest.param(
+            Change("docs/link", "added", "symlink"),
+            "commit 000000000000 changed the high-risk path docs/link",
+            id="a link added and removed",
+        ),
+    ],
+)
+def test_r13_1_a_change_undone_by_a_later_commit_still_counts(changed: Change, detail: str) -> None:
+    """Review 13, finding 1: a builder emptied `factory/README.md` through a check's log
+    option, committed it, reverted it and committed in-scope work. Scope judged only the
+    change as a whole, so the run was accepted and the intermediate commit published.
+    Every commit of the run is now judged too."""
+    work = [Change("docs/note.md", "added")]
+    undone = Change(changed.path, "removed" if changed.op == "added" else "modified", changed.kind)
+    history = History(
+        (
+            Commit("1" * 40, (INTENT, SPEC)),
+            Commit("0" * 40, (changed,)),
+            Commit("2" * 40, (undone,)),
+            Commit("3" * 40, tuple(work)),
+        )
+    )
+    result = scope([INTENT, SPEC, *work], spec_text(RUN, ["docs/"]), history)
+    assert result.status == "fail"
+    assert any(item.startswith(detail) for item in result.details), result.details
+
+
+def test_r13_1_an_allowed_file_changed_back_is_part_of_the_work() -> None:
+    """The control: a file inside the allowed paths may change and change back, and the
+    run's own record files change from commit to commit."""
+    work = [Change("docs/note.md", "added")]
+    draft = Change("docs/draft.md", "added")
+    added = Change(f"factory/runs/{RUN}/run.json", "added")
+    record = Change(f"factory/runs/{RUN}/run.json", "modified")
+    history = history_of(
+        [INTENT, SPEC, added], [draft], [Change("docs/draft.md", "removed")], work, [record]
+    )
+    result = scope([INTENT, SPEC, added, *work], spec_text(RUN, ["docs/"]), history)
+    assert result.status == "pass", result.details
+
+
+def test_r13_1_a_change_without_a_run_is_not_judged_by_its_history() -> None:
+    """Ordinary pull requests: no run folder, no scope, and no history check."""
+    history = history_of([Change("factory/README.md", "modified")], [Change("docs/x.md", "added")])
+    assert scope([Change("docs/x.md", "added")], None, history).status == "skipped"

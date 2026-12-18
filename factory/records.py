@@ -51,7 +51,8 @@ from typing import NoReturn, TypeGuard
 from factory import public, state
 from factory.gates import patterns
 from factory.gates.policy import POLICY_PATH, Policy, PolicyError, load_policy, parse_policy
-from factory.gates.sources import git_environment
+from factory.gates.scope import changed_back_problems
+from factory.gates.sources import GitSource, SourceError, git_environment
 from factory.gates.spec import RUN_ID, SPEC_FILE, SpecError, parse_spec
 from factory.rules import (
     AGENT_OF,
@@ -1307,8 +1308,10 @@ def publication_problems(
 ) -> list[str]:
     """Why `commit` (HEAD unless another is named) may not leave this machine as the
     run's verified work: the contract changed, the work differs from what the verifier
-    read, or a commit after the gates touched more than the three record files (even if
-    undone). The caller pushes the commit it named here, and no other."""
+    read, a commit after the gates touched more than the three record files (even if
+    undone), or a commit of the run changed a high-risk file or one outside the spec and
+    a later commit changed it back. The caller pushes the commit it named here, and no
+    other."""
     problems = contract_problems(rules, run, data, commit)
     rounds = [entry.get("round") for entry in dicts(data, "verify")]
     round_number = rounds[-1] if rounds else None
@@ -1320,7 +1323,35 @@ def publication_problems(
         problems.append("the work or its spec differs from what the verifier read")
     if touched := unreviewed_since(rules, run, gated, commit):
         problems.append("commits after the gates changed: " + ", ".join(touched[:10]))
+    problems += changed_back(rules, run, data, commit)
     return problems
+
+
+def changed_back(rules: Policy, run: str, data: dict[str, object], commit: str) -> list[str]:
+    """The scope gate's check of the run's history, from its base to `commit`: every
+    commit is pushed with the work, so a high-risk file or one outside the spec that a
+    commit changed and a later one changed back is refused here too, before anything
+    leaves this machine (review 13, finding 1)."""
+    allowed, base = field(data.get("spec"), "allowed_paths"), data.get("base_commit")
+    if not (isinstance(allowed, list) and all(isinstance(a, str) for a in allowed)):
+        return ["the run records no allowed paths, so its commits cannot be checked"]
+    if not isinstance(base, str):
+        return ["the run records no base commit, so its commits cannot be checked"]
+    try:
+        source = GitSource(state.ROOT, base, commit)
+        history = source.history()
+        if history.problem is not None:
+            return [f"the run's commits cannot be checked: {history.problem}"]
+        return changed_back_problems(
+            history,
+            source.changes(),
+            source.base_runs(rules.records),
+            rules,
+            f"{rules.records}{run}/",
+            allowed,
+        )
+    except SourceError as error:
+        return [f"the run's commits cannot be read ({error})"]
 
 
 class RemoteUnreadableError(RuntimeError):
