@@ -7164,3 +7164,60 @@ def test_r13_8_validate_refuses_an_earlier_poll_without_its_evidence(factory: Fa
     record.write_text(good)
     assert "well-formed" in factory.tool("validate")
     assert missed == []
+
+
+# ------------------------------- review 14, finding 7: a job's status and conclusion are text
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "a job whose status is blanks",
+        "a completed job with a list as its conclusion",
+        "a completed job with an object as its conclusion",
+        "a valid job that was skipped",
+        "a valid job still queued",
+    ],
+)
+def test_r14_7_a_job_s_status_and_conclusion_are_read_as_text(factory: Factory, extra: str) -> None:
+    """Review 14, finding 7 and regression 4: an extra job whose status was three blanks
+    counted as having a status, and the poll finished green; an extra completed job
+    whose conclusion was a JSON array or object made 'checks' raise, leaving the entry
+    that said the checks were being read. Such a job now leaves the run unresolved and
+    the poll unfinished, without an error; a skipped or queued job does not."""
+    factory.up_to_the_decision()
+    green_run, green_jobs = ci_run(300, dict.fromkeys(CI_JOBS, "success"))
+    jobs = green_jobs["jobs"]
+    assert isinstance(jobs, list)
+    job: dict[str, object] = {
+        "id": 300 * 100 + 99,
+        "run_id": 300,
+        "run_attempt": 1,
+        "name": "an-extra-job",
+        "status": "completed",
+        "conclusion": "success",
+    }
+    if extra == "a job whose status is blanks":
+        job.update(status="   ", conclusion=None)
+    elif extra.endswith("a list as its conclusion"):
+        job["conclusion"] = ["success"]
+    elif extra.endswith("an object as its conclusion"):
+        job["conclusion"] = {"value": "success"}
+    elif extra.endswith("skipped"):
+        job["conclusion"] = "skipped"
+    elif extra.endswith("queued"):
+        job.update(status="queued", conclusion=None)
+    jobs.append(job)
+    green_jobs["total_count"] = len(jobs)
+    store_update(
+        factory, **{runs_key("ci.yml"): {"workflow_runs": [green_run]}, jobs_key(300): green_jobs}
+    )
+    if extra.startswith("a valid job"):
+        factory.tool("checks", "--wait", "0")
+        last = factory.record()["checks"][-1]  # type: ignore[index]
+        assert (last["finished"], last["passed"]) == (True, True), last
+        assert "decision recorded: merge" in factory.decide()
+        assert "closed: accepted" in factory.tool("finish")
+        assert validate_run(factory.record()) == []
+    else:
+        unresolved_poll(factory)

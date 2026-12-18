@@ -2463,12 +2463,15 @@ def attempt_jobs(
 
 
 def _readable_job(item: dict[str, object]) -> bool:
-    """Whether a listed job has a name and a status, and a completed one a conclusion
-    the API defines for a job."""
+    """Whether a listed job has a name and a status, each text that is not blank, and a
+    completed one a conclusion, as text, that the API defines for a job (review 14,
+    finding 7: a status of blanks counted, and a conclusion that was a list or an object
+    raised)."""
     name, status = item.get("name"), item.get("status")
-    if not (isinstance(name, str) and name.strip() and isinstance(status, str) and status):
+    if not (isinstance(name, str) and name.strip() and isinstance(status, str) and status.strip()):
         return False
-    return status != "completed" or item.get("conclusion") in CONCLUSIONS
+    conclusion = item.get("conclusion")
+    return status != "completed" or (isinstance(conclusion, str) and conclusion in CONCLUSIONS)
 
 
 def jobs_state(jobs: list[dict[str, object]]) -> list[list[str]]:
