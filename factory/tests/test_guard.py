@@ -1331,3 +1331,51 @@ def test_r13_3_a_search_outside_the_tree_is_judged_by_any_env_name(
     for glob in ("*", ".en[v]", "**/.env.loca?"):
         assert call(project, "Grep", {"pattern": "x", "glob": glob, "path": str(outside)})
     assert call(project, "Grep", {"pattern": "x", "glob": "*.py", "path": str(outside)}) is None
+
+
+# ------------------------------------------ review 13, finding 1: a check's log file
+
+
+@pytest.mark.parametrize(
+    ("command", "cwd"),
+    [
+        ("pytest -q -p no:cacheprovider --log-file=factory/README.md docs/test_note.py", ""),
+        ("pytest -q --log-file factory/README.md docs", ""),
+        ("uv run pytest --debug=../../factory/README.md", "apps/api"),
+        ("uv run pytest --debug ../../factory/README.md tests", "apps/api"),
+        ("uv run pytest --cov=src --cov-report=xml:../../factory/README.md", "apps/api"),
+        ("uv run pytest --cov=src --cov-report html:../../.claude/x", "apps/api"),
+        ("uv run pytest -o log_file=../../factory/README.md", "apps/api"),
+        ("uv run mypy --junit-x=../../factory/README.md src", "apps/api"),
+        ("uv run mypy --cache-d ../../factory/x src", "apps/api"),
+        ("pytest -q --debug", "factory"),
+    ],
+)
+def test_r13_1_a_check_does_not_write_its_log_to_a_high_risk_path(
+    project: Path, command: str, cwd: str
+) -> None:
+    """Review 13, finding 1: `pytest --log-file=factory/README.md` passed the guard and
+    emptied the protected file. Pytest's log, debug and coverage report files, and
+    mypy's report options in the shortened forms mypy accepts, are output targets too;
+    `--debug` alone writes `pytestdebug.log` in the working directory."""
+    start_run(project)
+    reason = bash(project, command, agent="builder", cwd=cwd)
+    assert reason is not None, command
+    assert "high-risk path" in reason, reason
+
+
+@pytest.mark.parametrize(
+    ("command", "cwd"),
+    [
+        ("pytest -q -p no:cacheprovider docs/test_note.py", ""),
+        ("pytest -q --log-file=/tmp/factory-test.log docs", ""),
+        ("pytest -q --log-file-level=INFO docs", ""),
+        ("uv run pytest --cov=src --cov-report=term-missing", "apps/api"),
+        ("uv run pytest --debug=/tmp/debug.log", "apps/api"),
+        ("pytest -q --debug docs", ""),
+        ("uv run mypy src", "apps/api"),
+    ],
+)
+def test_r13_1_ordinary_check_runs_are_allowed(project: Path, command: str, cwd: str) -> None:
+    start_run(project)
+    assert bash(project, command, agent="builder", cwd=cwd) is None, command

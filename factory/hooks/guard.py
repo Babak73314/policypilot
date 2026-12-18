@@ -84,7 +84,10 @@ _GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--
 _GH_VALUE_OPTIONS = {"-R", "--repo", "--hostname"}
 # Options with which a program that otherwise only reads or checks writes a file.
 _OUTPUT_OPTIONS = {
-    "pytest": ("--junitxml", "--junit-xml", "--report-log", "--resultlog", "--basetemp", "-o"),
+    "pytest": (
+        "--junitxml", "--junit-xml", "--report-log", "--resultlog", "--basetemp", "-o",
+        "--log-file", "--debug", "--cov-report",
+    ),
     "mypy": (
         "--junit-xml", "--cache-dir", "--html-report", "--txt-report", "--xml-report",
         "--linecount-report", "--linecoverage-report", "--lineprecision-report",
@@ -93,6 +96,10 @@ _OUTPUT_OPTIONS = {
     "ruff": ("--output-file", "-o", "--cache-dir"),
     "factory.gates": ("--json",),
 }  # fmt: skip
+# Programs that take a long option shortened to any unambiguous start (`--junit-x`).
+_SHORTENED_OPTIONS = {"mypy"}
+# Output options whose value is optional, and the file written without one.
+_DEFAULT_OUTPUT = {"--debug": "pytestdebug.log"}
 # The record tool, however it is started.
 _RECORD_TOOL_MODULES = ("factory.bin.run_record", "factory.records", "factory.bin")
 # Git commands that rewrite or move the history a factory agent is building on.
@@ -933,19 +940,43 @@ def is_record_tool(name: str, cwd: Path) -> bool:
 
 
 def output_targets(name: str, arguments: list[str]) -> list[str]:
-    """The files a check or a gate run is told to write to (`--junitxml=x`, `-o x`)."""
+    """The files a check or a gate run is told to write to (`--junitxml=x`, `-o x`,
+    `--log-file x`, `--cov-report=xml:x`, mypy's `--junit-x=x`). An option whose value
+    is optional writes its default file when none follows (`pytest --debug`)."""
     options = _OUTPUT_OPTIONS.get(name, ())
-    targets: list[str] = []
+    targets: list[tuple[str, str]] = []
     for position, argument in enumerate(arguments):
+        given, equals, value = argument.partition("=")
         for option in options:
-            if argument == option and position + 1 < len(arguments):
-                targets.append(arguments[position + 1])
-            elif argument.startswith(option + "="):
-                targets.append(argument.partition("=")[2])
+            shortened = (
+                name in _SHORTENED_OPTIONS
+                and given.startswith("--")
+                and len(given) > 3
+                and option.startswith(given)
+            )
+            if given == option or shortened:
+                if equals:
+                    targets.append((option, value))
+                elif position + 1 < len(arguments) and (
+                    option not in _DEFAULT_OUTPUT or not arguments[position + 1].startswith("-")
+                ):
+                    targets.append((option, arguments[position + 1]))
+                elif option in _DEFAULT_OUTPUT:
+                    targets.append((option, _DEFAULT_OUTPUT[option]))
             elif len(option) == 2 and argument.startswith(option) and len(argument) > 2:
-                targets.append(argument[2:])
-    # `pytest -o cache_dir=x` sets an option; its value is the file.
-    return [target.partition("=")[2] if "=" in target else target for target in targets]
+                targets.append((option, argument[2:]))
+    # `pytest -o cache_dir=x` sets an option, and `--cov-report=xml:x` names a report
+    # type: the file is the part after `=` or after `:`.
+    found: list[str] = []
+    for option, target in targets:
+        if option == "-o" and "=" in target:
+            target = target.partition("=")[2]
+        elif option == "--cov-report":
+            if ":" not in target:
+                continue
+            target = target.partition(":")[2]
+        found.append(target)
+    return found
 
 
 def history_rule(arguments: list[str]) -> str | None:
