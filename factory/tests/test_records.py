@@ -7221,3 +7221,51 @@ def test_r14_7_a_job_s_status_and_conclusion_are_read_as_text(factory: Factory, 
         assert validate_run(factory.record()) == []
     else:
         unresolved_poll(factory)
+
+
+# ----------------------------- review 14, finding 8: null identities of an earlier poll
+
+
+def test_r14_8_validate_refuses_an_earlier_poll_naming_null(factory: Factory) -> None:
+    """Review 14, finding 8: in a genuine accepted record, an earlier judged poll, whole
+    or compact, whose id, head commit or base commit was an explicit null passed
+    'validate'. It now exits 1 with the problem; the same earlier poll with its
+    identities, and the genuine record, still validate."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record = factory.folder / "run.json"
+    good = record.read_text()
+    missed = []
+    for compact in (False, True):
+        for key in ("", "poll", "head_commit", "base_commit"):
+            data = json.loads(good)
+            checks = data["checks"]
+            earlier = json.loads(json.dumps(checks[-1]))
+            earlier["poll"] = "00000000000000ac"
+            if compact:
+                results = earlier.pop("results")
+                earlier["superseded_results"] = {
+                    "count": len(results),
+                    "sha256": hashlib.sha256(json.dumps(results).encode()).hexdigest(),
+                }
+            if key:
+                earlier[key] = None
+            checks.insert(len(checks) - 1, earlier)
+            record.write_text(json.dumps(rebound(data)))
+            done = subprocess.run(
+                [sys.executable, str(factory.tree / "factory/bin/run_record.py"), "validate"],
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=factory.tree,
+                env=factory.env,
+            )
+            out = done.stdout + done.stderr
+            # The control (no key made null): the earlier poll as the tool writes it.
+            expected = (1, True) if key else (0, False)
+            if (done.returncode, "a judged poll" in out) != expected:
+                missed.append((compact, key, done.returncode, out))
+    record.write_text(good)
+    assert "well-formed" in factory.tool("validate")
+    assert missed == []

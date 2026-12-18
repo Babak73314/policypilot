@@ -674,11 +674,12 @@ def _poll_problems(index: int, entry: dict[str, object], newest: bool = False) -
     judged = results is not None or isinstance(superseded, dict)
     if judged and error is None:
         # The record tool writes these with every poll it judges, kept whole or compact
-        # (review 13, finding 8): a judged poll without them names no evidence.
-        if "poll" not in entry:
+        # (review 13, finding 8): a judged poll without them, or with null in their place
+        # (review 14, finding 8), names no evidence.
+        if entry.get("poll") is None:
             problems.append(f"{where}: a judged poll has no id the record tool gives")
         for key, what in (("head_commit", "head commit"), ("base_commit", "base commit")):
-            if key not in entry:
+            if entry.get(key) is None:
                 problems.append(f"{where}: a judged poll names no {what}")
         problems += _judged_poll_problems(where, entry, results, superseded, newest)
     if judged == (error is not None):

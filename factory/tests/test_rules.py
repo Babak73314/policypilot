@@ -1920,3 +1920,54 @@ def test_r13_8_an_earlier_poll_as_the_tool_writes_it_still_validates() -> None:
         data = accepted()
         _earlier_poll(data, compact=compact)
         assert validate_run(_rebind(data), REQUIRED) == []
+
+
+# ------------------------- review 14, finding 8: an identity written as null is no identity
+
+
+@pytest.mark.parametrize("compact", [False, True], ids=["whole", "compact"])
+@pytest.mark.parametrize(
+    ("nulls", "problem"),
+    [
+        pytest.param(("poll",), "a judged poll has no id the record tool gives", id="poll"),
+        pytest.param(("head_commit",), "a judged poll names no head commit", id="head"),
+        pytest.param(("base_commit",), "a judged poll names no base commit", id="base"),
+        pytest.param(
+            ("poll", "head_commit", "base_commit"),
+            "a judged poll has no id the record tool gives",
+            id="all three",
+        ),
+    ],
+)
+def test_r14_8_an_earlier_judged_poll_does_not_name_its_evidence_as_null(
+    compact: bool, nulls: tuple[str, ...], problem: str
+) -> None:
+    """Review 14, finding 8: an earlier judged poll, whole or compact, whose id, head
+    commit or base commit was an explicit JSON null passed validation; the value checks
+    skipped null and the presence checks looked only at the keys. Each must now be the
+    text the record tool writes."""
+    data = accepted()
+    _earlier_poll(data, compact=compact)
+    earlier = rules.dicts(data, "checks")[0]
+    earlier.update(dict.fromkeys(nulls))
+    found = validate_run(_rebind(data), REQUIRED)
+    assert any(f"checks[0]: {problem}" in item for item in found), found
+
+
+def test_r14_8_a_refused_poll_still_names_no_evidence() -> None:
+    """The controls: refused polls as the record tool writes them, one without a poll id
+    (a publication repeated) and one being read, before the poll the merge rests on, and
+    an earlier judged poll with its identities, whole and compact."""
+    data = accepted()
+    checks = data["checks"]
+    assert isinstance(checks, list)
+    at = "2026-12-01T09:21:00Z"
+    checks[:0] = [
+        {"round": 1, "at": at, "passed": False, "error": "published again"},
+        {"round": 1, "at": at, "poll": "00000000000000ab", "passed": False, "error": "being read"},
+    ]
+    assert validate_run(_rebind(data), REQUIRED) == []
+    for compact in (False, True):
+        data = accepted()
+        _earlier_poll(data, compact=compact)
+        assert validate_run(_rebind(data), REQUIRED) == []
