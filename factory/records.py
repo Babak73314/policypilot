@@ -2223,11 +2223,13 @@ def newest_run(runs: list[dict[str, object]]) -> dict[str, object] | None:
 
 
 def run_state(run: dict[str, object] | None) -> tuple[object, ...] | None:
-    """What of a selected run must read the same twice in one poll."""
+    """What of a selected run must read the same twice in one poll, the commit it ran
+    at included."""
     if run is None:
         return None
     return tuple(
-        run.get(key) for key in ("id", "run_number", "run_attempt", "status", "conclusion")
+        run.get(key)
+        for key in ("id", "run_number", "run_attempt", "head_sha", "status", "conclusion")
     )
 
 
@@ -2277,7 +2279,12 @@ def resolve_workflow(
     }
     if run_id is None or attempt is None:
         return {**identity, "ambiguous": "the run has no id or attempt", "jobs": []}
-    jobs, problem = attempt_jobs(slug, run_id, attempt, newest.get("head_sha"))
+    run_head = newest.get("head_sha")
+    if not isinstance(run_head, str) or not COMMIT_ID.fullmatch(run_head):
+        # Its jobs are held to the commit it gives; a run that gives none holds them
+        # to nothing.
+        return {**identity, "ambiguous": "the run does not say which commit it ran at", "jobs": []}
+    jobs, problem = attempt_jobs(slug, run_id, attempt, run_head)
     if problem:
         return {**identity, "ambiguous": problem, "jobs": []}
     return {**identity, "jobs": jobs, "jobs_state": jobs_state(jobs)}

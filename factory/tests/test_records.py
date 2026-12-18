@@ -6331,3 +6331,50 @@ def test_r12_3_a_reserved_branch_name_or_a_non_job_leaves_the_workflow_unresolve
             **{runs_key("ci.yml"): {"workflow_runs": [green_run]}, jobs_key(300): green_jobs},
         )
     unresolved_poll(factory)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["its commit changes between the two reads", "it gives no commit, nor do its jobs"],
+)
+def test_r12_4_the_anchor_runs_commit_is_part_of_what_must_read_the_same(
+    factory: Factory, case: str
+) -> None:
+    """Review 12, finding 4: the selected anchor run gave one commit in the first
+    listing and another in the second, its jobs naming the first; or it gave no commit
+    and neither did its jobs. Each made a green poll, a merge and a published record."""
+    factory.up_to_the_decision()
+    anchor = "factory-anchor.yml"
+    jobs = run_jobs(400, 1, [("factory-anchor", "success")])
+    if case.startswith("its commit changes"):
+        listed = jobs["jobs"]
+        assert isinstance(listed, list)
+        for job in listed:
+            job["head_sha"] = "b" * 40
+        first = listed_run(anchor, run_id=400, run_number=5)
+        second = listed_run(anchor, run_id=400, run_number=5, head_sha="c" * 40)
+        runs: object = {"__sequence__": [{"workflow_runs": [first]}, {"workflow_runs": [second]}]}
+    else:
+        runs = {"workflow_runs": [listed_run(anchor, run_id=400, run_number=5, head_sha=None)]}
+    store_update(factory, **{runs_key(anchor): runs, jobs_key(400): jobs})
+    unresolved_poll(factory)
+
+
+def test_r12_4_an_anchor_run_that_reads_the_same_twice_is_green(factory: Factory) -> None:
+    """The control: the same run, its commit given alike in both reads and by its jobs."""
+    factory.up_to_the_decision()
+    anchor = "factory-anchor.yml"
+    jobs = run_jobs(400, 1, [("factory-anchor", "success")])
+    listed = jobs["jobs"]
+    assert isinstance(listed, list)
+    for job in listed:
+        job["head_sha"] = "b" * 40
+    first = listed_run(anchor, run_id=400, run_number=5)
+    store_update(
+        factory,
+        **{
+            runs_key(anchor): {"__sequence__": [{"workflow_runs": [first]}] * 2},
+            jobs_key(400): jobs,
+        },
+    )
+    assert "checks: all green" in factory.tool("checks", "--wait", "0")
