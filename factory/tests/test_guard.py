@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -1496,3 +1497,52 @@ def test_r14_2_listing_and_reading_stay_allowed(project: Path, command: str) -> 
     short option, was refused although it only lists."""
     start_run(project)
     assert bash(project, command, agent="builder") is None, command
+
+
+@pytest.mark.parametrize("glob", ["**/.en[^V]", ".en[^V]", "**/.[^E]nv", "**/.en[!V]"])
+def test_r14_3_a_negated_class_is_matched_in_the_filter_s_own_case(
+    project: Path, glob: str
+) -> None:
+    """Review 14, finding 3: the guard folded the filter to lower case before matching,
+    so `**/.en[^V]` became `.en[^v]`, which excludes the `.env` it was tested against,
+    while ripgrep, matching case-sensitively, selected `.env`. The filter is now tried
+    as written as well as with its case folded. The marker is synthetic."""
+    (project / ".env").write_text("EXAMPLE_ONLY=marker\n")
+    search = {"pattern": "EXAMPLE_ONLY", "glob": glob, "path": str(project)}
+    assert call(project, "Grep", {**search, "output_mode": "content"}, agent="verifier")
+    assert call(project, "Glob", {"pattern": glob, "path": str(project)}) is not None
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")
+def test_r14_3_ripgrep_selects_what_the_guard_refuses(project: Path) -> None:
+    """The selection itself, with ripgrep on a synthetic ignored `.env`: the filter
+    `**/.en[^V]` returns the marker, and the guard refuses that search; `**/*.md`
+    does not return it, and the guard allows that search."""
+    (project / ".env").write_text("EXAMPLE_ONLY=marker\n")
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/note.md").write_text("EXAMPLE_ONLY in a note\n")
+    with (project / ".gitignore").open("a") as ignore:
+        ignore.write("\n.env\n")
+    for glob, selects in (("**/.en[^V]", True), ("**/*.md", False)):
+        found = subprocess.run(
+            ["rg", "--no-config", "-l", "--glob", glob, "EXAMPLE_ONLY", str(project)],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.split()
+        assert (str(project / ".env") in found) is selects, (glob, found)
+        search = {"pattern": "EXAMPLE_ONLY", "glob": glob, "path": str(project)}
+        refused = call(project, "Grep", search, agent="verifier") is not None
+        assert refused is selects, glob
+
+
+@pytest.mark.parametrize("glob", ["**/.en[^v]", "*.[^e]nv", "**/.en[^V].example"])
+def test_r14_3_a_filter_that_excludes_the_name_in_both_cases_is_allowed(
+    project: Path, glob: str
+) -> None:
+    """The controls: a class that excludes the letter in the name's own case selects
+    no `.env`, and the example file is not protected."""
+    (project / ".env").write_text("EXAMPLE_ONLY=marker\n")
+    (project / ".env.example").write_text("EXAMPLE_ONLY=\n")
+    search = {"pattern": "EXAMPLE_ONLY", "glob": glob, "path": str(project)}
+    assert call(project, "Grep", search, agent="verifier") is None, glob

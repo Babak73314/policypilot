@@ -641,16 +641,17 @@ def selects_env_file(value: str, searched: str) -> bool:
     """Whether a search filter (Grep's `glob`, Glob's `pattern`) can select a protected
     .env file of the folder searched, whatever its spelling (review 13, finding 3: the
     filter `**/.en[v]` named no .env file and selected one). A filter selects by the
-    last part of a path; `*` and `?` match a leading dot, as ripgrep's do, and letter
-    case is ignored. In the working tree the filter is tried against the names of its
-    .env files under the folder searched; outside it, against the common .env names.
-    A filter that excludes (`!...`) selects nothing."""
+    last part of a path; `*` and `?` match a leading dot, as ripgrep's do, and it is
+    tried as written and with letter case folded (review 14, finding 3). In the working
+    tree the filter is tried against the names of its .env files under the folder
+    searched; outside it, against the common .env names. A filter that excludes
+    (`!...`) selects nothing."""
     real = os.path.realpath(searched)
     root = os.path.realpath(state.ROOT)
     names: set[str] = set() if _inside(real, root) else set(_ENV_NAMES)
     if _inside(real, root) or _inside(root, real):
         names |= {
-            os.path.basename(absolute).casefold()
+            os.path.basename(absolute)
             for absolute, relative in _tree_entries()
             if is_env_file(relative)
             and (
@@ -666,8 +667,14 @@ def selects_env_file(value: str, searched: str) -> bool:
         last = each.rstrip("/").rsplit("/", 1)[-1]
         if not last:
             continue
-        form = _as_fnmatch(last).casefold()
-        if any(fnmatch.fnmatchcase(name, form) for name in names):
+        # As written, as a case-sensitive search reads it, and with both cases folded,
+        # as a case-insensitive one may (review 14, finding 3: folded alone, `[^V]`
+        # became `[^v]` and excluded the `.env` that ripgrep selected).
+        form = _as_fnmatch(last)
+        if any(
+            fnmatch.fnmatchcase(name, form) or fnmatch.fnmatchcase(name.casefold(), form.casefold())
+            for name in names
+        ):
             return True
     return False
 
