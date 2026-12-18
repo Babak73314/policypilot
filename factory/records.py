@@ -57,6 +57,7 @@ from factory.gates.spec import RUN_ID, SPEC_FILE, SpecError, parse_spec
 from factory.rules import (
     AGENT_OF,
     COMMIT_ID,
+    CONCLUSIONS,
     DECISIONS,
     FETCHED,
     OUTCOMES,
@@ -2453,7 +2454,21 @@ def attempt_jobs(
     ids = [_positive(item.get("id")) for item in jobs]
     if None in ids or len(set(ids)) != len(ids):
         return [], "a job has no whole id, or two jobs share one"
+    # Every job, not only the required ones (review 13, finding 7): one without a name
+    # or a status, or one that completed without a conclusion the API defines, is not a
+    # job this listing can be read with.
+    if any(not _readable_job(item) for item in jobs):
+        return [], "a job has no name or status, or ended without a known conclusion"
     return jobs, None
+
+
+def _readable_job(item: dict[str, object]) -> bool:
+    """Whether a listed job has a name and a status, and a completed one a conclusion
+    the API defines for a job."""
+    name, status = item.get("name"), item.get("status")
+    if not (isinstance(name, str) and name.strip() and isinstance(status, str) and status):
+        return False
+    return status != "completed" or item.get("conclusion") in CONCLUSIONS
 
 
 def jobs_state(jobs: list[dict[str, object]]) -> list[list[str]]:
