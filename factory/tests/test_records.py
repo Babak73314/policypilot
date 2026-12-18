@@ -6679,3 +6679,46 @@ def test_r12_11_a_record_that_lost_its_start_time_before_the_stage_ended_stays_o
     out = factory.decide()
     assert "decision recorded: merge" not in out, out
     assert factory.record().get("outcome") != "accepted"
+
+
+# ------------------------------------------ review 12: the spec checked is the spec kept
+
+
+def test_r12_12_the_spec_check_keeps_the_digest_of_the_bytes_it_read(factory: Factory) -> None:
+    """Review 12, finding 12: the spec was replaced while 'check-spec' parsed it. It kept
+    the low-risk metadata of the first spec and the digest of the second, and 'begin
+    build' then fixed the contract on the second, which allows a high-risk path. The
+    digest is now of the bytes parsed, and 'begin build' refuses the second spec."""
+    factory.start()
+    factory.tool("begin", "spec")
+    path = f"factory/runs/{factory.run}/spec.md"
+    write(factory.tree, path, spec_text(factory.run, ["docs/"]))
+    factory.tool("end", "spec")
+    wider = spec_text(factory.run, ["factory/"])
+    code, out = _with_interference(
+        factory,
+        {"records.parse_spec": f"(state.ROOT / {path!r}).write_text({wider!r}, encoding='utf-8')"},
+        "check-spec",
+    )
+    assert code == 0, out
+    assert factory.record()["spec"]["allowed_paths"] == ["docs/"]  # type: ignore[index]
+    factory.tool("commit", "add the spec")
+    out = factory.tool("begin", "build", expect=1)
+    assert "the spec changed after 'check-spec'" in out, out
+    assert "contract" not in factory.record()
+
+
+def test_r12_12_a_later_build_checks_the_contract_fixed_before(factory: Factory) -> None:
+    """Review 12, finding 12: after a return, an intent changed and hidden from 'git
+    status' by an index flag passed the next 'begin build', which compared the contract
+    only when it first fixed it."""
+    factory.up_to_the_decision()
+    assert "decision recorded: return" in factory.decide("DECISION: return\n\nAdd more.")
+    factory.tool("commit", "decision")
+    path = f"factory/runs/{factory.run}/intent.md"
+    git(factory.tree, "update-index", "--assume-unchanged", "--", path)
+    intent = factory.folder / "intent.md"
+    intent.write_text(intent.read_text() + "\nAnd one more thing.\n")
+    out = factory.tool("begin", "build", expect=1)
+    assert "the contract changed" in out, out
+    assert "intent.md" in out, out

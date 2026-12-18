@@ -1521,6 +1521,9 @@ def cmd_begin(args: argparse.Namespace) -> None:
                 fail("the contract cannot be fixed: " + "; ".join(problems))
             data["contract"] = {"commit": head, "at": state.now()}
             save(rules, run, data)
+        elif problems := contract_problems(rules, run, data):
+            # A later round, or a build begun again: the contract fixed then still holds.
+            fail("the contract changed: " + "; ".join(problems))
     elif stage == "verify":
         gates = latest(data, "gates", round_number)
         if gates is None or not isinstance(gates.get("gates"), dict):
@@ -1703,7 +1706,16 @@ def cmd_check_spec(args: argparse.Namespace) -> None:
 
     if not path.is_file() or path.is_symlink():
         refuse(f"{rules.records}{run}/{SPEC_FILE} does not exist")
-    text = path.read_text(encoding="utf-8", errors="replace")
+    # Read once: the bytes scanned and parsed are the bytes whose digest is kept.
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                refuse(f"{rules.records}{run}/{SPEC_FILE} is not an ordinary file")
+            raw = handle.read()
+    except OSError:
+        refuse(f"{rules.records}{run}/{SPEC_FILE} could not be read")
+    text = raw.decode("utf-8", errors="replace")
     if found := public.kinds(text):
         refuse(f"this repository is public: the spec holds {', '.join(found)}", EXIT_PUBLIC)
     try:
@@ -1727,7 +1739,7 @@ def cmd_check_spec(args: argparse.Namespace) -> None:
         "price_change": spec.price_change,
         "allowed_paths": list(spec.allowed_paths),
         "high_risk_paths": high,
-        "sha256": sha256_of(path),
+        "sha256": sha256_bytes(raw),
     }
     save(rules, run, data)
     if high or spec.price_change:
