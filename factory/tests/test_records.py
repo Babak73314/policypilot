@@ -6546,6 +6546,12 @@ def _review_12_case(data: dict[str, object], case: str) -> None:
     elif case == "the merge's poll dated before the publication":
         last["at"] = data["created_at"]
     elif case == "gates dated before the contract":
+        # The contract one second after the run was created and the gates at its
+        # creation: on a fast machine the contract is fixed in the second the run was
+        # created, and entries of one second are in order.
+        created = datetime.strptime(str(data["created_at"]), "%Y-%m-%dT%H:%M:%SZ")
+        later = created + timedelta(seconds=1)
+        data["contract"]["at"] = later.strftime("%Y-%m-%dT%H:%M:%SZ")  # type: ignore[index]
         data["gates"][-1]["at"] = data["created_at"]  # type: ignore[index]
 
 
