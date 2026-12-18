@@ -45,9 +45,14 @@ env:
 jobs:
   factory-tests:
     runs-on: ubuntu-24.04
-    # The suite ran in under four minutes on GitHub's runner and in about fifteen on a
-    # slower machine; the limit leaves room for both, with installation and linting.
-    timeout-minutes: 30
+    # The suite grew from 755 tests (under four minutes on GitHub's runner, 16 December
+    # 2026) to 1,288 (24 minutes 30 seconds there, at c7e6614 on 18 December 2026), most
+    # of it the end-to-end tests of the record tool, which run Git and the gates in a
+    # copied tree. The limit leaves room for that and for installation and linting. A
+    # job stopped at the limit does not succeed, and a required check counts only when
+    # it succeeded: a timeout stays a failed check. The record tool's 'checks' waits
+    # longer than this limit by default.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:

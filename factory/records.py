@@ -3813,7 +3813,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     add("record-verify", cmd_record_verify, "record the verifier's final message")
     add("publish", cmd_publish, "push the branch and open or re-check the pull request")
     checks = add("checks", cmd_checks, "wait for the pull request's required checks; record them")
-    checks.add_argument("--wait", type=int, default=45, help="minutes to wait (default 45)")
+    # Longer than the slowest required job may run (factory-tests: 60 minutes), with
+    # time for it to be queued and started.
+    checks.add_argument("--wait", type=int, default=75, help="minutes to wait (default 75)")
     checks.add_argument("--interval", type=int, default=30, help="seconds between two looks")
     add("record-decision", cmd_record_decision, "hold the approver's proposal to the rules")
     add("escalate", cmd_escalate, "record an escalation decided by a fixed rule").add_argument(

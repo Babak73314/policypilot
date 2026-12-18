@@ -76,7 +76,7 @@ exactly the prompt the tool prints, and report truthfully.
    and opens the pull request or checks the one it opened), then `... checks`. It
    publishes only what the verifier read: if the work, the spec or the intent changed
    since, or a commit after the gates touched more than the record, it pushes nothing. It waits
-   up to 45 minutes for the jobs the policy requires on the pull request's head, and
+   up to 75 minutes for the jobs the policy requires on the pull request's head, and
    records them. Publishing again makes the checks read before it count for nothing, so
    run `... checks` after every `... publish`.
 
