@@ -915,6 +915,11 @@ def late_models(run: str, data: dict[str, object]) -> bool:
     record changed."""
     changed = False
     agents, unreadable = agent_records(run)
+    active = state.active_run()
+    placed = {stage.get("stage_id") for stage in dicts(data, "stages")} | {
+        field(active, "stage_id")
+    }
+    loose = unplaced(agents, placed)
     for stage in dicts(data, "stages"):
         stage_id = stage.get("stage_id")
         if not isinstance(stage_id, str):
@@ -925,6 +930,10 @@ def late_models(run: str, data: dict[str, object]) -> bool:
             if stage_id in (entry.get("stage_id"), entry.get("stopped_in"))
             or (isinstance(entry.get("stage_ids"), list) and stage_id in entry["stage_ids"])  # type: ignore[operator]
         ]
+        if stage.get("stage") in ("build", "verify"):
+            # An agent of this stage's role that no stage holds (started between
+            # stages) may have worked on any of them: it counts for each.
+            took_part += [e for e in loose if state.ROLES.get(str(e.get("role"))) == stage["stage"]]
         # A hook record that cannot be read may be an agent of any stage that still
         # runs: it counts as one. An agent found running before stays open until its
         # record shows it stopped, so a known running count never falls because the
@@ -947,6 +956,23 @@ def late_models(run: str, data: dict[str, object]) -> bool:
             stage.pop("models_note", None)
             changed = True
     return changed
+
+
+def unplaced(agents: Sequence[dict[str, object]], known: set[object]) -> list[dict[str, object]]:
+    """The hook records of builders and verifiers that name no stage of the run: the
+    hook writes a stage only while the record tool has begun one for the agent's role,
+    so an agent started or stopped between stages is in no stage's count. Such a record
+    is counted for every stage of its role, never for none."""
+    found = []
+    for entry in agents:
+        if state.ROLES.get(str(entry.get("role"))) not in ("build", "verify"):
+            continue
+        ids = entry.get("stage_ids")
+        named = {entry.get("stage_id"), entry.get("stopped_in")}
+        named |= set(ids) if isinstance(ids, list) else set()
+        if not (named - {None}) & (known - {None}):
+            found.append(entry)
+    return found
 
 
 def agent_records(run: str) -> tuple[list[dict[str, object]], set[str]]:
@@ -1534,6 +1560,12 @@ def cmd_end(args: argparse.Namespace) -> None:
             for entry in agents
             if entry in involved
             or (isinstance(entry.get("stage_ids"), list) and stage_id in entry["stage_ids"])  # type: ignore[operator]
+        ]
+        known = {entry.get("stage_id") for entry in dicts(data, "stages")} | {stage_id}
+        took_part += [
+            entry
+            for entry in unplaced(agents, known)
+            if state.ROLES.get(str(entry.get("role"))) == args.stage and entry not in took_part
         ]
         still = open_agents(took_part, None)
         stage["agents_open"] = still

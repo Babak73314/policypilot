@@ -6241,3 +6241,33 @@ def test_r12_1_publish_pushes_the_commit_it_checked(factory: Factory) -> None:
     assert "pushed" in factory.tool("publish")
     assert origin_head(factory) == git(factory.tree, "rev-parse", "HEAD")
     assert remote_tree(factory, "docs/unverified.md") is None
+
+
+@pytest.mark.parametrize("late", ["never stops", "stops reporting the verifier's model"])
+def test_r12_2_a_builder_started_between_stages_counts_for_the_builds(
+    factory: Factory, late: str
+) -> None:
+    """Review 12, finding 2: a second builder, started from the same prompt, reached
+    its start hook only after the build had ended. Its record named no stage, so no
+    stage counted it: the run was accepted while it ran, or while it reported the
+    verifier's model."""
+    factory.models = {"builder": "model-a", "verifier": "model-b"}
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.hook("SubagentStart", "builder", "late-builder")
+    assert _hook_record(factory, "late-builder")["stage_ids"] == []
+    if late != "never stops":
+        factory.models["builder"] = "model-b"
+        factory.agent_stops("builder", "late-builder")
+    factory.tool("gates")
+    build = builder_stage(factory)
+    if late == "never stops":
+        assert build["agents_running"] == 1
+    else:
+        assert "model-b" in build["models_reported"]  # type: ignore[operator]
+    factory.verify()
+    factory.publish()
+    out = factory.decide()
+    assert "decision recorded: merge" not in out, out
+    assert factory.record().get("outcome") != "accepted"
