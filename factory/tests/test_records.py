@@ -6518,3 +6518,86 @@ def test_r12_8_the_tools_own_versions_are_all_published(factory: Factory) -> Non
     assert "decision recorded: merge" in factory.decide()
     assert "the final record was pushed" in factory.tool("finish")
     assert origin_head(factory) == git(factory.tree, "rev-parse", "HEAD")
+
+
+# ----------------------------------------- review 12: what 'validate' holds a record to
+
+
+def _review_12_case(data: dict[str, object], case: str) -> None:
+    checks = data["checks"]
+    assert isinstance(checks, list)
+    last = checks[-1]
+    if case == "an earlier compact poll that passed unfinished, without its pending list":
+        earlier = {key: value for key, value in last.items() if key not in ("results", "pending")}
+        earlier.update(poll="00000000000000aa", passed=True, finished=False)
+        earlier["superseded_results"] = {"count": 0, "sha256": hashlib.sha256(b"[]").hexdigest()}
+        checks.insert(len(checks) - 1, earlier)
+    elif case == "an earlier poll that passed holding a failed required result":
+        earlier = json.loads(json.dumps(last))
+        earlier["poll"] = "00000000000000ab"
+        required = next(item for item in earlier["results"] if item.get("required") is True)
+        required["result"] = "failure"
+        checks.insert(len(checks) - 1, earlier)
+    elif case == "a contract dated before the run was created":
+        data["contract"]["at"] = "1999-01-01T00:00:00Z"  # type: ignore[index]
+    elif case == "a merge dated when the run was created":
+        data["decisions"][-1]["at"] = data["created_at"]  # type: ignore[index]
+    elif case == "the merge's poll dated before the publication":
+        last["at"] = data["created_at"]
+    elif case == "gates dated before the contract":
+        data["gates"][-1]["at"] = data["created_at"]  # type: ignore[index]
+
+
+REVIEW_12_CONTRADICTIONS = [
+    (
+        "an earlier compact poll that passed unfinished, without its pending list",
+        "'pending' is not a list of check names",
+    ),
+    (
+        "an earlier poll that passed holding a failed required result",
+        "a poll that passed holds a result that did not succeed",
+    ),
+    ("a contract dated before the run was created", "'contract.at' is before the run was created"),
+    (
+        "a merge dated when the run was created",
+        "the merge was recorded before the checks the merge rests on were read",
+    ),
+    (
+        "the merge's poll dated before the publication",
+        "the checks the merge rests on were read before the work was last published",
+    ),
+    ("gates dated before the contract", "the gates ran before the contract was fixed"),
+]
+
+
+def test_r12_9_validate_refuses_contradictory_polls_and_an_impossible_order(
+    factory: Factory,
+) -> None:
+    """Review 12, finding 9: from a genuine accepted record (the evidence digest
+    recomputed where it covers the change), each of these passed 'validate'. Each is
+    now refused with its own diagnostic; the genuine record still validates."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record = factory.folder / "run.json"
+    good = record.read_text()
+    assert "well-formed" in factory.tool("validate")
+    missed = []
+    for case, problem in REVIEW_12_CONTRADICTIONS:
+        data = json.loads(good)
+        _review_12_case(data, case)
+        record.write_text(json.dumps(rebound(data)))
+        done = subprocess.run(
+            [sys.executable, str(factory.tree / "factory/bin/run_record.py"), "validate"],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=factory.tree,
+            env=factory.env,
+        )
+        out = done.stdout + done.stderr
+        if done.returncode != 1 or problem not in out:
+            missed.append((case, done.returncode, out))
+    record.write_text(good)
+    assert "well-formed" in factory.tool("validate")
+    assert missed == []

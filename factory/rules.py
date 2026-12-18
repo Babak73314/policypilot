@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import itertools
 import json
 import re
 from collections.abc import Callable, Sequence
@@ -625,9 +626,11 @@ def _whole(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def _poll_problems(index: int, entry: dict[str, object]) -> list[str]:
+def _poll_problems(index: int, entry: dict[str, object], newest: bool = False) -> list[str]:
     """The fields of one poll of the checks, as the record tool writes them: a judged
-    poll has results and no error, a refused or unfinished one an error and no results."""
+    poll has results and no error, a refused or unfinished one an error and no results.
+    `newest` is the record's last poll, the one a merge rests on, whose results
+    merge_blockers judges one by one."""
     problems: list[str] = []
     where = f"checks[{index}]"
     poll = entry.get("poll")
@@ -667,7 +670,7 @@ def _poll_problems(index: int, entry: dict[str, object]) -> list[str]:
                 problems.append(f"{where}: results[{position}] {bad}")
     judged = results is not None or isinstance(superseded, dict)
     if judged and error is None:
-        problems += _judged_poll_problems(where, entry, results, superseded)
+        problems += _judged_poll_problems(where, entry, results, superseded, newest)
     if judged == (error is not None):
         problems.append(
             f"{where}: a poll is either judged, with results, or refused, with an error"
@@ -696,7 +699,7 @@ def _result_problem(item: dict[str, object]) -> str | None:
 
 
 def _judged_poll_problems(
-    where: str, entry: dict[str, object], results: object, superseded: object
+    where: str, entry: dict[str, object], results: object, superseded: object, newest: bool
 ) -> list[str]:
     """What a judged poll says of itself must hold together, kept whole or as a digest:
     a poll that passed finished and names nothing missing, pending or failed; a finished
@@ -723,6 +726,17 @@ def _judged_poll_problems(
         problems.append(f"{where}: a finished poll read an incomplete list of check runs")
     if passed and failed:
         problems.append(f"{where}: a poll that passed names a failed check")
+    if passed and isinstance(results, list) and not newest:
+        # An earlier poll that kept its results, read as merge_blockers reads the
+        # newest: a required check and a commit status succeed; any other check
+        # succeeds, is skipped or is neutral.
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            strict = item.get("required") is True or str(item.get("name")).startswith("status: ")
+            if item.get("result") not in (("success",) if strict else NOT_BLOCKING):
+                problems.append(f"{where}: a poll that passed holds a result that did not succeed")
+                break
     if finished and not passed and not failed:
         problems.append(f"{where}: a finished poll that did not pass names no failed check")
     if finished and not (type(count) is int and count >= len(required)):
@@ -930,6 +944,21 @@ def _accepted_round_problems(
         problems.append("the verdict does not name the verify.md it left")
     if field(checks, "finished") is not True:
         problems.append("the merge rests on a poll of the checks that did not finish")
+    # The accepted round's evidence in the order the record tool writes it: the
+    # contract, the gates, the verdict, the publication, the poll the merge rests on, the
+    # merge. Entries written in the same second are in order.
+    steps = [
+        ("the contract was fixed", field(data.get("contract"), "at")),
+        ("the gates ran", field(gates, "at")),
+        ("the verdict was recorded", field(verify, "at")),
+        ("the work was last published", field(published, "at")),
+        ("the checks the merge rests on were read", field(checks, "at")),
+        ("the merge was recorded", last.get("at")),
+    ]
+    dated = [(what, str(when)) for what, when in steps if is_time(when)]
+    for (before, earlier), (after, later) in itertools.pairwise(dated):
+        if later < earlier:
+            problems.append(f"{after} before {before}")
     poll, base = field(checks, "poll"), field(checks, "base_commit")
     if not (isinstance(poll, str) and _POLL.fullmatch(poll)):
         problems.append("the poll the merge rests on has no id the record tool gives")
@@ -1042,6 +1071,11 @@ def _validate_run(
             problems.append(f"stages[{index}] started before the run was created")
         if isinstance(ended_at, str) and isinstance(finished, str) and finished > ended_at:
             problems.append(f"stages[{index}] ended after the run ended")
+    fixed = field(data.get("contract"), "at")
+    if is_time(fixed) and isinstance(created, str) and str(fixed) < created:
+        problems.append("'contract.at' is before the run was created")
+    elif is_time(fixed) and isinstance(ended_at, str) and str(fixed) > ended_at:
+        problems.append("'contract.at' is after the run ended")
     published = data.get("published")
     at, confirmed = field(published, "at"), field(published, "confirmed_at")
     if published is not None and at is None:
@@ -1083,7 +1117,11 @@ def _validate_run(
                 elif isinstance(ended_at, str) and str(value) > ended_at:
                     problems.append(f"{key}[{index}]: '{stamp}' is after the run ended")
             if key == "checks":
-                problems += _poll_problems(index, entry)
+                problems += _poll_problems(
+                    index,
+                    entry,
+                    newest=not any(isinstance(other, dict) for other in entries[index + 1 :]),  # type: ignore[index]
+                )
                 # Only a poll a later poll of its round superseded keeps a digest in
                 # place of its results: the latest poll of each round keeps them all.
                 later = [
@@ -1096,11 +1134,13 @@ def _validate_run(
                         f"checks[{index}]: the latest poll of its round keeps only a digest "
                         "of its results"
                     )
-                # A judged poll (one with results) carries the four lists; a poll that
-                # was refused or did not finish carries an error instead.
+                # A judged poll (one with results, or their digest once a later poll
+                # superseded it) carries the four lists; a poll that was refused or did
+                # not finish carries an error instead.
+                judged_poll = "results" in entry or "superseded_results" in entry
                 for listed in ("required", "missing", "pending", "failed"):
                     names = entry.get(listed)
-                    if (names is None and "results" not in entry) or (
+                    if (names is None and not judged_poll) or (
                         isinstance(names, list) and all(isinstance(n, str) for n in names)
                     ):
                         continue

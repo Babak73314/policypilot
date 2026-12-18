@@ -1717,3 +1717,68 @@ def test_r09_11_reported_and_late_models_that_agree_pass() -> None:
     _stage_of(data, "verify")["agents_running"] = 0
     assert rules.dicts(data, "decisions")[-1]["model_independence"] == "different"
     assert validate_run(_rebind(data), REQUIRED) == []
+
+
+# ----------------------------------------- review 12, finding 9: the order of the evidence
+
+
+def _dated(data: dict[str, object], key: str, when: str) -> None:
+    rules.dicts(data, key)[-1]["at"] = when
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        pytest.param(
+            lambda d: d["contract"].update(at="2026-12-01T09:31:00Z"),
+            "'contract.at' is after the run ended",
+            id="contract after the end",
+        ),
+        pytest.param(
+            lambda d: _dated(d, "verify", "2026-12-01T09:04:00Z"),
+            "the verdict was recorded before the gates ran",
+            id="verdict before the gates",
+        ),
+        pytest.param(
+            lambda d: d["published"].update(at="2026-12-01T09:07:00Z"),
+            "the work was last published before the verdict was recorded",
+            id="publication before the verdict",
+        ),
+        pytest.param(
+            lambda d: _dated(d, "decisions", "2026-12-01T09:21:00Z"),
+            "the merge was recorded before the checks the merge rests on were read",
+            id="merge before its poll",
+        ),
+    ],
+)
+def test_r12_9_the_accepted_round_comes_in_the_order_the_tool_writes_it(
+    change: Callable[[dict[str, object]], object], problem: str
+) -> None:
+    data = accepted()
+    change(data)
+    assert problem in validate_run(_rebind(data))
+
+
+def test_r12_9_two_rounds_a_republication_and_one_second_are_in_order() -> None:
+    """The controls: a run returned once, a publication repeated after a refused poll
+    (the later publication and the poll after it), and every step in the same second."""
+    assert validate_run(two_rounds(), REQUIRED) == []
+    again = accepted()
+    refused = {**rules.dicts(again, "checks")[-1], "poll": "00000000000000aa"}
+    refused.update(passed=False, failed=[REQUIRED[0]], at="2026-12-01T09:12:00Z")
+    refused["results"] = [
+        {**item, "result": "failure"} if item.get("name") == REQUIRED[0] else item
+        for item in rules.dicts(refused, "results")
+    ]
+    again["checks"] = [refused, *rules.dicts(again, "checks")]
+    published = again["published"]
+    assert isinstance(published, dict)
+    published.update(at="2026-12-01T09:21:00Z", confirmed_at="2026-12-01T09:21:30Z")
+    assert validate_run(_rebind(again), REQUIRED) == []
+    same = accepted()
+    second = "2026-12-01T09:10:00Z"
+    same["contract"].update(at=second)  # type: ignore[union-attr]
+    same["published"].update(at=second, confirmed_at=second)  # type: ignore[union-attr]
+    for key in ("gates", "verify", "checks", "decisions"):
+        _dated(same, key, second)
+    assert validate_run(_rebind(same), REQUIRED) == []
