@@ -677,15 +677,24 @@ def next_free_version(current: str, taken: set[str]) -> str:
     a rate-table version (`price.TABLE_VERSION`), whatever form `current` has: a number
     at its end is counted on ("2026.1" gives "2026.2", "2026.2-rc1" gives "2026.2-rc2"),
     and a version that does not end in a number gets one ("2026.2-final" gives
-    "2026.2-final-1"). Review 11, finding 15: the helper read only a year and a number."""
+    "2026.2-final-1"). Review 11, finding 15: the helper read only a year and a number.
+    Review 12, finding 15: the number is counted on as text, so a version the gate
+    accepts with thousands of digits is past no conversion limit."""
     ending = re.fullmatch(r"(.*?)(\d+)", current)
-    stem, number = (ending.group(1), int(ending.group(2))) if ending else (f"{current}-", 0)
-    number += 1
+    stem, number = (ending.group(1), ending.group(2)) if ending else (f"{current}-", "0")
+    number = plus_one(number)
     while f"{stem}{number}" in taken or f"{stem}{number}" == current:
-        number += 1
+        number = plus_one(number)
     following = f"{stem}{number}"
     assert price.TABLE_VERSION.fullmatch(following), following
     return following
+
+
+def plus_one(digits: str) -> str:
+    """A decimal number written as text, plus one, never converted to an integer."""
+    kept = digits.rstrip("9")
+    carried = "0" * (len(digits) - len(kept))
+    return (kept[:-1] + str(int(kept[-1]) + 1) if kept else "1") + carried
 
 
 def test_r11_15_the_next_version_keeps_the_form_of_the_current_one() -> None:
@@ -694,6 +703,17 @@ def test_r11_15_the_next_version_keeps_the_form_of_the_current_one() -> None:
     assert next_free_version("2026.2-rc1", {"2026.1", "2026.2-rc1"}) == "2026.2-rc2"
     assert next_free_version("2026.2-final", {"2026.2-final"}) == "2026.2-final-1"
     assert next_free_version("v9", set()) == "v10"
+
+
+def test_r12_15_a_version_with_thousands_of_digits_gets_a_next_one() -> None:
+    """Review 12, finding 15: a version the price gate accepts, `v` and 4,301 nines,
+    made the helper raise Python's integer conversion error."""
+    long_version = "v" + "9" * 4301
+    assert price.TABLE_VERSION.fullmatch(long_version)
+    assert next_free_version(long_version, {long_version}) == "v1" + "0" * 4301
+    assert next_free_version("v" + "1" * 4400, set()) == "v" + "1" * 4399 + "2"
+    assert plus_one("0") == "1"
+    assert plus_one("199") == "200"
 
 
 def a_year_later(day: str) -> str:
