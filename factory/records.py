@@ -955,6 +955,16 @@ def late_models(run: str, data: dict[str, object]) -> bool:
             # An agent of this stage's role that no stage holds (started between
             # stages) may have worked on any of them: it counts for each.
             took_part += [e for e in loose if state.ROLES.get(str(e.get("role"))) == stage["stage"]]
+            # An agent this stage found running stays one of its agents after its record
+            # names a later stage: its stop there closes it here too, and its models
+            # count here (review 13, finding 5).
+            open_before = stage.get("agents_open")
+            named = (
+                {n for n in open_before if isinstance(n, str)}
+                if isinstance(open_before, list)
+                else set()
+            )
+            took_part += [e for e in agents if e.get("_file") in named and e not in took_part]
         # A hook record that cannot be read may be an agent of any stage that still
         # runs: it counts as one. An agent found running before stays open until its
         # record shows it stopped, so a known running count never falls because the

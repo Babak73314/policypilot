@@ -6782,3 +6782,112 @@ def test_r13_10_a_malformed_stage_id_counts_as_an_unreadable_record(
     assert "decision recorded: merge" not in out, out
     assert factory.record().get("outcome") != "accepted"
     assert "closed: stopped" in factory.tool("abort")
+
+
+def _late_stop(factory: Factory, role: str, late: str) -> None:
+    """The late agent's stop, as `late` says: none, its own model, or the model of the
+    other side."""
+    if late == "never stops":
+        return
+    other = {"builder": "verifier", "verifier": "builder"}[role]
+    own = factory.models[role]
+    if late == "stops reporting the other side's model":
+        factory.models[role] = factory.models[other]
+    factory.agent_stops(role, "late")
+    factory.models[role] = own
+
+
+def _stage_of_round(factory: Factory, name: str, round_number: int) -> dict[str, object]:
+    return next(
+        s
+        for s in factory.record()["stages"]  # type: ignore[union-attr]
+        if s["stage"] == name and s["round"] == round_number  # type: ignore[index]
+    )
+
+
+@pytest.mark.parametrize(
+    "late",
+    ["stops in the second round", "never stops", "stops reporting the other side's model"],
+)
+def test_r13_5_a_builder_open_in_round_one_closes_when_it_stops_in_round_two(
+    factory: Factory, late: str
+) -> None:
+    """Review 13, finding 5, the review's sequence: a builder started after round one's
+    build ended, the round was returned, and the builder stopped during round two's
+    build. Its record then named round two's build, so round one's build kept it open
+    and the run was escalated. A stop now closes it wherever it was recorded; an agent
+    that never stops stays open, and a model it reports counts for both builds."""
+    factory.models = {"builder": "model-a", "verifier": "model-b", "approver": "model-z"}
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.hook("SubagentStart", "builder", "late")
+    factory.tool("gates")
+    factory.verify("VERDICT: fail\n\nThe note is missing a title.")
+    factory.publish()
+    assert "decision recorded: return" in factory.decide("DECISION: return\n\nFix the title.")
+    factory.tool("commit", "decision")
+    assert _stage_of_round(factory, "build", 1)["agents_running"] == 1
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.work("docs/note.md", "# A note\n\nWith a title.\n")
+    factory.agent_stops("builder", agent)
+    _late_stop(factory, "builder", late)
+    factory.tool("end", "build")
+    factory.tool("gates")
+    factory.verify()
+    factory.publish()
+    out = factory.decide()
+    first, second = (_stage_of_round(factory, "build", n) for n in (1, 2))
+    name = hashlib.sha256(b"late").hexdigest()[:32]
+    if late == "stops in the second round":
+        assert (first["agents_running"], first["agents_open"]) == (0, [])
+        assert (second["agents_running"], second["agents_open"]) == (0, [])
+        assert "decision recorded: merge" in out, out
+        assert "closed: accepted" in factory.tool("finish")
+        assert factory.record()["decisions"][-1]["model_independence"] == "different"  # type: ignore[index]
+        assert validate_run(factory.record()) == []
+        assert "well-formed" in factory.tool("validate")
+        return
+    assert "decision recorded: merge" not in out, out
+    assert factory.record().get("outcome") != "accepted"
+    if late == "never stops":
+        assert first["agents_open"] == [name]
+        assert second["agents_open"] == [name]
+    else:
+        assert "model-b" in first["models_reported"]  # type: ignore[operator]
+        assert "model-b" in second["models_reported"]  # type: ignore[operator]
+        assert factory.record()["decisions"][-1]["model_independence"] == "conflict"  # type: ignore[index]
+
+
+def test_r13_5_a_verifier_open_in_round_one_closes_when_it_stops_in_round_two(
+    factory: Factory,
+) -> None:
+    """Review 13, finding 5, for a verifier: started after round one's verification
+    ended, it stopped during round two's. Round one's verification counted it open for
+    good. Its stop closes it there too and its model is kept. (Two verifiers in round
+    two's stage leave no captured verdict, so no merge stands on that round.)"""
+    factory.models = {"builder": "model-a", "verifier": "model-b", "approver": "model-z"}
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify("VERDICT: fail\n\nThe note is missing a title.")
+    factory.hook("SubagentStart", "verifier", "late")
+    factory.publish()
+    assert "decision recorded: return" in factory.decide("DECISION: return\n\nFix the title.")
+    factory.tool("commit", "decision")
+    assert _stage_of_round(factory, "verify", 1)["agents_running"] == 1
+    factory.build("docs/note.md", "# A note\n\nWith a title.\n")
+    factory.tool("gates")
+    factory.tool("begin", "verify")
+    agent = factory.agent_starts("verifier")
+    factory.agent_stops("verifier", agent, PASS)
+    factory.models["verifier"] = "model-c"
+    factory.agent_stops("verifier", "late")
+    factory.tool("end", "verify")
+    first, second = (_stage_of_round(factory, "verify", n) for n in (1, 2))
+    assert (first["agents_running"], first["agents_open"]) == (0, [])
+    assert (second["agents_running"], second["agents_open"]) == (0, [])
+    assert "model-c" in first["models_reported"]  # type: ignore[operator]
+    assert "model-c" in second["models_reported"]  # type: ignore[operator]
