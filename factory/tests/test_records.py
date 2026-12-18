@@ -6134,3 +6134,110 @@ def test_r11_9_a_close_run_again_after_a_failed_push_ends_after_its_last_entry(
     on_origin = json.loads(str(remote_tree(factory, f"factory/runs/{factory.run}/run.json")))
     assert on_origin["ended_at"] == data["ended_at"]
     assert "well-formed" in factory.tool("validate")
+
+
+# --------------------------------------------------------------------------- review 12
+
+
+def _with_interference(factory: Factory, actions: dict[str, str], *args: str) -> tuple[int, str]:
+    """Run the record tool with another process's work done at exact points of it.
+
+    Each key of `actions` names a function the tool calls ('records.closing_push_problem'),
+    optionally prefixed 'before:' and suffixed '#<n>' for its n-th call (the first by
+    default); its value is Python run at that point, after the call (or before it), with
+    `sh(*argv)` running a command in the tree. Returns the exit code and the output."""
+    lines = [
+        "import subprocess, sys",
+        f"sys.path.insert(0, {str(factory.tree)!r})",
+        "from factory import records, state",
+        "def sh(*argv):",
+        f"    subprocess.run(list(argv), cwd={str(factory.tree)!r}, check=True,"
+        " capture_output=True)",
+        "calls = {}",
+    ]
+    for index, (point, code) in enumerate(actions.items()):
+        before = point.startswith("before:")
+        target, _, nth = point.removeprefix("before:").partition("#")
+        module, name = target.rsplit(".", 1)
+        lines += [
+            f"real_{index} = {module}.{name}",
+            f"def action_{index}():",
+            *("    " + line for line in code.splitlines()),
+            f"def wrapped_{index}(*args, **kwargs):",
+            f"    calls[{index}] = calls.get({index}, 0) + 1",
+            f"    hit = calls[{index}] == {int(nth or 1)}",
+            f"    if hit and {before}:",
+            f"        action_{index}()",
+            f"    result = real_{index}(*args, **kwargs)",
+            f"    if hit and not {before}:",
+            f"        action_{index}()",
+            "    return result",
+            f"{module}.{name} = wrapped_{index}",
+        ]
+    lines.append("raise SystemExit(records.main(sys.argv[1:]))")
+    wrapper = factory.tmp / f"interfered-{len(list(factory.tmp.glob('interfered-*')))}.py"
+    wrapper.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, str(wrapper), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=factory.tree,
+        env=factory.env,
+    )
+    return done.returncode, done.stdout + done.stderr
+
+
+COMMIT_UNVERIFIED = (
+    "open('docs/unverified.md', 'w').write('Never verified.\\n')\n"
+    "sh('git', 'add', 'docs/unverified.md')\n"
+    "sh('git', 'commit', '--quiet', '-m', 'an unverified change')"
+)
+
+
+def test_r12_1_the_closing_push_sends_the_commit_it_checked(factory: Factory) -> None:
+    """Review 12, finding 1: 'finish' checked the closing commit, another process then
+    committed an unverified file, and the push sent the new HEAD with it."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    code, out = _with_interference(
+        factory, {"records.closing_push_problem": COMMIT_UNVERIFIED}, "finish"
+    )
+    assert code == 0, out
+    assert "closed: accepted" in out, out
+    assert "the final record was pushed" in out, out
+    assert remote_tree(factory, "docs/unverified.md") is None
+    pushed = origin_head(factory)
+    assert pushed == git(factory.tree, "rev-parse", "HEAD~1")
+    assert git(factory.tree, "log", "-1", "--format=%s", str(pushed)).endswith(
+        "record the decision"
+    )
+
+
+def test_r12_1_publish_pushes_the_commit_it_checked(factory: Factory) -> None:
+    """Review 12, finding 1, the same order in 'publish': HEAD was an unverified commit
+    when the command resolved it and the verified one again when it checked; the
+    commit it pushed was the one it resolved."""
+    factory.start()
+    factory.spec()
+    factory.build()
+    factory.tool("gates")
+    factory.verify()
+    factory.github()
+    code, out = _with_interference(
+        factory,
+        {
+            "records.commit_records": COMMIT_UNVERIFIED,
+            "before:records.publication_problems#2": "sh('git', 'reset', '--quiet', '--hard', "
+            "'HEAD~1')",
+        },
+        "publish",
+    )
+    assert origin_head(factory) is None, out
+    assert code == 1, out
+    assert "nothing is published" in out, out
+    assert "docs/unverified.md" in out, out
+    # The control: published again from the verified commit, it goes out.
+    assert "pushed" in factory.tool("publish")
+    assert origin_head(factory) == git(factory.tree, "rev-parse", "HEAD")
+    assert remote_tree(factory, "docs/unverified.md") is None

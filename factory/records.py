@@ -597,14 +597,17 @@ def git_bytes(*args: str) -> bytes | None:
     return done.stdout if done.returncode == 0 else None
 
 
-def contract_problems(rules: Policy, run: str, data: dict[str, object]) -> list[str]:
-    """What breaks the run's contract, in HEAD, in the index or in the working tree: an
-    intent other than the one the run started with, or, once the build has begun, a
-    spec other than the one `check-spec` accepted."""
+def contract_problems(
+    rules: Policy, run: str, data: dict[str, object], commit: str = "HEAD"
+) -> list[str]:
+    """What breaks the run's contract, in `commit` (HEAD unless another commit is
+    named), in the index or in the working tree: an intent other than the one the run
+    started with, or, once the build has begun, a spec other than the one `check-spec`
+    accepted. The history is read up to `commit`."""
     folder = f"{rules.records}{run}"
     head = _INTENT_HEAD.format(run=run).encode("utf-8")
     problems: list[str] = []
-    for where in ("HEAD", "index", "working tree"):
+    for where in ("HEAD" if commit == "HEAD" else f"commit {commit[:12]}", "index", "working tree"):
         if where == "working tree":
             paths = [state.ROOT / folder / name for name in ("intent.md", SPEC_FILE)]
             intent, spec = (
@@ -612,7 +615,7 @@ def contract_problems(rules: Policy, run: str, data: dict[str, object]) -> list[
                 for path in paths
             )
         else:
-            prefix = "HEAD:" if where == "HEAD" else ":"
+            prefix = ":" if where == "index" else f"{commit}:"
             intent = git_bytes("show", f"{prefix}{folder}/intent.md")
             spec = git_bytes("show", f"{prefix}{folder}/{SPEC_FILE}")
         if (
@@ -625,7 +628,7 @@ def contract_problems(rules: Policy, run: str, data: dict[str, object]) -> list[
             spec is None or hashlib.sha256(spec).hexdigest() != field(data.get("spec"), "sha256")
         ):
             problems.append(f"spec.md in the {where} is not the spec checked before the build")
-    return problems + contract_history_problems(rules, run, data)
+    return problems + contract_history_problems(rules, run, data, commit)
 
 
 def refuse_contract_changes(rules: Policy, run: str, data: dict[str, object]) -> None:
@@ -1176,13 +1179,13 @@ def push_exact(
         )
 
 
-def unreviewed_since(rules: Policy, run: str, start: str | None) -> list[str]:
-    """Paths that commits after `start` changed other than the three record files the
-    tool keeps writing, even when a later commit undid the change. A start that is not
-    in the local history counts as everything changed."""
+def unreviewed_since(rules: Policy, run: str, start: str | None, end: str = "HEAD") -> list[str]:
+    """Paths that commits after `start` (up to `end`) changed other than the three record
+    files the tool keeps writing, even when a later commit undid the change. A start
+    that is not in the local history counts as everything changed."""
     if not start or git_try("cat-file", "-e", f"{start}^{{commit}}")[0]:
         return ["(the starting commit is not in the local history)"]
-    return touched_since(rules, run, start)
+    return touched_since(rules, run, start, end)
 
 
 def verified_commit(data: dict[str, object], round_number: object) -> str | None:
@@ -1195,20 +1198,23 @@ def verified_commit(data: dict[str, object], round_number: object) -> str | None
     return commit if isinstance(commit, str) else None
 
 
-def publication_problems(rules: Policy, run: str, data: dict[str, object]) -> list[str]:
-    """Why the committed state may not leave this machine as the run's verified work:
-    the contract changed, the work differs from what the verifier read, or a commit
-    after the gates touched more than the three record files (even if undone)."""
-    problems = contract_problems(rules, run, data)
+def publication_problems(
+    rules: Policy, run: str, data: dict[str, object], commit: str = "HEAD"
+) -> list[str]:
+    """Why `commit` (HEAD unless another is named) may not leave this machine as the
+    run's verified work: the contract changed, the work differs from what the verifier
+    read, or a commit after the gates touched more than the three record files (even if
+    undone). The caller pushes the commit it named here, and no other."""
+    problems = contract_problems(rules, run, data, commit)
     rounds = [entry.get("round") for entry in dicts(data, "verify")]
     round_number = rounds[-1] if rounds else None
     verify = latest(data, "verify", round_number)
     gated = verified_commit(data, round_number)
     if verify is None or gated is None:
         return [*problems, "no verified work to publish"]
-    if field(verify, "impl") != implementation(rules, run):
+    if field(verify, "impl") != implementation(rules, run, commit):
         problems.append("the work or its spec differs from what the verifier read")
-    if touched := unreviewed_since(rules, run, gated):
+    if touched := unreviewed_since(rules, run, gated, commit):
         problems.append("commits after the gates changed: " + ", ".join(touched[:10]))
     return problems
 
@@ -1830,8 +1836,10 @@ def cmd_publish(args: argparse.Namespace) -> None:
     )
     save(rules, run, data)
     commit_records(rules, run, f"record round {round_number}")
+    # Resolved once: the commit checked here is the commit pushed, even if HEAD moves
+    # while this command runs.
     head = git("rev-parse", "HEAD")
-    if problems := publication_problems(rules, run, data) + evidence_problems(
+    if problems := publication_problems(rules, run, data, head) + evidence_problems(
         rules, run, data, head
     ):
         fail("nothing is published: " + "; ".join(problems))
@@ -3205,9 +3213,12 @@ def close(*, stopped: bool) -> None:
     kept_local = ""
     if published:
         bound_repository(data)
-        kept_local = closing_push_problem(rules, run, data, on_origin)
+        # Resolved once: the commit checked is the commit pushed, even if HEAD moves
+        # while this command runs.
+        closing = git("rev-parse", "HEAD")
+        kept_local = closing_push_problem(rules, run, data, on_origin, closing)
         if not kept_local:
-            push_exact(data, branch, git("rev-parse", "HEAD"), expected=str(on_origin))
+            push_exact(data, branch, closing, expected=str(on_origin))
     state.clear_active()
     print(f"run {run} closed: {data['outcome']}")
     if kept_local:
@@ -3225,9 +3236,9 @@ def close(*, stopped: bool) -> None:
 
 
 def closing_push_problem(
-    rules: Policy, run: str, data: dict[str, object], on_origin: str | None
+    rules: Policy, run: str, data: dict[str, object], on_origin: str | None, closing: str
 ) -> str:
-    """Why the final record of a published run may not be pushed, or "".
+    """Why `closing`, the final record of a published run, may not be pushed, or "".
 
     The closing push may only add the record to what the run itself last published: the
     branch on origin must be at the commit the record says was published,
@@ -3258,19 +3269,19 @@ def closing_push_problem(
             "could not be asked whether it arrived); run 'publish' again before closing a "
             "run to confirm it"
         )
-    if frozen(data) and (problems := contract_history_problems(rules, run, data)):
+    if frozen(data) and (problems := contract_history_problems(rules, run, data, closing)):
         return "the run's contract was changed in its history (" + "; ".join(problems) + ")"
     rounds = [entry.get("round") for entry in dicts(data, "verify")]
     gated = verified_commit(data, rounds[-1]) if rounds else None
     if gated is None or touched_since(rules, run, gated, recorded):
         return "the commit the run last published is not the work its verifier read last"
-    if touched := unreviewed_since(rules, run, recorded):
+    if touched := unreviewed_since(rules, run, recorded, closing):
         return (
             "commits after the last publication changed more than the record files ("
             + ", ".join(touched[:10])
             + ")"
         )
-    if problems := evidence_problems(rules, run, data, git("rev-parse", "HEAD")):
+    if problems := evidence_problems(rules, run, data, closing):
         return "; ".join(problems)
     return ""
 
