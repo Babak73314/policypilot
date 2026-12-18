@@ -934,8 +934,11 @@ def late_models(run: str, data: dict[str, object]) -> bool:
     changed = False
     agents, unreadable = agent_records(run)
     active = state.active_run()
-    placed = {stage.get("stage_id") for stage in dicts(data, "stages")} | {
-        field(active, "stage_id")
+    placed: set[object] = {
+        stage_id
+        for stage_id in [stage.get("stage_id") for stage in dicts(data, "stages")]
+        + [field(active, "stage_id")]
+        if isinstance(stage_id, str)
     }
     loose = unplaced(agents, placed)
     for stage in dicts(data, "stages"):
@@ -997,8 +1000,9 @@ def agent_records(run: str) -> tuple[list[dict[str, object]], set[str]]:
     """Every hook record of the run's agents, read under the run's lock of its hook
     records, and the names of those that could not be read as one. Each record carries
     the name of its file under `_file`. A file that is not JSON and a record without the
-    role, the stages and a start or a stop the hook always writes cannot be read; a
-    folder that cannot be listed or a lock that cannot be taken count as one more."""
+    role, the stages (each a name) and a start or a stop the hook always writes cannot
+    be read; a folder that cannot be listed or a lock that cannot be taken count as one
+    more."""
     folder = state.run_work(run) / "agents"
     agents: list[dict[str, object]] = []
     unreadable: set[str] = set()
@@ -1012,10 +1016,17 @@ def agent_records(run: str) -> tuple[list[dict[str, object]], set[str]]:
                     entry = json.loads((folder / name).read_text(encoding="utf-8"))
                 except (OSError, ValueError, RecursionError):
                     entry = None
+                # Its stages are names, as the hook writes them: a record whose stage
+                # ids are anything else cannot be read (review 13, finding 10).
                 if (
                     isinstance(entry, dict)
                     and isinstance(entry.get("role"), str)
                     and isinstance(entry.get("stage_ids"), list)
+                    and all(isinstance(item, str) for item in entry["stage_ids"])
+                    and all(
+                        entry.get(key) is None or isinstance(entry.get(key), str)
+                        for key in ("stage_id", "stopped_in")
+                    )
                     and (
                         isinstance(entry.get("started_at"), str)
                         or isinstance(entry.get("ended_at"), str)
@@ -1599,7 +1610,11 @@ def cmd_end(args: argparse.Namespace) -> None:
             if entry in involved
             or (isinstance(entry.get("stage_ids"), list) and stage_id in entry["stage_ids"])  # type: ignore[operator]
         ]
-        known = {entry.get("stage_id") for entry in dicts(data, "stages")} | {stage_id}
+        known = {
+            entry["stage_id"]
+            for entry in dicts(data, "stages")
+            if isinstance(entry.get("stage_id"), str)
+        } | {stage_id}
         took_part += [
             entry
             for entry in unplaced(agents, known)

@@ -6722,3 +6722,63 @@ def test_r12_12_a_later_build_checks_the_contract_fixed_before(factory: Factory)
     out = factory.tool("begin", "build", expect=1)
     assert "the contract changed" in out, out
     assert "intent.md" in out, out
+
+
+# ------------------------------------------- review 13: hook records, stages and models
+
+
+def _hook_path(factory: Factory, agent_id: str) -> Path:
+    name = hashlib.sha256(agent_id.encode()).hexdigest()[:32]
+    return factory.tree / "factory/.work" / factory.run / "agents" / f"{name}.json"
+
+
+def _damage(entry: dict[str, object], how: str) -> None:
+    if how == "an object among the stage ids":
+        entry["stage_ids"].append({})  # type: ignore[union-attr]
+    elif how == "a number among the stage ids":
+        entry["stage_ids"].append(7)  # type: ignore[union-attr]
+    elif how == "a start stage that is an object":
+        entry["stage_id"] = {"id": "build-1"}
+    elif how == "a stop stage that is a list":
+        entry["stopped_in"] = [entry["stopped_in"]]
+    else:
+        raise AssertionError(how)
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "an object among the stage ids",
+        "a number among the stage ids",
+        "a start stage that is an object",
+        "a stop stage that is a list",
+    ],
+)
+def test_r13_10_a_malformed_stage_id_counts_as_an_unreadable_record(
+    factory: Factory, how: str
+) -> None:
+    """Review 13, finding 10: an object appended to a builder's `stage_ids` made `end
+    build` raise in `unplaced`. A record whose stage ids are not stage ids cannot be
+    read: it counts as an agent that may still run, no merge stands on it, and the run
+    can still be stopped."""
+    factory.start()
+    factory.spec()
+    factory.tool("begin", "build")
+    agent = factory.agent_starts("builder")
+    factory.work()
+    factory.agent_stops("builder", agent)
+    path = _hook_path(factory, agent)
+    entry = json.loads(path.read_text(encoding="utf-8"))
+    _damage(entry, how)
+    path.write_text(json.dumps(entry), encoding="utf-8")
+    out = factory.tool("end", "build")
+    assert "Traceback" not in out, out
+    assert builder_stage(factory)["agents_running"] == 1
+    factory.tool("gates")
+    factory.verify()
+    factory.publish()
+    out = factory.decide()
+    assert "Traceback" not in out, out
+    assert "decision recorded: merge" not in out, out
+    assert factory.record().get("outcome") != "accepted"
+    assert "closed: stopped" in factory.tool("abort")
