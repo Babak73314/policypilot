@@ -1121,3 +1121,132 @@ def test_r09_9_a_link_with_dotdot_keeps_the_names_on_its_way(project: Path) -> N
     (outside / "notes.txt").write_text("notes\n")
     (project / "docs/notes").symlink_to("outside/../notes.txt")
     assert call(project, "Read", {"file_path": str(project / "docs/notes")}) is None
+
+
+# --------------------------------------------- review 13, finding 2: Git's own metadata
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".git/info/attributes",
+        ".git/info/exclude",
+        ".git/config",
+        ".git/HEAD",
+        ".git/refs/heads/side",
+        ".git/hooks/pre-commit",
+        "docs/meta/info/attributes",
+    ],
+)
+@pytest.mark.parametrize("tool", ["Write", "Edit", "NotebookEdit"])
+def test_r13_2_a_factory_agent_does_not_edit_git_metadata(
+    project: Path, path: str, tool: str
+) -> None:
+    """Review 13, finding 2: the builder's Write to `.git/info/attributes` passed the
+    guard; a local attribute (`docs/note.md -diff`) then made the verifier's diff show
+    only that a binary file differed. Git's own directory is not edited during a run,
+    under any name (`docs/meta` is a link to it)."""
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/meta").symlink_to(project / ".git", target_is_directory=True)
+    start_run(project)
+    for agent in ("builder", None):
+        reason = edit(project, path, agent=agent, tool=tool)
+        assert reason is not None, (path, agent)
+        assert "Git's own" in reason, reason
+    # Outside a run, the person's own session is not the guard's concern.
+    (project / "factory/.work/active.json").unlink()
+    assert edit(project, path, tool=tool) is None
+
+
+def test_r13_2_ordinary_files_are_still_edited(project: Path) -> None:
+    start_run(project)
+    for path in ("docs/note.md", "docs/.gitkeep", "docs/git/notes.md", "docs/digit.md"):
+        assert edit(project, path, agent="builder", tool="Write") is None, path
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git checkout -b side --",
+        "git checkout main --",
+        "git checkout -B side -- docs/note.md",
+        "git checkout --orphan side --",
+        "git checkout --detach --",
+        "git checkout -qb side --",
+        "git checkout main",
+        "git branch side",
+        "git branch side HEAD~1",
+        "git branch -u origin/main",
+        "git branch --set-upstream-to=origin/main",
+        "git tag v1",
+        "git tag -d v1",
+        "git config core.attributesFile /tmp/attributes",
+        "git config --local diff.text.textconv cat",
+        "git config --unset core.attributesFile",
+        "git update-index --assume-unchanged docs/note.md",
+        "git update-index --skip-worktree docs/note.md",
+        "git symbolic-ref HEAD refs/heads/side",
+        "git sparse-checkout set docs",
+        "git worktree add ../other",
+        "git submodule add ../other docs/other",
+        "git notes add -m x",
+        "git stash",
+        "git stash pop",
+        "git reflog expire --all",
+        "git remote add other ../other",
+        "git fetch origin",
+        "git pull origin main",
+        "git merge main",
+        "echo 'docs/note.md -diff' > .git/info/attributes",
+        "printf 'x\\n' >> .git/info/exclude",
+        "cp /tmp/attributes .git/info/attributes",
+        "tee .git/info/attributes < /tmp/attributes",
+        "cat /tmp/attributes > .gi?/info/attributes",
+        "cp /tmp/x ./.{git,y}/info/attributes",
+    ],
+)
+def test_r13_2_a_factory_agent_does_not_move_its_branch_or_change_git_metadata(
+    project: Path, command: str
+) -> None:
+    """Review 13, finding 2: `git checkout -b side --` passed the guard, which took any
+    `--` for a path checkout, and Git switched the build to a new branch. Commands that
+    create or move a branch or a tag, or change Git's configuration, index flags or
+    other metadata, are refused to a factory agent."""
+    start_run(project)
+    assert bash(project, command, agent="builder") is not None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git checkout -- docs/note.md",
+        "git checkout HEAD~1 -- docs/note.md",
+        "git checkout -q -- docs/note.md docs/other.md",
+        "git add docs/note.md && git commit -m 'docs: a note'",
+        "git status --short",
+        "git diff HEAD~1",
+        "git log --oneline -5",
+        "git show HEAD:docs/note.md",
+        "git branch",
+        "git branch --show-current",
+        "git branch -a -v",
+        "git branch --list 'side*'",
+        "git tag",
+        "git tag -l",
+        "git config --get user.name",
+        "git config user.name",
+        "git config --list",
+        "git stash list",
+        "git remote -v",
+        "git revert --no-edit HEAD",
+        "git restore docs/note.md",
+        "cat .git/HEAD",
+        "ls .git/refs/heads",
+        "cd apps/api && uv run pytest -q -p no:cacheprovider tests",
+    ],
+)
+def test_r13_2_staging_committing_and_reading_are_still_allowed(
+    project: Path, command: str
+) -> None:
+    start_run(project)
+    assert bash(project, command, agent="builder") is None, command

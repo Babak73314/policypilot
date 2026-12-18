@@ -34,6 +34,7 @@ deterministic gates, which do not run on this machine's say-so.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -104,6 +105,39 @@ _GIT_REWRITES = {
     "replace",
     "switch",
 }
+# Git commands that change refs, configuration, index flags or other metadata of the
+# repository, rather than files and commits; refused to a factory agent outright.
+_GIT_METADATA = {
+    "update-index", "symbolic-ref", "sparse-checkout", "worktree", "submodule", "notes",
+    "fetch", "pull", "merge", "gc", "prune", "repack", "pack-refs", "maintenance",
+    "init", "clone", "replace", "fast-import",
+}  # fmt: skip
+# What a subcommand does without changing anything, when only these are given.
+_GIT_READ_FORMS = {
+    "stash": ("list", "show"),
+    "reflog": ("show", "list", "exists"),
+    "remote": ("-v", "--verbose", "show", "get-url"),
+}
+# Options of `git branch` and `git tag` that list rather than create.
+_GIT_LISTING = (
+    "-l", "--list", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
+    "--show-current", "--contains", "--no-contains", "--merged", "--no-merged",
+    "--points-at", "--format", "--sort", "--color", "--no-color", "--column",
+    "--no-column", "-n",
+)  # fmt: skip
+_GIT_CONFIG_READS = (
+    "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l",
+    "--show-origin", "--show-scope", "--name-only", "--null", "-z",
+)  # fmt: skip
+_GIT_CONFIG_WRITES = (
+    "--add", "--unset", "--unset-all", "--replace-all", "--rename-section",
+    "--remove-section", "-e", "--edit",
+)  # fmt: skip
+# The options of a checkout that only restores paths.
+_CHECKOUT_PATH_OPTIONS = {
+    "-q", "--quiet", "-f", "--force", "-p", "--patch", "--ours", "--theirs", "-m", "--merge",
+    "--overlay", "--no-overlay", "--progress", "--no-progress",
+}  # fmt: skip
 _MERGE = "merging is a person's decision; the factory only records its recommendation."
 _PUSH_VALUE_OPTIONS = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 _GH_WRITE_FLAGS = {"-f", "-F", "--field", "--raw-field", "--input"}
@@ -417,6 +451,86 @@ def has_second_name(raw: str, cwd: Path) -> bool:
     return os.path.isfile(os.path.join(cwd, os.path.expanduser(raw))) and found.st_nlink > 1
 
 
+class _GitDirs:
+    """The repository's Git directories, read once per guard call."""
+
+    found: tuple[str, ...] | None = None
+
+
+def git_directories() -> tuple[str, ...]:
+    """The real paths of the repository's Git directory and common directory (they
+    differ in a linked worktree), and of `.git` at the root as a fallback."""
+    if _GitDirs.found is not None:
+        return _GitDirs.found
+    found = {os.path.realpath(state.ROOT / ".git")}
+    try:
+        done = subprocess.run(  # noqa: S603
+            ["git", "-C", str(state.ROOT), "rev-parse", "--path-format=absolute",  # noqa: S607
+             "--git-dir", "--git-common-dir"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )  # fmt: skip
+        if done.returncode == 0:
+            for line in done.stdout.decode("utf-8", errors="surrogateescape").splitlines():
+                if line.strip():
+                    found.add(os.path.realpath(line.strip()))
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    _GitDirs.found = tuple(sorted(found))
+    return _GitDirs.found
+
+
+def _names_dot_git(part: str) -> bool:
+    """Whether one part of a path is, or as a shell pattern can be, `.git`, in any
+    letter case. A pattern part matches only when it starts with a dot itself, as a
+    shell matches names that start with one; `{a,b}` is expanded first."""
+    for each in expand_braces(part):
+        folded = each.casefold()
+        if folded == ".git" or (folded.startswith(".") and fnmatch.fnmatchcase(".git", folded)):
+            return True
+    return False
+
+
+def names_git_metadata(raw: str, cwd: Path) -> bool:
+    """Whether a path leads into Git's own directory: a part of it named `.git`, or the
+    path, links followed, inside the repository's Git directory wherever that lies."""
+    raw = raw.strip("`'\"")
+    if not raw or "://" in raw:
+        return False
+    if any(_names_dot_git(part) for part in Path(raw).parts):
+        return True
+    joined = os.path.join(cwd, os.path.expanduser(raw))
+    for candidate in {os.path.normpath(joined), os.path.realpath(joined)}:
+        for directory in git_directories():
+            if _inside(candidate, directory):
+                return True
+    return False
+
+
+def expand_braces(text: str) -> list[str]:
+    """`text` with each `{a,b}` group expanded, as a shell and a search filter do; at
+    most 256 results, beyond which the rest is kept unexpanded."""
+    results = [text]
+    for _ in range(8):
+        grown: list[str] = []
+        changed = False
+        for item in results:
+            found = re.search(r"\{([^{}]*,[^{}]*)\}", item)
+            if found is None:
+                grown.append(item)
+                continue
+            changed = True
+            grown += [
+                item[: found.start()] + option + item[found.end() :]
+                for option in found.group(1).split(",")
+            ]
+        results = grown[:256]
+        if not changed:
+            break
+    return results
+
+
 def project_path(raw: str, cwd: Path) -> str | None:
     """`raw` as a repository-relative POSIX path, or None when it is outside the repository."""
     absolute = os.path.realpath(os.path.join(cwd, os.path.expanduser(raw)))
@@ -515,6 +629,11 @@ def edit_rule(
     guarded = role == "builder" or active is not None
     if not guarded:
         return None
+    if names_git_metadata(raw, cwd) or any(names_git_metadata(name, state.ROOT) for name in names):
+        return (
+            f"{relative} lies in Git's own directory (its configuration, attributes, refs "
+            "and hooks), which is not edited during a run."
+        )
     for path in sorted(names):
         if (rule := high_risk(policy, path)) is not None:
             return (
@@ -758,13 +877,64 @@ def history_rule(arguments: list[str]) -> str | None:
         return reason
     if sub == "commit" and any(arg == "--amend" or arg.startswith("--amend") for arg in rest):
         return reason
-    if sub == "checkout" and "--" not in rest:
+    if sub == "checkout" and not path_checkout(rest):
         return reason
     if sub == "branch" and any(
         arg in ("-f", "-d", "-D", "-m", "-M", "-c", "-C", "--force", "--delete", "--move", "--copy")
         for arg in rest
     ):
         return reason
+    return metadata_rule(sub, rest)
+
+
+def path_checkout(rest: list[str]) -> bool:
+    """Whether `git checkout` only restores files: a `--` with at least one path after
+    it, and before it only a tree to restore from and options that do not create,
+    detach or move a branch (review 13, finding 2: `git checkout -b side --` was taken
+    for one)."""
+    if "--" not in rest:
+        return False
+    split = rest.index("--")
+    before, paths = rest[:split], rest[split + 1 :]
+    options = [arg for arg in before if arg.startswith("-")]
+    return (
+        bool(paths)
+        and all(arg in _CHECKOUT_PATH_OPTIONS or arg.startswith("--conflict=") for arg in options)
+        and len(before) - len(options) <= 1
+    )
+
+
+def metadata_rule(sub: str, rest: list[str]) -> str | None:
+    """A factory agent changes files and adds commits; it does not create or move a
+    branch or a tag, nor change Git's configuration, index flags, stash, notes, remotes
+    or other metadata (review 13, finding 2). Reading them stays allowed."""
+    reason = (
+        f"'git {sub}' here changes Git's own metadata (refs, configuration, index flags "
+        "and the like); a factory agent changes files and adds commits only."
+    )
+    positional = [arg for arg in rest if not arg.startswith("-")]
+    if sub in _GIT_METADATA:
+        return reason
+    if sub in _GIT_READ_FORMS:
+        # A bare `git stash` saves and clears the changes; a bare reflog or remote lists.
+        first = rest[0] if rest else None
+        if first is None:
+            return reason if sub == "stash" else None
+        return None if first in _GIT_READ_FORMS[sub] else reason
+    if sub in ("branch", "tag"):
+        listing = any(arg.split("=", 1)[0] in _GIT_LISTING for arg in rest)
+        unknown = [
+            arg for arg in rest if arg.startswith("-") and arg.split("=", 1)[0] not in _GIT_LISTING
+        ]
+        return reason if unknown or (positional and not listing) else None
+    if sub == "config":
+        if any(arg.split("=", 1)[0] in _GIT_CONFIG_WRITES for arg in rest):
+            return reason
+        if any(arg.split("=", 1)[0] in _GIT_CONFIG_READS for arg in rest):
+            return None
+        if positional[:1] in (["get"], ["list"]):
+            return None
+        return None if len(positional) == 1 else reason
     return None
 
 
@@ -1013,8 +1183,20 @@ def command_rule(
                 f"this command writes its output to a high-risk path ({rule.path}: "
                 f"{rule.reason}). High-risk paths are not changed during a build."
             )
+        if guarded and any(
+            names_git_metadata(target, cwd) for target in output_targets(name, arguments)
+        ):
+            return (
+                "this command writes into Git's own directory, which is not changed during a run."
+            )
         if not guarded or writes_nothing(name, arguments, tokens, cwd):
             continue
+        if any(names_git_metadata(token, cwd) for token in argument_values(tokens[1:])):
+            return (
+                "this command is not known to be read-only and names Git's own directory "
+                "(its configuration, attributes, refs and hooks), which is not changed "
+                "during a run."
+            )
         if (rule := mentioned_high_risk(tokens, cwd, policy)) is not None:
             return (
                 f"this command is not known to be read-only and names a high-risk path "
@@ -1041,6 +1223,7 @@ def command_rule(
 def decide(event: dict[str, object]) -> str | None:
     """The reason to deny the tool call, or None to let it through."""
     _Walk.entries = None  # each call reads the tree as it is now
+    _GitDirs.found = None
     tool = event.get("tool_name")
     tool_input = event.get("tool_input")
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
