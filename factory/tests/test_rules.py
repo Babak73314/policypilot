@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
 
 import pytest
@@ -1851,3 +1853,70 @@ def test_r13_4_the_list_of_agents_without_a_model_is_checked(
     _stage_of(data, stage_name)["models_unreported"] = value
     problems = validate_run(_rebind(data), REQUIRED)
     assert any("'models_unreported' is not a list of hook records" in p for p in problems), problems
+
+
+# ------------------------- review 13, finding 8: earlier polls and the publication's order
+
+
+def _earlier_poll(data: dict[str, object], *drop: str, compact: bool = False) -> None:
+    """A judged poll before the one the merge rests on, as the record tool writes it, with
+    the fields in `drop` taken away."""
+    earlier = json.loads(json.dumps(rules.dicts(data, "checks")[-1]))
+    earlier.update(poll="00000000000000aa", at="2026-12-01T09:21:00Z")
+    if compact:
+        results = earlier.pop("results")
+        earlier["superseded_results"] = {
+            "count": len(results),
+            "sha256": hashlib.sha256(json.dumps(results).encode()).hexdigest(),
+        }
+    for key in drop:
+        earlier.pop(key)
+    checks = data["checks"]
+    assert isinstance(checks, list)
+    checks.insert(len(checks) - 1, earlier)
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        pytest.param(
+            lambda d: _earlier_poll(d, "poll"),
+            "checks[0]: a judged poll has no id the record tool gives",
+            id="an earlier poll without its id",
+        ),
+        pytest.param(
+            lambda d: _earlier_poll(d, "head_commit", "base_commit"),
+            "checks[0]: a judged poll names no head commit",
+            id="an earlier poll without its commits",
+        ),
+        pytest.param(
+            lambda d: _earlier_poll(d, "base_commit", compact=True),
+            "checks[0]: a judged poll names no base commit",
+            id="an earlier compact poll without its base",
+        ),
+        pytest.param(
+            lambda d: d["published"].update(confirmed_at="2026-12-01T09:25:00Z"),
+            "the checks the merge rests on were read before the publication was confirmed",
+            id="a publication confirmed after the merge's poll",
+        ),
+    ],
+)
+def test_r13_8_earlier_polls_name_their_evidence_and_a_publication_is_confirmed_first(
+    change: Callable[[dict[str, object]], object], problem: str
+) -> None:
+    """Review 13, finding 8: an earlier judged poll without its id or commits, and a
+    publication confirmed after the poll the merge rests on (and after the merge),
+    passed validation."""
+    data = accepted()
+    assert validate_run(_rebind(data), REQUIRED) == []
+    change(data)
+    found = validate_run(_rebind(data), REQUIRED)
+    assert any(problem in item for item in found), found
+
+
+def test_r13_8_an_earlier_poll_as_the_tool_writes_it_still_validates() -> None:
+    """The control: an earlier judged poll, whole or compact, with its id and commits."""
+    for compact in (False, True):
+        data = accepted()
+        _earlier_poll(data, compact=compact)
+        assert validate_run(_rebind(data), REQUIRED) == []

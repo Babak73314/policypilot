@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -7099,3 +7100,67 @@ def test_r13_7_every_listed_job_is_read_before_the_required_ones(
         assert validate_run(factory.record()) == []
     else:
         unresolved_poll(factory)
+
+
+def _review_13_case(data: dict[str, object], case: str) -> None:
+    checks = data["checks"]
+    assert isinstance(checks, list)
+    if case.startswith("an earlier judged poll"):
+        earlier = json.loads(json.dumps(checks[-1]))
+        earlier["poll"] = "00000000000000ac"
+        for key in ("poll", "head_commit", "base_commit") if "without" in case else ():
+            earlier.pop(key)
+        checks.insert(len(checks) - 1, earlier)
+    else:
+        merged = data["decisions"][-1]["at"]  # type: ignore[index]
+        later = datetime.strptime(merged, "%Y-%m-%dT%H:%M:%SZ") + timedelta(seconds=5)
+        data["published"]["confirmed_at"] = later.strftime("%Y-%m-%dT%H:%M:%SZ")  # type: ignore[index]
+        data["ended_at"] = (later + timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+REVIEW_13_CONTRADICTIONS = [
+    (
+        "an earlier judged poll without its id and commits",
+        "a judged poll has no id the record tool gives",
+    ),
+    (
+        "a publication confirmed after the merge",
+        "the checks the merge rests on were read before the publication was confirmed",
+    ),
+]
+
+
+def test_r13_8_validate_refuses_an_earlier_poll_without_its_evidence(factory: Factory) -> None:
+    """Review 13, finding 8: from a genuine accepted record, an earlier judged poll
+    without its id or commits, and a publication confirmed after the merge (the run's
+    end moved after it), passed 'validate'. Each is now refused; the genuine record and
+    an earlier poll as the tool writes it still validate."""
+    factory.up_to_the_decision()
+    assert "decision recorded: merge" in factory.decide()
+    assert "closed: accepted" in factory.tool("finish")
+    record = factory.folder / "run.json"
+    good = record.read_text()
+    assert "well-formed" in factory.tool("validate")
+    control = json.loads(good)
+    _review_13_case(control, "an earlier judged poll, whole")
+    record.write_text(json.dumps(rebound(control)))
+    assert "well-formed" in factory.tool("validate")
+    missed = []
+    for case, problem in REVIEW_13_CONTRADICTIONS:
+        data = json.loads(good)
+        _review_13_case(data, case)
+        record.write_text(json.dumps(rebound(data)))
+        done = subprocess.run(
+            [sys.executable, str(factory.tree / "factory/bin/run_record.py"), "validate"],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=factory.tree,
+            env=factory.env,
+        )
+        out = done.stdout + done.stderr
+        if done.returncode != 1 or problem not in out:
+            missed.append((case, done.returncode, out))
+    record.write_text(good)
+    assert "well-formed" in factory.tool("validate")
+    assert missed == []

@@ -673,6 +673,13 @@ def _poll_problems(index: int, entry: dict[str, object], newest: bool = False) -
                 problems.append(f"{where}: results[{position}] {bad}")
     judged = results is not None or isinstance(superseded, dict)
     if judged and error is None:
+        # The record tool writes these with every poll it judges, kept whole or compact
+        # (review 13, finding 8): a judged poll without them names no evidence.
+        if "poll" not in entry:
+            problems.append(f"{where}: a judged poll has no id the record tool gives")
+        for key, what in (("head_commit", "head commit"), ("base_commit", "base commit")):
+            if key not in entry:
+                problems.append(f"{where}: a judged poll names no {what}")
         problems += _judged_poll_problems(where, entry, results, superseded, newest)
     if judged == (error is not None):
         problems.append(
@@ -973,6 +980,13 @@ def _accepted_round_problems(
     for (before, earlier), (after, later) in itertools.pairwise(dated):
         if later < earlier:
             problems.append(f"{after} before {before}")
+    # 'publish' confirms the push before any poll can be read on it (review 13,
+    # finding 8); its time against the publication's own is checked with the record.
+    confirmed, polled = field(published, "confirmed_at"), field(checks, "at")
+    if is_time(confirmed) and is_time(polled) and str(polled) < str(confirmed):
+        problems.append(
+            "the checks the merge rests on were read before the publication was confirmed"
+        )
     poll, base = field(checks, "poll"), field(checks, "base_commit")
     if not (isinstance(poll, str) and _POLL.fullmatch(poll)):
         problems.append("the poll the merge rests on has no id the record tool gives")
