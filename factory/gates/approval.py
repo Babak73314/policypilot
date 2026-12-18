@@ -100,20 +100,25 @@ def additions(events: Sequence[object], label: str) -> int:
 
 
 def _named(entry: Mapping[str, object]) -> str | None:
+    """A label event's label name, or None when it has none that is more than blanks."""
     label = entry.get("label")
     name = label.get("name") if isinstance(label, Mapping) else None
-    return name if isinstance(name, str) and name else None
+    return name if isinstance(name, str) and name.strip() else None
 
 
 def unclear_additions(events: Sequence[object], label: str) -> int:
     """How many events cannot be read as what they are: an entry that is not an object,
-    an addition of a label whose name cannot be read (no label object, or no non-empty
-    name), or an addition of `label` without a time in GitHub's form. Such an event
-    cannot be placed before or after anything, nor told apart from an approval."""
+    an id that is there but is not a whole number above zero, an addition of a label
+    whose name cannot be read (no label object, or no name that is more than blanks), or
+    an addition of `label` without a time in GitHub's form. Such an event cannot be
+    placed before or after anything, nor told apart from an approval."""
     return sum(
         1
         for entry in events
         if not isinstance(entry, Mapping)
+        # An id given in another form would make the event an anonymous one, told apart
+        # by its content alone.
+        or ("id" in entry and not (type(entry["id"]) is int and entry["id"] > 0))
         # An event without a readable type could be an addition of any label.
         or not isinstance(entry.get("event"), str)
         or not entry["event"].strip()
@@ -150,6 +155,15 @@ def _stable(entry: object) -> str:
     if not isinstance(entry, Mapping):
         return json.dumps(entry, sort_keys=True, default=repr)
     return json.dumps([entry.get("event"), entry.get("created_at"), _named(entry)], default=repr)
+
+
+def unreadable_listing(events: Sequence[object], label: str) -> bool:
+    """Whether one listing of events cannot be read as one answer: an event that cannot
+    be read (`unclear_additions`), or one id given to two entries."""
+    ids = Counter(_identity(entry) for entry in events)
+    return bool(unclear_additions(events, label)) or any(
+        identity.startswith("id ") and count > 1 for identity, count in ids.items()
+    )
 
 
 def new_additions(earlier: Sequence[object], later: Sequence[object], label: str) -> int | None:

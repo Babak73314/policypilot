@@ -1322,3 +1322,61 @@ def test_r11_12_the_reset_keeps_what_its_first_listing_could_not_tell(
     else:
         assert code == 1, out
         assert "could not all be read" in out
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "one id twice in the first listing, once after the head change",
+        "one id given as text to the approval and to its removal",
+        "an addition whose label name is only blanks",
+    ],
+)
+def test_r12_13_the_reset_never_passes_on_a_listing_it_cannot_read(
+    small: Callable[[], Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    """Review 12, finding 13: a first listing that gave one id twice, once with an
+    approval after the head change, was read as a fresh approval without the later
+    looks; an id given as text made the approval and its removal two anonymous events;
+    a label name of blanks was read as another label. The label stayed, or was removed
+    with the job passing. Each listing is now read whole before it is used."""
+    old_approval = {
+        "id": 11,
+        "event": "labeled",
+        "label": {"name": LABEL},
+        "created_at": "2026-12-16T09:00:00Z",
+    }
+    base: list[object] = [
+        {"id": 10, "event": "committed", "created_at": "2026-12-16T08:00:00Z"},
+        old_approval,
+    ]
+    at = "2026-12-16T10:04:00Z"
+    removal = {"id": 13, "event": "unlabeled", "label": {"name": LABEL}, "created_at": at}
+    first, later = base, [*base, removal]
+    if case.startswith("one id twice"):
+        first = [*base, {**old_approval, "created_at": at}]
+        later = [*first, removal]
+    elif case.startswith("one id given as text"):
+        first = [base[0], {**old_approval, "id": "11"}]
+        later = [*first, {**removal, "id": "11"}]
+    else:
+        blank = {"id": 12, "event": "labeled", "label": {"name": "   "}, "created_at": at}
+        later = [*base, blank, removal]
+    on, off = {"labels": [{"name": LABEL}]}, {"labels": []}
+    code, canned = reset(
+        small,
+        tmp_path,
+        monkeypatch,
+        "synchronize",
+        labels=[],
+        added_at=[],
+        events=Then(first, first, later),
+        pull=Then(on, on, off),
+    )
+    out = capsys.readouterr().out
+    assert (code, canned.deleted) == (1, [LABEL_PATH]), out
+    assert "could not all be read" in out

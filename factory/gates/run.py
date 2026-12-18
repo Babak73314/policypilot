@@ -497,7 +497,13 @@ def run_reset(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRes
         # Too many events to read: withdrawing is the careful side. The listing is kept,
         # and reconciled with the later ones after a removal.
         first = _events(pull, repository, number)
-        if approval.is_stale(first or [], label, pull_request.get("updated_at")):
+        # A listing that cannot be read as one answer never shows the label fresh: it is
+        # taken as stale, and the reconciliation after the removal fails on it.
+        if (
+            first is None
+            or approval.unreadable_listing(first, label)
+            or approval.is_stale(first, label, pull_request.get("updated_at"))
+        ):
             # Look once more just before removing it: a person may have added the label
             # again, to this head, in the meantime.
             now = pull.pull_request()
@@ -505,8 +511,10 @@ def run_reset(args: argparse.Namespace) -> tuple[dict[str, object], list[GateRes
             moved = approval.head_sha(now) != approval.head_sha(pull_request)
             if moved:
                 summary = "The head moved on again; the run for that change withdraws the label."
-            elif label in approval.labels(now) and approval.is_stale(
-                looked or [], label, pull_request.get("updated_at")
+            elif label in approval.labels(now) and (
+                looked is None
+                or approval.unreadable_listing(looked, label)
+                or approval.is_stale(looked, label, pull_request.get("updated_at"))
             ):
                 # Between this last look and the removal a person could still add the
                 # label again, and the removal by name would take that addition too. The
