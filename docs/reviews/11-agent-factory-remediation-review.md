@@ -410,3 +410,32 @@ synchronized and the limit of missing records is described accurately. Both are 
 (findings 1 and 10); the README states the delivery limit. The review's other
 suggestion, keeping the intermediaries' names in the guard's reverse search, is not
 built (finding 11).
+
+## Corrections after review 12
+
+[Review 12](12-agent-factory-remediation-review.md) checked this triage on 18 December
+2026. The text above is left as it was written; these corrections hold where it
+differs.
+
+- Statuses. Of the fifteen findings this triage calls fixed, review 12 judged four
+  fixed (1, 5, 7 and 14) and eleven partly fixed (2, 3, 4, 6, 8, 9, 10, 12, 13, 15 and
+  16), and finding 11 not fixed, as this triage says. Review 12's findings name what
+  remained; its triage says what was done.
+- `27d25a8` (findings 1 and 10). The parent run is two comparisons, and the triage
+  gave the second as if it were the first. Checked again on 18 December 2026, with the
+  tests of `27d25a8` and the code of `e2958af`, `-k "r11_1_ or r11_10"` over
+  `factory/tests/test_records.py`:
+  - Literal (the tests as committed): 3 behavioural, 4 setup. The two overlapping-stop
+    cases fail at `assert (1, 1) == (2, 1)` and `assert (1, 1) == (2, 2)`, the lock
+    test at `assert 0 is None`; the three missing-record cases and the control raise
+    `KeyError: 'agents_open'`, a field `27d25a8` adds, before they reach what they
+    check. The control does not pass in this comparison.
+  - Adapted (the assertions on `agents_open` removed, and the control's tuple reduced
+    to `agents_running == 0`): 6 behavioural, the three missing-record cases now at
+    `assert 0 >= 1`, and the control passes. This is the comparison the triage
+    describes.
+- `f620355` (findings 5 and 8). Its nine tests are four mode cases (two files, two
+  index flags), two receiving-repository cases (text added to `decision.md` after an
+  escalation, and to `verify.md` after a merge), two command cases (a record commit and
+  `publish` exited 0) and one escalation; not "three publication cases" beside the two
+  commands. All nine failed behaviourally, as the triage says.

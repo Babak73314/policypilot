@@ -3,13 +3,14 @@
 A small loop in which coding agents change this repository from a written intent, while
 deterministic checks decide what is acceptable and a person approves anything risky.
 
-> **Status on 17 December 2026: built and reviewed ten times, not yet run.** The
+> **Status on 18 December 2026: built and reviewed eleven times, not yet run.** The
 > gates, the local guard, the record tool, the four agents and the skill exist, and
 > their unit tests pass. Independent reviews on 16 December 2026 found 24, then 30,
-> then 5, then 16 problems, and on 17 December 2026 17 more in the fixes for the
+> then 5, then 16 problems, on 17 December 2026 17 more in the fixes for the
 > fourth, 16 more in the fixes for the fifth, 18 more in the fixes for the sixth,
 > 18 more in the fixes for the seventh, 16 more in the fixes for the eighth and 16
-> more in the fixes for the ninth;
+> more in the fixes for the ninth, and on 18 December 2026 16 more in the fixes for
+> the tenth;
 > the reviews and what was changed for each finding are in
 > [review 03](../docs/reviews/03-agent-factory-review.md),
 > [review 04](../docs/reviews/04-agent-factory-fixes-review.md),
@@ -19,12 +20,15 @@ deterministic checks decide what is acceptable and a person approves anything ri
 > [review 07](../docs/reviews/07-agent-factory-remediation-review.md),
 > [review 08](../docs/reviews/08-agent-factory-remediation-review.md),
 > [review 09](../docs/reviews/09-agent-factory-remediation-review.md),
-> [review 10](../docs/reviews/10-agent-factory-remediation-review.md) and
-> [review 11](../docs/reviews/11-agent-factory-remediation-review.md). Report 05
-> and the triages of reviews 06 to 11 are written by the author of the fixes, and
-> the fixes for review 11 have not been reviewed by anyone else yet. No factory run
-> has taken place, the hooks have not been exercised in a live Claude Code session,
-> and the base-anchored workflow has never run.
+> [review 10](../docs/reviews/10-agent-factory-remediation-review.md),
+> [review 11](../docs/reviews/11-agent-factory-remediation-review.md) and
+> [review 12](../docs/reviews/12-agent-factory-remediation-review.md). Report 05
+> and the triages of reviews 06 to 12 are written by the author of the fixes, and
+> the fixes for review 12 have not been reviewed by anyone else yet. Review 12's round
+> is the last of this pull request: its aim is that this file claims what the code
+> does, and the findings left are listed under Limits for a later pull request. No
+> factory run has taken place, the hooks have not been exercised in a live Claude
+> Code session, and the base-anchored workflow has never run.
 >
 > **The base-anchored workflow is allowed, and has not run yet.** Since 2 December
 > 2026 GitHub blocks `pull_request_target` in public repositories unless an Actions
@@ -133,8 +137,10 @@ prepared layouts are not accounted for either (review 10, finding 11, and review
 finding 11): a `..` after a link in the path the tool is given, which the guard removes
 as text before it follows the links, so it does not collect the names the system passes
 on the way; a protected name reached through a cycle of links outside the tree; and a
-link outside the tree named `.env` whose target is an ordinary file of the tree, which
-is read through the link names but not through the file's own name. It denies
+link outside the tree named `.env` that points to an ordinary file, inside the tree or
+outside it, which is denied when read through that link but allowed when read through
+another name that reaches the same file without passing the link (review 12, finding
+14). It denies
 a check or gate run that writes its output to a high-risk path. The spec writer may
 write and rewrite its run's spec, and nothing else. A factory agent pushes nothing, does
 not use `gh`, does not run the record tool and does not rewrite or move its branch, and
@@ -154,7 +160,12 @@ token counts from what Claude Code wrote; no model types them in. A token count 
 total of complete usage entries or it is empty, with the reason. Cost is left empty,
 with the reason, because Claude Code reports none per agent.
 
-What a recorded `merge` rests on (`factory/rules.py`):
+What a recorded `merge` rests on (`factory/rules.py`). Each check below reads the
+working tree, the index, Git's settings and attributes, the run's work folder or the
+hook records at one moment, as this machine's Git and file system show them. Unless a
+sentence says otherwise, it holds when no other process of the same user changes those
+files, that metadata or the free space between that moment and the step that relies on
+it; what such a process can do is listed under Limits.
 
 - The gate results, the verifier's verdict and the pull request's checks each carry a
   digest of what was reviewed: every file of the commit, the intent and the spec
@@ -198,7 +209,13 @@ What a recorded `merge` rests on (`factory/rules.py`):
   are not all known yet. The stage hook counts an agent's starts and stops apart, so
   two overlapping starts and one stop leave it running, and a hook record that cannot
   be read, or lacks the fields the hook always writes, counts as a running agent of
-  every build and verify stage. The hook reads, changes and writes a record under the
+  every build and verify stage. A record counts its agent running when its counts show
+  more starts than stops, or a count that is not a whole number, whatever its times
+  say, and when it has a start time with no end after it; a record with no sign of a
+  start (no start time and no start counted) is not counted running. A builder or
+  verifier record that names no stage (an agent started between stages) counts for
+  every build and verify stage of the run: whether it runs, and the models it
+  reported. The hook reads, changes and writes a record under the
   run's lock of its hook records (`factory/.work/<run>/agents.lock`), which the record
   tool takes to read them, so two hook processes for one agent never write over each
   other's starts, stops or models. A build or verify stage names the agents it ended
@@ -222,7 +239,9 @@ What a recorded `merge` rests on (`factory/rules.py`):
   the intent and the spec alone and the intent and the spec are the same in HEAD, the
   index and the working tree as the intent the run started with and the spec
   `check-spec` accepted (an index flag that hides a difference from `git status` does
-  not hide it there), and every record commit after it checks the same; before then a
+  not hide it there), and every record commit after it checks the same, as does every
+  later `begin build`. `check-spec` reads the spec once and keeps the digest of the
+  bytes it parsed and scanned; before then a
   record commit may hold the intent, the spec and `run.json` only, so no verdict or
   decision text comes before the build.
 - A record commit holds the run folder and nothing else staged, submodule paths
@@ -231,13 +250,21 @@ What a recorded `merge` rests on (`factory/rules.py`):
   write them back: a filter, an encoding setting, an index flag such as
   assume-unchanged, or an attribute such as `eol` that would make either differ
   refuses the commit (`.gitattributes` is a high-risk path, so a spec cannot allow
-  it). Each record file must be an ordinary file (mode 100644, no conflict) in the
+  it). That is a checkout by this machine's Git, with its settings and attributes: an
+  override in `.git/info/attributes` or the configuration that hides a conversion the
+  committed `.gitattributes` asks for is not seen, and a clone elsewhere may then write
+  the files otherwise and fail `validate` (review 12, finding 10). Each record file must be an ordinary file (mode 100644, no conflict) in the
   index and in the commit, whatever an index flag hides. What Git stores is scanned
   for public data, and the commit and its paths are read back. `verify.md` and
   `decision.md` are appended to only when they hold what the tool last wrote into them
   (or do not exist yet), and are committed, published and carried by the closing push
   only then, so text the tool did not write is never carried into a verdict or a
-  decision, nor onto origin. The tool keeps a copy of its own last text in the run's
+  decision, nor onto origin. The tool reads the file once, through a descriptor that
+  follows no link, and records the digest of the text it wrote, not of the file read
+  again. Every commit a publication or a closing push would send that holds
+  `verify.md` or `decision.md` must hold a version whose digest an entry of the record
+  gives, so text committed by hand and then restored is not published in an earlier
+  commit either; `run.json` is not checked commit by commit. The tool keeps a copy of its own last text in the run's
   work folder (`factory/.work/<run>/`). An escalation, and the closing of a run
   whatever its outcome, move other text aside into that folder, put back the tool's
   own last text, and say so; on an accepted run that withdraws the acceptance. While
@@ -256,7 +283,8 @@ What a recorded `merge` rests on (`factory/rules.py`):
   that arrived but could not be confirmed is confirmed by running `publish` again
   before the run is closed), the branch on origin must exist and still be at that
   commit, it must be the verified work, and the contract's history
-  must be intact; the push itself is conditional on origin still holding that commit
+  must be intact; the commit checked is resolved once and pushed by its id, as in
+  `publish`, so a commit added locally after the check is not sent; the push itself is conditional on origin still holding that commit
   (`--force-with-lease`, a compare-and-swap: the new head descends from it, so nothing
   is overwritten). A closing command never creates the branch on origin, whether its
   publication failed or the branch was removed. Otherwise the final record stays
@@ -286,17 +314,24 @@ What a recorded `merge` rests on (`factory/rules.py`):
   the marker's run and every open run, whatever the marker says, and no failure to
   read a policy or the marker, nor one candidate that cannot be read, stops it. It
   writes the entry into the round the record is in (one more than its returns), and
-  only under the record lock. The gap left is a `checks` that can neither write the
-  note nor take the record lock, which leaves no trace that a poll was asked for. A
-  command refuses a marker whose round is not the record's round. No command changes a
+  only under the record lock. A note names how many such entries the record held when
+  it was written, and a poll counts only while the record still holds that many, so a
+  request that could only mark the record outranks a note written before it. Two gaps
+  are left, and neither leaves a trace that a poll was asked for: a `checks` that can
+  neither write the note nor take the record lock, and one that takes the record lock
+  but cannot replace the record (a run folder it cannot write, a full disk; review 12,
+  finding 7). A command refuses a marker whose round is not the record's round. No command changes a
   record without the lock. A poll holds the record's lock; an older poll that finishes
   after a newer one is dropped, and none writes to a run that has closed.
 - A required workflow is resolved once per poll to one run and attempt of this pull
   request's branch into its base, with the event its file runs on
   (`pull_request_target` for the anchor, `pull_request` otherwise), and its jobs are
-  read from that attempt, twice. A branch is read only as a branch name Git accepts
-  (no `..`, no `@{`, no control character, and the rest of `git check-ref-format`'s
-  rules), wherever a run, an association or the anchor's run name gives one. Before
+  read from that attempt, twice, against the run's head commit as each read gives it,
+  which must be a commit id and the same both times. A branch is read only as a branch
+  name Git accepts (not `HEAD` or `@`, no `..`, no `@{`, no control character, and the
+  rest of `git check-ref-format`'s rules), wherever a run, an association or the
+  anchor's run name gives one. A listing of jobs must hold jobs only, before they are
+  counted. Before
   any entry of a listing is passed over as another pull request's or another branch's,
   the listing must not give one run id or one run number twice; an association that
   names this pull request at another head commit than its run, and a job that names
@@ -348,8 +383,9 @@ What a recorded `merge` rests on (`factory/rules.py`):
 - A final decision is final: nothing is recorded after it, `finish` checks it once
   more against what is committed, and `abort` withdraws it. `finish` holds an accepted
   record to everything `validate` checks, the Git history included, before it commits
-  it: a record that would not validate is withdrawn, never committed or pushed as
-  accepted.
+  it: a record that would not validate in this clone is withdrawn, never committed or
+  pushed as accepted (a clone elsewhere reads the same commits, except where this
+  machine's Git settings hide a conversion; see Limits).
 
 `validate` checks an accepted record against these rules: the checks against their
 summary (each required check once, from one run, from the event its workflow runs on, in
@@ -380,12 +416,18 @@ gate result, verdict, poll and decision (and a withdrawal) is dated within the r
 publication gives its time. A close run again after its push failed can withdraw a merge
 or record an escalation after the end the first attempt wrote; the run's end then moves
 to that step. A judged poll holds together whether it keeps its results or only their
-count: one that passed finished and names nothing missing, pending or failed; a finished
-one has at least as many results as the checks it requires, and a result for each when
-it keeps them; a finished one that did not pass names a failure.
+count, and gives its four lists (required, missing, pending, failed) either way: one
+that passed finished and names nothing missing, pending or failed, and an earlier poll
+that passed and kept its results holds none that did not succeed; a finished one has at
+least as many results as the checks it requires, and a result for each when it keeps
+them; a finished one that did not pass names a failure. The contract is dated within
+the run, and the accepted round's evidence comes in the order the tool writes it: the
+contract, the gates, the verdict, the last publication, the poll the merge rests on,
+the merge (entries of the same second are in order).
 Each kept result gives a name, a result and whether it is required, and its workflow,
 event, run, attempt and job are of the right kind. What the approver was told the rules
-would do (`rules_shown_sha256`) is a digest, and only on an approve stage. In a full
+would do (`rules_shown_sha256`) is a digest, and only on an approve stage; `validate`
+cannot rebuild what the approver was shown, so a digest of other text passes. In a full
 clone also the
 commits the record names and that only record files changed between them, that the base
 commit comes strictly before the commit that fixed the contract, does not already hold
@@ -422,8 +464,9 @@ secret of an unknown shape.
   not a security boundary; the gates are what a change cannot talk its way past. Its
   file rules follow links (see Local guardrails), with the stated gaps: a hard link to
   a `.env` file outside the tree, a `..` after a link in the path the tool is given, a
-  protected name reached through a cycle of links outside the tree, and a file of the
-  tree that a link named `.env` outside the tree points to, read by its own name.
+  protected name reached through a cycle of links outside the tree, and a file, inside
+  the tree or outside it, that a link named `.env` outside the tree points to, read by
+  a name that does not pass that link.
 - The stage hook and the record tool take one lock for the hook records, so what a
   hook process wrote is not lost to another. A builder or verifier started or resumed
   and not yet stopped holds up a merge. A start that `finish` cannot see yet (one that
@@ -482,6 +525,39 @@ secret of an unknown shape.
   not that GitHub sends them.
 - The verifier and the builder are different models from one provider. The gates, not
   the verifier, are the independent control.
+- Left for a later pull request (review 12). Each needs a process of the same user, or
+  an answer from GitHub that its documentation does not promise; none is known to be
+  reachable by a factory agent through its tools within the guard's rules:
+  - A `checks` that takes the record lock but cannot replace the record (a run folder
+    it cannot write, a full disk), and cannot write its note either, leaves no trace
+    that a poll was asked for: a decision can then still be recorded on the earlier
+    poll (finding 7). A durable sign of such a failure needs storage that this case
+    lacks by definition.
+  - A record commit checks a checkout with this machine's Git settings and attributes.
+    A local override that hides a conversion the committed `.gitattributes` asks for
+    lets a record be pushed that a clone elsewhere writes otherwise and refuses
+    (finding 10). Checking it with Git's settings isolated is a new mechanism.
+  - The guard's reverse search loses a link named `.env` outside the tree when another
+    name reaches its target directly, wherever that target is (finding 14).
+  - `validate` checks `rules_shown_sha256` only as a digest on an approve stage; it
+    cannot rebuild what the approver was shown (finding 9).
+  - A hook record with no sign of a start (no start time and no start counted) is not
+    counted running; an agent an earlier count found running stays open until a
+    record shows it stopped (finding 11).
+  - A publication and a closing push check every version of `verify.md` and
+    `decision.md` in the commits they send, but not of `run.json`: an earlier commit
+    of a hand-edited `run.json` that a later commit put back is sent with them.
+  - The checks above read local files and Git metadata at a moment (see Records): a
+    process of the same user that changes them between that moment and the step that
+    relies on it, as the review did by pausing a command, is outside what they show.
+    Where a value is read once and passed on (the commit a push sends, the spec's bytes,
+    the text appended to an evidence file), that gap is closed; elsewhere it is not.
+  - The approval reset reads each listing whole before it uses it. When its first
+    listing cannot be read and the look just before the removal reads cleanly with a
+    later approval, the label stays and the job passes on that second listing.
+  - What the record tool and the reset do with workflow runs, jobs and label events
+    that contradict each other was tested with canned answers only (findings 3, 4 and
+    13); whether GitHub ever sends such answers is not known.
 
 ## Before merging a pull request (the owner)
 
