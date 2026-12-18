@@ -1379,3 +1379,41 @@ def test_r13_1_a_check_does_not_write_its_log_to_a_high_risk_path(
 def test_r13_1_ordinary_check_runs_are_allowed(project: Path, command: str, cwd: str) -> None:
     start_run(project)
     assert bash(project, command, agent="builder", cwd=cwd) is None, command
+
+
+# ----------------------------------------------- review 14: the guard's remaining gaps
+
+
+@pytest.mark.parametrize(
+    ("command", "cwd"),
+    [
+        ("pytest -q --override-ini log_file=factory/README.md docs", ""),
+        ("pytest -q --override-ini=log_file=factory/README.md docs", ""),
+        ("uv run pytest --override-ini log_file=../../factory/README.md", "apps/api"),
+        ("uv run pytest --override-ini=log_file=../../factory/README.md", "apps/api"),
+    ],
+)
+def test_r14_1_the_long_override_option_is_an_output_target(
+    project: Path, command: str, cwd: str
+) -> None:
+    """Review 14, finding 1: `--override-ini`, the long form of pytest's `-o`, passed
+    the guard, and `--override-ini log_file=factory/README.md` emptied the protected
+    file. Both spellings are judged like `-o`: the file is the part after `=`."""
+    start_run(project)
+    reason = bash(project, command, agent="builder", cwd=cwd)
+    assert reason is not None, command
+    assert "high-risk path" in reason, reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest -q --override-ini=log_file=/tmp/factory-test.log docs",
+        "pytest -q --override-ini log_cli=true docs",
+        "pytest -q --override-ini=cache_dir=/tmp/factory-cache docs",
+        "pytest -q -o log_file=/tmp/factory-test.log docs",
+    ],
+)
+def test_r14_1_an_override_that_writes_elsewhere_is_allowed(project: Path, command: str) -> None:
+    start_run(project)
+    assert bash(project, command, agent="builder") is None, command

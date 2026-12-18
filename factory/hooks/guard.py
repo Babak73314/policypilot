@@ -86,7 +86,7 @@ _GH_VALUE_OPTIONS = {"-R", "--repo", "--hostname"}
 _OUTPUT_OPTIONS = {
     "pytest": (
         "--junitxml", "--junit-xml", "--report-log", "--resultlog", "--basetemp", "-o",
-        "--log-file", "--debug", "--cov-report",
+        "--override-ini", "--log-file", "--debug", "--cov-report",
     ),
     "mypy": (
         "--junit-xml", "--cache-dir", "--html-report", "--txt-report", "--xml-report",
@@ -969,7 +969,7 @@ def output_targets(name: str, arguments: list[str]) -> list[str]:
     # type: the file is the part after `=` or after `:`.
     found: list[str] = []
     for option, target in targets:
-        if option == "-o" and "=" in target:
+        if option in ("-o", "--override-ini") and "=" in target:
             target = target.partition("=")[2]
         elif option == "--cov-report":
             if ":" not in target:
