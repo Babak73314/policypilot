@@ -409,7 +409,7 @@ def sha256_of(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def append_record(path: Path, header: str, addition: str, *, prior: str | None) -> None:
+def append_record(path: Path, header: str, addition: str, *, prior: str | None) -> str:
     """Add `addition` to a record file (verify.md, decision.md), starting it with
     `header`. The file is read only when it is an ordinary file with one name, and the
     new text replaces it as a whole: nothing is written through a link or a hard link
@@ -418,34 +418,52 @@ def append_record(path: Path, header: str, addition: str, *, prior: str | None) 
     `prior` is the digest the record says the file has now, or None where the record
     holds no entry for it yet and the file must not exist: text the tool did not write
     is never carried into a verdict or a decision. A link is refused first, before its
-    target is read for the comparison."""
+    target is read for the comparison.
+
+    The file is read once, through one descriptor: the bytes compared with `prior` are
+    the bytes the new text starts with. Returns the digest of the text written, which
+    the caller records: a change made to the file after this wrote it is never taken
+    for the tool's own text."""
     try:
         info: os.stat_result | None = path.lstat()
     except FileNotFoundError:
         info = None
-    if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+    held: bytes | None = None
+    if info is not None and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        # Opened only after lstat said it is an ordinary file: never a pipe or a device.
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            descriptor = None
+        if descriptor is not None:
+            with os.fdopen(descriptor, "rb") as handle:
+                # The file as opened is the one compared and continued.
+                info = os.fstat(handle.fileno())
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    held = handle.read()
+    if info is not None and held is None:
         fail(
             f"{path.name} is not an ordinary file of its own (a link or a hard link); "
             f"nothing is recorded. Restore it (git checkout HEAD -- {path.name}) or "
             "remove it if it was never committed, and run this again."
         )
-    if sha256_of(path) != prior:
+    if (None if held is None else sha256_bytes(held)) != prior:
         fail(
             f"{path.name} is not what the tool last wrote into it"
             + (" (it should not exist yet)" if prior is None else "")
             + f"; nothing is recorded. Restore it (git checkout HEAD -- {path.name}), or "
             "remove it if it was never committed, and run this again."
         )
-    if info is None:
-        existing = header
-    else:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(descriptor, encoding="utf-8") as handle:
-            existing = handle.read()
+    try:
+        existing = header if held is None else held.decode("utf-8")
+    except UnicodeDecodeError:
+        fail(f"{path.name} is not UTF-8 text; nothing is recorded")
+    text = existing + addition
     # A copy of what the tool wrote, outside the run folder: if the file is changed
     # before it is committed, the tool's own text can be put back (`set_aside_foreign`).
-    state.write_atomically(written_copy(path), existing + addition)
-    state.write_atomically(path, existing + addition)
+    state.write_atomically(written_copy(path), text)
+    state.write_atomically(path, text)
+    return sha256_bytes(text.encode("utf-8"))
 
 
 def written_copy(path: Path) -> Path:
@@ -1806,7 +1824,7 @@ def cmd_record_verify(args: argparse.Namespace) -> None:
     verdict = keyword(message, "VERDICT", VERDICTS) or "unreadable"
     path = run_folder(rules, run) / "verify.md"
     earlier = dicts(data, "verify")
-    append_record(
+    written = append_record(
         path,
         f"# Verification of run {run}\n\n"
         "The verifier's final message for each round, word for word, except that "
@@ -1834,7 +1852,7 @@ def cmd_record_verify(args: argparse.Namespace) -> None:
             "diff_sha256": diff_sha,
             "inputs_sha256": inputs,
             # verify.md as this verdict left it; the approver reads exactly this.
-            "file_sha256": sha256_of(path),
+            "file_sha256": written,
         }
     )
     save(rules, run, data)
@@ -2909,8 +2927,9 @@ def append_decision(
     body: Sequence[str],
     *,
     prior: str | None,
-) -> None:
-    append_record(
+) -> str:
+    """Append a decision to decision.md; returns the digest of the text written."""
+    return append_record(
         run_folder(rules, run) / "decision.md",
         f"# Decision on run {run}\n\n"
         "What the approver proposed and what the record tool recorded after holding the "
@@ -2991,7 +3010,7 @@ def record_decision(args: argparse.Namespace) -> None:
     ]
     body += [f"- Changed by rule: {blocker}" for blocker in blockers]
     body += ["", "### The approver's message", "", public.redact(message.strip())[:_MAX_MESSAGE]]
-    append_decision(
+    written = append_decision(
         rules, run, round_number, recorded, body, prior=last_file_digest(dicts(data, "decisions"))
     )
     if approver_inputs(rules, run) != inputs:
@@ -3012,7 +3031,7 @@ def record_decision(args: argparse.Namespace) -> None:
             "model_independence": independence,
             "head_commit": head,
             "impl": impl,
-            "file_sha256": sha256_of(run_folder(rules, run) / "decision.md"),
+            "file_sha256": written,
         }
     )
     if recorded == "return":
@@ -3067,7 +3086,7 @@ def record_escalation(
     note, left = set_aside_foreign(rules, run, "decision.md", dicts(data, "decisions"))
     if note:
         reasons = [*reasons, note]
-    append_decision(
+    written = append_decision(
         rules,
         run,
         round_number,
@@ -3090,7 +3109,7 @@ def record_escalation(
             "proposal_eligible": False,
             "head_commit": git("rev-parse", "HEAD"),
             "impl": implementation(rules, run),
-            "file_sha256": sha256_of(run_folder(rules, run) / "decision.md"),
+            "file_sha256": written,
         }
     )
     data["outcome"] = "escalated"

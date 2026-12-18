@@ -6378,3 +6378,45 @@ def test_r12_4_an_anchor_run_that_reads_the_same_twice_is_green(factory: Factory
         },
     )
     assert "checks: all green" in factory.tool("checks", "--wait", "0")
+
+
+@pytest.mark.parametrize("name", ["verify.md", "decision.md"])
+def test_r12_5_text_added_right_after_the_tool_wrote_is_not_taken_as_its_own(
+    factory: Factory, name: str
+) -> None:
+    """Review 12, finding 5: another process appended a line to decision.md right after
+    'record-decision' wrote it, before the digest was taken; the record took the
+    changed file as the tool's text, and 'finish' published the line. The tool now
+    records the digest of the text it wrote."""
+    foreign = "\nA line the tool did not write.\n"
+    if name == "verify.md":
+        factory.start()
+        factory.spec()
+        factory.build()
+        factory.tool("gates")
+        factory.stage("verify", PASS)
+        point, command = "records.append_record", "record-verify"
+    else:
+        factory.up_to_the_decision()
+        factory.stage("approve", MERGE)
+        point, command = "records.append_decision", "record-decision"
+    path = factory.folder / name
+    code, out = _with_interference(
+        factory, {point: f"open({str(path)!r}, 'a').write({foreign!r})"}, command
+    )
+    assert code == 0, out
+    assert foreign in path.read_text()
+    if name == "verify.md":
+        tip = git(factory.tree, "rev-parse", "HEAD")
+        out = factory.tool("commit", "gates and verification", expect=1)
+        assert "verify.md is not what the record tool last wrote into it" in out, out
+        assert git(factory.tree, "rev-parse", "HEAD") == tip
+    else:
+        assert "decision recorded: merge" in out, out
+        out = factory.tool("finish")
+        assert foreign not in str(remote_tree(factory, f"factory/runs/{factory.run}/{name}"))
+        assert "closed: escalated" in out, out
+    key = "verify" if name == "verify.md" else "decisions"
+    written = factory.tree / "factory/.work" / factory.run / f"{name}.written"
+    recorded = [entry["file_sha256"] for entry in factory.record()[key]]  # type: ignore[union-attr,index]
+    assert hashlib.sha256(written.read_bytes()).hexdigest() in recorded
