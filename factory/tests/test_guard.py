@@ -1250,3 +1250,84 @@ def test_r13_2_staging_committing_and_reading_are_still_allowed(
 ) -> None:
     start_run(project)
     assert bash(project, command, agent="builder") is None, command
+
+
+# ------------------------------------- review 13, finding 3: what a search filter selects
+
+
+@pytest.mark.parametrize(
+    "glob",
+    [
+        "**/.en[v]",
+        "**/.EN[V]",
+        ".en?",
+        "*",
+        "**/*",
+        ".*",
+        "*env",
+        "?env",
+        ".{env,x}",
+        "**/.[e]nv",
+        "**/.[^x]nv",
+        r".e\nv",
+        "src/*.py,**/.en[v]",
+        "*.py **/.en[v]",
+        "apps/api/.e*",
+    ],
+)
+def test_r13_3_a_search_filter_that_selects_an_env_file_is_refused(
+    project: Path, glob: str
+) -> None:
+    """Review 13, finding 3: a verifier's Grep over the repository with the filter
+    `**/.en[v]` passed the guard, which looked only at how the filter is spelled, and
+    ripgrep returned the ignored `.env` file's contents. A filter is now judged by the
+    `.env` files of the search's folder it can select, in any letter case. The marker
+    is synthetic."""
+    (project / ".env").write_text("EXAMPLE_ONLY=marker\n")
+    (project / "apps/api").mkdir(parents=True, exist_ok=True)
+    (project / "apps/api/.env").write_text("EXAMPLE_ONLY=marker\n")
+    search = {"pattern": "EXAMPLE_ONLY", "glob": glob, "path": str(project)}
+    assert call(project, "Grep", {**search, "output_mode": "content"}, agent="verifier")
+    assert call(project, "Glob", {"pattern": glob, "path": str(project)}) is not None
+
+
+@pytest.mark.parametrize(
+    ("glob", "path"),
+    [
+        ("*.py", ""),
+        ("**/*.md", ""),
+        ("*.{ts,tsx}", ""),
+        ("!*.py", ""),
+        ("!.env", ""),
+        ("*", "docs"),
+        ("**/*", "docs"),
+        (".env.example", ""),
+    ],
+)
+def test_r13_3_ordinary_search_filters_are_allowed(project: Path, glob: str, path: str) -> None:
+    """The controls: a filter that selects no `.env` file of the folder searched, and the
+    example file, which is not protected."""
+    (project / ".env").write_text("EXAMPLE_ONLY=marker\n")
+    (project / ".env.example").write_text("EXAMPLE_ONLY=\n")
+    (project / "docs").mkdir(exist_ok=True)
+    (project / "docs/note.md").write_text("A note.\n")
+    search = {"pattern": "EXAMPLE_ONLY", "glob": glob, "path": str(project / path)}
+    assert call(project, "Grep", search, agent="verifier") is None
+    assert call(project, "Glob", {"pattern": glob, "path": str(project / path)}) is None
+
+
+def test_r13_3_without_an_env_file_a_broad_filter_is_allowed(project: Path) -> None:
+    assert not list(project.rglob(".env"))
+    assert call(project, "Grep", {"pattern": "x", "glob": "*", "path": str(project)}) is None
+
+
+def test_r13_3_a_search_outside_the_tree_is_judged_by_any_env_name(
+    project: Path, tmp_path: Path
+) -> None:
+    """Outside the repository the guard does not list the files: a filter that could
+    select a `.env` name is refused, an ordinary one is not."""
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    for glob in ("*", ".en[v]", "**/.env.loca?"):
+        assert call(project, "Grep", {"pattern": "x", "glob": glob, "path": str(outside)})
+    assert call(project, "Grep", {"pattern": "x", "glob": "*.py", "path": str(outside)}) is None

@@ -560,20 +560,102 @@ def holds_high_risk(policy: Policy, relative: str) -> HighRisk | None:
 
 def read_rule(tool: str, tool_input: dict[str, object], cwd: Path) -> str | None:
     """No reading of .env files: Read's file, and the path or file filter of Grep and Glob.
-    A path is also judged by what it resolves to, so a link to a .env file is one."""
+    A path is also judged by what it resolves to, so a link to a .env file is one, and a
+    filter by the .env files it can select in the folder searched."""
     keys = {"Read": ("file_path",), "Grep": ("path", "glob"), "Glob": ("path", "pattern")}[tool]
+    root = tool_input.get("path")
+    searched = os.path.join(cwd, os.path.expanduser(root)) if isinstance(root, str) else str(cwd)
     for key in keys:
         value = tool_input.get(key)
         if not isinstance(value, str):
             continue
         pattern = key in ("glob", "pattern")
         try:
-            env = is_env_file(value) if pattern else names_env_file(value, cwd)
+            env = (
+                is_env_file(value) or selects_env_file(value, searched)
+                if pattern
+                else names_env_file(value, cwd)
+            )
         except UnclearIdentityError:
             return f"{value} cannot be identified, so it is not read."
         if env:
             return "reading .env files is not allowed; .env.example shows the variable names."
     return None
+
+
+# Names a filter is tried against where the guard does not list the folder searched.
+_ENV_NAMES = (".env", ".env.local", ".env.development", ".env.production", ".env.test")
+
+
+def filter_patterns(value: str) -> list[str]:
+    """The patterns of a search filter: Grep's `glob` takes several, apart by blanks or
+    by commas outside braces, each with its `{a,b}` groups expanded."""
+    parts: list[str] = []
+    current, depth = "", 0
+    for ch in value:
+        if ch in "{}":
+            depth = max(depth + (1 if ch == "{" else -1), 0)
+        if (ch.isspace() or (ch == "," and depth == 0)) and current:
+            parts.append(current)
+            current = ""
+        elif not ch.isspace() and not (ch == "," and depth == 0):
+            current += ch
+    if current:
+        parts.append(current)
+    return [each for part in parts for each in expand_braces(part)]
+
+
+def _as_fnmatch(pattern: str) -> str:
+    """A ripgrep glob part in `fnmatch` form: `[^...]` is `[!...]` and `\\x` is `x`."""
+    out, index = "", 0
+    while index < len(pattern):
+        ch = pattern[index]
+        if ch == "\\" and index + 1 < len(pattern):
+            out += "[" + pattern[index + 1] + "]"
+            index += 2
+            continue
+        if ch == "[" and pattern[index + 1 : index + 2] == "^":
+            out += "[!"
+            index += 2
+            continue
+        out += ch
+        index += 1
+    return out
+
+
+def selects_env_file(value: str, searched: str) -> bool:
+    """Whether a search filter (Grep's `glob`, Glob's `pattern`) can select a protected
+    .env file of the folder searched, whatever its spelling (review 13, finding 3: the
+    filter `**/.en[v]` named no .env file and selected one). A filter selects by the
+    last part of a path; `*` and `?` match a leading dot, as ripgrep's do, and letter
+    case is ignored. In the working tree the filter is tried against the names of its
+    .env files under the folder searched; outside it, against the common .env names.
+    A filter that excludes (`!...`) selects nothing."""
+    real = os.path.realpath(searched)
+    root = os.path.realpath(state.ROOT)
+    names: set[str] = set() if _inside(real, root) else set(_ENV_NAMES)
+    if _inside(real, root) or _inside(root, real):
+        names |= {
+            os.path.basename(absolute).casefold()
+            for absolute, relative in _tree_entries()
+            if is_env_file(relative)
+            and (
+                _inside(absolute, real)
+                or _inside(os.path.realpath(os.path.dirname(absolute)), real)
+            )
+        }
+    if not names:
+        return False
+    for each in filter_patterns(value):
+        if each.startswith("!"):
+            continue
+        last = each.rstrip("/").rsplit("/", 1)[-1]
+        if not last:
+            continue
+        form = _as_fnmatch(last).casefold()
+        if any(fnmatch.fnmatchcase(name, form) for name in names):
+            return True
+    return False
 
 
 def edit_rule(
