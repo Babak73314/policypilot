@@ -4,11 +4,11 @@
 WhatsApp find, compare and apply for cover, while licensed human agents stay in control of
 anything binding.
 
-> **Status: Phase 1 built and running locally; not deployed.** Everything in the table below
-> exists and is tested in CI with a scripted demo model, and the eval suite has been run against
-> Claude through the live API ([results](docs/evals/latest.md)). The OpenAI fallback has not been
-> run against its live API (see [Known limitations](#known-limitations)). All carriers,
-> products, rates, documents and people in this repository are **fictional**.
+> **Status: Phase 1 built and running locally; not deployed.** Every product feature in the
+> table below exists and is tested in CI with a scripted demo model, and the eval suite has been
+> run against Claude through the live API ([results](docs/evals/latest.md)). The OpenAI fallback
+> has not been run against its live API (see [Known limitations](#known-limitations)). All
+> carriers, products, rates, documents and people in this repository are **fictional**.
 
 [![Demo preview: a customer gets quote cards from the rating engine and a cited answer from the policy wording](docs/media/demo-preview.gif)](docs/media/demo.mp4)
 
@@ -51,6 +51,7 @@ screenshots and the demo video.
 | n8n automations | **Built** | An events router (new lead, review needed, handoff) plus lead follow-up and daily digest workflows. They are imported and published unattended at start-up, and the emails land in Mailpit. |
 | Docker Compose stack | **Built** | Database, migrations, seed, API, web (nginx), n8n and Mailpit, with smoke tests for the whole path. |
 | Eval suite and CI | **Built** | 40 scenarios in six groups, offline with the scripted model (checking routes, tools, engine prices, citations, redaction and review state) or live with Claude plus an LLM judge. The latest full live run passed 38 of 40, with 1 of 55 replies replaced by a template; both failures were fixed and pass on a rerun ([results](docs/evals/latest.md)). CI runs lint, types, tests, offline evals, the compose quick start with smoke tests, and gitleaks and dependency audits. |
+| Agent factory for this repository | **Built, not yet run** | Four Claude Code subagents (spec writer, builder, verifier, approver) and a skill that runs them, with scope, risk and price gates in code. The gates are tested and run on pull requests; no full agent run has been done yet (as of 23 December 2026). See [factory/README.md](factory/README.md). |
 
 ## Known limitations
 
